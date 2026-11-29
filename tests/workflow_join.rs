@@ -5,6 +5,8 @@
 //! no client certificate → node SVID → mTLS control stream → node SVID
 //! renewal over the stream. Bearer-token agents are refused.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -69,6 +71,7 @@ async fn start_server_with(
         if let Ok(ca_pem) = std::fs::read_to_string(&ca_path)
             && tokio::net::TcpStream::connect(grpc).await.is_ok()
         {
+            common::wait_for_leader(grpc, &ca_pem, ADMIN_TOKEN).await;
             return Server {
                 grpc,
                 ca_pem,

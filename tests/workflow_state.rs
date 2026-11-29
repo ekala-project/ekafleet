@@ -3,6 +3,8 @@
 //! unreadable state stops the server instead of starting it empty, and the
 //! REST API enforces write permissions.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -76,6 +78,8 @@ async fn start(dir: &Path) -> Server {
             && resp.status().is_success()
             && tokio::net::TcpStream::connect(grpc).await.is_ok()
         {
+            let ca_pem = std::fs::read_to_string(dir.join("data/ca-cert.pem")).unwrap();
+            common::wait_for_leader(grpc, &ca_pem, ADMIN_TOKEN).await;
             return server;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

@@ -11,6 +11,8 @@
 //!
 //! Needs `nix` with flakes on `PATH` (the dev shell provides it).
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -82,6 +84,7 @@ async fn start(dir: &Path) -> Server {
         if dir.join("data/ca-cert.pem").exists()
             && tokio::net::TcpStream::connect(grpc).await.is_ok()
         {
+            common::wait_for_leader(grpc, &ca_pem(dir), ADMIN_TOKEN).await;
             return server;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
