@@ -19,7 +19,9 @@ nix fmt .                                            # format (rustfmt + nixfmt)
 ```
 
 CI (`.github/workflows/rust.yml`) enforces build, test, format, clippy, and `cargo audit` on
-every push/PR to `master`. Your changes must pass all four.
+every push/PR to `master`. Your changes must pass all four. `.github/workflows/nix.yml` also
+checks `nix fmt`, builds the package, and runs every NixOS VM test in `nix/tests/`, one job per
+check.
 
 ## Code Conventions
 
