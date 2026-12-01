@@ -242,7 +242,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     };
 
     // Generate or load server identity
-    let server_id = get_server_id(&config.data_dir)?;
+    let server_id = get_server_id(&config.data_dir).await?;
     tracing::info!(server_id = %server_id, domain = %config.domain, "Server identity established");
 
     // Issue a server SVID for gRPC TLS: spiffe://<domain>/server/<server-id>,
@@ -793,24 +793,67 @@ async fn housekeeping_loop(deps: HousekeepingDeps, shutdown: CancellationToken) 
     }
 }
 
-/// Get or create a persistent server identity (UUIDv4).
-fn get_server_id(data_dir: &Path) -> anyhow::Result<String> {
+/// Get or create a persistent server identity (UUIDv4), the last segment of
+/// this server's SPIFFE ID.
+///
+/// It names nothing but the server SVID (Raft membership uses node ids), so
+/// an empty file — what a crash can leave of a write that was never flushed
+/// — is replaced with a new id rather than issuing `/server/` with none.
+async fn get_server_id(data_dir: &Path) -> anyhow::Result<String> {
     let id_path = data_dir.join("server-id");
-    if id_path.exists() {
-        Ok(std::fs::read_to_string(&id_path)?.trim().to_string())
-    } else {
-        let id = uuid::Uuid::new_v4().to_string();
-        if let Some(parent) = id_path.parent() {
-            std::fs::create_dir_all(parent)?;
+    match tokio::fs::read_to_string(&id_path).await {
+        Ok(id) if !id.trim().is_empty() => {
+            let id = id.trim().to_string();
+            crate::ca::validate_identity_name(&id)
+                .map_err(|e| anyhow::anyhow!("{}: invalid server id: {e}", id_path.display()))?;
+            return Ok(id);
         }
-        std::fs::write(&id_path, &id)?;
-        Ok(id)
+        Ok(_) => {
+            tracing::warn!(path = %id_path.display(), "Server id file is empty; making a new id");
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
+    let id = uuid::Uuid::new_v4().to_string();
+    tokio::fs::create_dir_all(data_dir).await?;
+    crate::fsutil::write_atomic(&id_path, id.as_bytes(), 0o600).await?;
+    // Make the rename durable too.
+    let dir = data_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || std::fs::File::open(dir)?.sync_all()).await??;
+    Ok(id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn server_id_is_kept_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = get_server_id(dir.path()).await.unwrap();
+        crate::ca::validate_identity_name(&id).unwrap();
+        assert_eq!(get_server_id(dir.path()).await.unwrap(), id);
+    }
+
+    #[tokio::test]
+    async fn an_empty_server_id_file_is_replaced() {
+        // What a crash leaves of a write that never reached the disk.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("server-id"), "").unwrap();
+        let id = get_server_id(dir.path()).await.unwrap();
+        crate::ca::validate_identity_name(&id).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("server-id")).unwrap(),
+            id
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_server_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("server-id"), "../agent/web\n").unwrap();
+        assert!(get_server_id(dir.path()).await.is_err());
+    }
 
     #[test]
     fn unspecified_listen_hosts_are_advertised_by_hostname() {

@@ -448,6 +448,10 @@ impl RootCa {
         &self,
         server_id: &str,
     ) -> Result<(Vec<u8>, Vec<u8>, u64), CaError> {
+        // One well-formed path segment: never `server/` with no id, nor one
+        // that escapes the prefix.
+        crate::ca::validate_identity_name(server_id)
+            .map_err(|e| CaError::InvalidCsr(format!("invalid server id: {e}")))?;
         let state = self.inner.read().await;
         let spiffe_name = format!("server/{server_id}");
         let spiffe_uri = format!("spiffe://{}/{}", state.domain, spiffe_name);

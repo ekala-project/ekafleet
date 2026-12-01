@@ -225,6 +225,17 @@ async fn issue_server_svid_has_spiffe_uri() {
 }
 
 #[tokio::test]
+async fn issue_server_svid_refuses_ids_that_are_not_one_segment() {
+    let ca = initialized_ca().await;
+    for id in ["", "../agent/web", "a/b", "-leading-dash"] {
+        assert!(
+            matches!(ca.issue_server_svid(id).await, Err(CaError::InvalidCsr(_))),
+            "server id {id:?} was accepted"
+        );
+    }
+}
+
+#[tokio::test]
 async fn sign_csr_rejects_invalid_csr() {
     let ca = initialized_ca().await;
 
