@@ -228,6 +228,7 @@ pub async fn cmd_dev(
         allow_bearer_agents: true,
         embedded_agent,
         federation_listen: None,
+        node_eviction_timeout: server::DEFAULT_NODE_EVICTION_TIMEOUT,
     };
 
     server::run(config).await?;

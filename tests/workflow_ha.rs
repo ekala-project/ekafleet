@@ -54,6 +54,7 @@ impl Server {
             allow_bearer_agents: false,
             embedded_agent: None,
             federation_listen: None,
+            node_eviction_timeout: ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
