@@ -144,6 +144,20 @@ fn server_accepts_token_via_env() {
     }
 }
 
+#[test]
+fn server_refuses_an_eviction_timeout_below_the_minimum() {
+    for args in [vec!["--node-eviction-timeout", "10"], vec![]] {
+        let mut cmd = ekafleet();
+        cmd.args(["server", "--token", "t"]).args(&args);
+        if args.is_empty() {
+            cmd.env("EKAFLEET_NODE_EVICTION_TIMEOUT", "29");
+        }
+        cmd.assert()
+            .failure()
+            .stderr(predicate::str::contains("--node-eviction-timeout"));
+    }
+}
+
 // ─── Agent subcommand ───────────────────────────────────────────────
 
 #[test]

@@ -59,6 +59,7 @@ async fn start_server_with(
         allow_bearer_agents: false,
         embedded_agent,
         federation_listen: None,
+        node_eviction_timeout: ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT,
     };
     tokio::spawn(async move {
         if let Err(e) = ekafleet::server::run(config).await {
