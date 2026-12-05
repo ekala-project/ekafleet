@@ -45,6 +45,7 @@ ekafleet server [OPTIONS]
 | `--listen` | `0.0.0.0:7400` | gRPC listen address |
 | `--http-listen` | `0.0.0.0:7402` | HTTP API listen address |
 | `--federation-listen` | | Federation listener for peer clusters (`EKAFLEET_FEDERATION_LISTEN`); off unless set |
+| `--node-eviction-timeout` | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled (`EKAFLEET_NODE_EVICTION_TIMEOUT`); at least 30, same value on every server |
 | `--token` | | Initial admin bearer token (`EKAFLEET_TOKEN`); prefer `--token-file` |
 | `--token-file` | | File holding the admin token (`EKAFLEET_TOKEN_FILE`); one of `--token`/`--token-file` is required |
 | `--domain` | `fleet.internal` | SPIFFE trust domain for fleet identities |

@@ -84,6 +84,10 @@ pub struct ServerConfig {
     /// Where federation peers fetch this cluster's trust bundles and
     /// exported services; `None` runs no federation listener.
     pub federation_listen: Option<std::net::SocketAddr>,
+    /// How long a node may go without a heartbeat before the leader
+    /// evicts it and reschedules its services. At least
+    /// [`MIN_NODE_EVICTION_TIMEOUT`].
+    pub node_eviction_timeout: std::time::Duration,
 }
 
 /// The in-process agent of `ekafleet server --embedded-agent` and
@@ -99,6 +103,24 @@ pub struct EmbeddedAgentConfig {
 
 /// The node id of a server not given `--node-id`.
 pub const DEFAULT_NODE_ID: crate::raft::consensus::NodeId = 1;
+
+/// Dead-node eviction timeout of a server not given
+/// `--node-eviction-timeout`.
+pub const DEFAULT_NODE_EVICTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The shortest eviction timeout: well above the 15s after which a node
+/// already shows unhealthy (agents heartbeat every 5s), so a few dropped
+/// heartbeats never evict a node.
+pub const MIN_NODE_EVICTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often to look for nodes past `timeout`: a quarter of it, between 5s
+/// and 60s, so a node is evicted at most about a quarter late.
+fn eviction_check_interval(timeout: std::time::Duration) -> std::time::Duration {
+    (timeout / 4).clamp(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(60),
+    )
+}
 
 /// `1=10.0.0.1:7400,2=10.0.0.2:7400` → node id → address.
 pub fn parse_peers(
@@ -212,6 +234,13 @@ async fn record_own_address(raft: &crate::raft::consensus::Raft, addr: &str) {
 }
 
 pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
+    if config.node_eviction_timeout < MIN_NODE_EVICTION_TIMEOUT {
+        anyhow::bail!(
+            "node eviction timeout {}s is below the minimum of {}s",
+            config.node_eviction_timeout.as_secs(),
+            MIN_NODE_EVICTION_TIMEOUT.as_secs()
+        );
+    }
     tracing::info!(
         data_dir = %config.data_dir.display(),
         node_id = config.node_id,
@@ -462,12 +491,17 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         raft_state: grpc_config.raft_state.clone(),
         metrics: metrics.clone(),
         alerts: alert_evaluator.clone(),
-        event_store: event_store.clone(),
         audit_log: audit_log.clone(),
     };
     tokio::spawn(async move {
         housekeeping_loop(hk_deps, hk_shutdown).await;
     });
+    tokio::spawn(eviction_loop(
+        fleet_state.clone(),
+        event_store.clone(),
+        config.node_eviction_timeout,
+        shutdown.clone(),
+    ));
 
     // Started by serve_grpc for each term this server leads.
     let leader_tasks = {
@@ -714,7 +748,6 @@ struct HousekeepingDeps {
     raft_state: FleetStateMachine,
     metrics: crate::metrics::aggregator::MetricsAggregator,
     alerts: crate::metrics::alerting::AlertEvaluator,
-    event_store: events::EventStore,
     audit_log: audit::AuditLog,
 }
 
@@ -727,7 +760,6 @@ async fn housekeeping_loop(deps: HousekeepingDeps, shutdown: CancellationToken) 
         raft_state,
         metrics,
         alerts,
-        event_store,
         audit_log,
     } = deps;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -749,46 +781,66 @@ async fn housekeeping_loop(deps: HousekeepingDeps, shutdown: CancellationToken) 
         // 1. Drop expired join tokens
         join_tokens.expire().await;
 
-        // 2. Evict nodes with no heartbeat for 5 minutes
-        let evicted = fleet_state.evict_dead_nodes(300).await;
-        if !evicted.is_empty() {
-            tracing::info!(
-                count = evicted.len(),
-                nodes = ?evicted,
-                "Evicted dead nodes during housekeeping"
-            );
-            for node_id in &evicted {
-                event_store
-                    .emit_detail(
-                        events::EventLevel::Warning,
-                        events::EventCategory::NodeLeave,
-                        None,
-                        Some(node_id),
-                        &format!(
-                            "Node {node_id} evicted (heartbeat timeout) — \
-                             services on this node need rescheduling"
-                        ),
-                    )
-                    .await;
-            }
-        }
-
-        // 3. Prune metrics for disconnected nodes
+        // 2. Prune metrics for disconnected nodes
         let active_nodes = fleet_state.connected_node_ids().await;
         metrics.prune_stale_nodes(&active_nodes).await;
 
-        // 4. Prune alert history and expired silences
+        // 3. Prune alert history and expired silences
         alerts.prune_history(1000).await;
         alerts.expire_silences().await;
         audit_log.flush().await;
 
-        // 5. Periodic Raft snapshot and log compaction (every ~100 minutes)
+        // 4. Periodic Raft snapshot and log compaction (every ~100 minutes)
         if tick_count.is_multiple_of(100) {
             match raft_state.checkpoint().await {
                 Ok(Some(index)) => tracing::info!(index, "Raft state checkpointed"),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "Failed to checkpoint Raft state"),
             }
+        }
+    }
+}
+
+/// Evicts nodes that have sent no heartbeat for `timeout`, so the
+/// controller reschedules their services. Only the leader holds agent
+/// streams, so on a follower there is never a node to evict.
+async fn eviction_loop(
+    fleet_state: FleetState,
+    event_store: events::EventStore,
+    timeout: std::time::Duration,
+    shutdown: CancellationToken,
+) {
+    let mut interval = tokio::time::interval(eviction_check_interval(timeout));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {}
+            _ = shutdown.cancelled() => return,
+        }
+        let evicted = fleet_state.evict_dead_nodes(timeout).await;
+        if evicted.is_empty() {
+            continue;
+        }
+        tracing::info!(
+            count = evicted.len(),
+            nodes = ?evicted,
+            timeout_secs = timeout.as_secs(),
+            "Evicted dead nodes"
+        );
+        for node_id in &evicted {
+            event_store
+                .emit_detail(
+                    events::EventLevel::Warning,
+                    events::EventCategory::NodeLeave,
+                    None,
+                    Some(node_id),
+                    &format!(
+                        "Node {node_id} evicted (no heartbeat for {}s) — \
+                         services on this node need rescheduling",
+                        timeout.as_secs()
+                    ),
+                )
+                .await;
         }
     }
 }
@@ -826,6 +878,22 @@ async fn get_server_id(data_dir: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eviction_is_checked_at_a_quarter_of_the_timeout_within_bounds() {
+        let secs = std::time::Duration::from_secs;
+        assert_eq!(
+            eviction_check_interval(MIN_NODE_EVICTION_TIMEOUT),
+            secs(7) + secs(1) / 2
+        );
+        assert_eq!(eviction_check_interval(secs(120)), secs(30));
+        assert_eq!(
+            eviction_check_interval(DEFAULT_NODE_EVICTION_TIMEOUT),
+            secs(60)
+        );
+        assert_eq!(eviction_check_interval(secs(3600)), secs(60));
+        assert_eq!(eviction_check_interval(secs(8)), secs(5));
+    }
 
     #[tokio::test]
     async fn server_id_is_kept_across_restarts() {

@@ -393,9 +393,8 @@ impl FleetState {
     /// Evict nodes whose last heartbeat exceeds the timeout.
     /// Returns the IDs of evicted nodes so the caller can trigger
     /// reconciliation to reschedule their services.
-    pub async fn evict_dead_nodes(&self, timeout_secs: u64) -> Vec<String> {
+    pub async fn evict_dead_nodes(&self, timeout: std::time::Duration) -> Vec<String> {
         let mut state = self.inner.write().await;
-        let timeout = std::time::Duration::from_secs(timeout_secs);
         let evicted: Vec<String> = state
             .nodes
             .iter()
@@ -407,7 +406,7 @@ impl FleetState {
             state.nodes.remove(id.as_str());
             tracing::warn!(
                 node_id = %id,
-                timeout_secs,
+                timeout_secs = timeout.as_secs(),
                 "Evicted dead node (heartbeat timeout)"
             );
         }
@@ -1058,7 +1057,7 @@ mod tests {
             .await;
 
         // Evict with a zero timeout so the just-registered node is reaped.
-        let evicted = state.evict_dead_nodes(0).await;
+        let evicted = state.evict_dead_nodes(std::time::Duration::ZERO).await;
         assert_eq!(evicted, vec!["dead-node".to_string()]);
 
         tokio::time::timeout(Duration::from_millis(100), trigger.notified())

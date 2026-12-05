@@ -158,6 +158,17 @@ in
         '';
       };
 
+      nodeEvictionTimeout = lib.mkOption {
+        type = lib.types.ints.between 30 86400;
+        default = 300;
+        description = ''
+          Seconds a node may go without a heartbeat before the leader
+          evicts it and reschedules its services. Agents heartbeat every
+          5s and show unhealthy after 15s; the minimum is 30. Give every
+          server of a cluster the same value.
+        '';
+      };
+
       nixEvalTimeout = lib.mkOption {
         type = lib.types.ints.unsigned;
         default = 120;
@@ -561,6 +572,7 @@ in
           environment = {
             RUST_LOG = "info";
             EKAFLEET_TOKEN_FILE = "%d/admin-token";
+            EKAFLEET_NODE_EVICTION_TIMEOUT = toString cfg.server.nodeEvictionTimeout;
             EKAFLEET_NIX_EVAL_TIMEOUT = toString cfg.server.nixEvalTimeout;
             EKAFLEET_NIX_BUILD_TIMEOUT = toString cfg.server.nixBuildTimeout;
             EKAFLEET_NIX_COPY_TIMEOUT = toString cfg.server.nixCopyTimeout;

@@ -152,6 +152,18 @@ enum Command {
         #[arg(long, env = "EKAFLEET_FEDERATION_LISTEN")]
         federation_listen: Option<std::net::SocketAddr>,
 
+        /// Seconds a node may go without a heartbeat before it is evicted
+        /// and its services rescheduled (at least 30). Give every server of
+        /// a cluster the same value: whichever leads applies its own
+        #[arg(
+            long,
+            env = "EKAFLEET_NODE_EVICTION_TIMEOUT",
+            default_value_t = ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT.as_secs(),
+            value_parser = clap::value_parser!(u64)
+                .range(ekafleet::server::MIN_NODE_EVICTION_TIMEOUT.as_secs()..)
+        )]
+        node_eviction_timeout: u64,
+
         /// Admin bearer token for the API. Prefer --token-file: argv is
         /// readable by every local user.
         #[arg(long, env = "EKAFLEET_TOKEN", required_unless_present = "token_file")]
@@ -1374,6 +1386,7 @@ async fn main() -> anyhow::Result<()> {
             listen,
             http_listen,
             federation_listen,
+            node_eviction_timeout,
             token,
             token_file,
             domain,
@@ -1417,6 +1430,7 @@ async fn main() -> anyhow::Result<()> {
                 allow_bearer_agents: false,
                 embedded_agent: agent,
                 federation_listen,
+                node_eviction_timeout: std::time::Duration::from_secs(node_eviction_timeout),
             })
             .await?
         }
