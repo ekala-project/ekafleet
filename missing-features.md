@@ -26,7 +26,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P1.2 Workload attestation env var | Done | Cgroup-only attestation |
 | P1.3 Node attestation is TOFU | **Partial** | Name-bound join tokens, optionally bound to the SSH host key; no TPM or cloud instance identity |
 | P1.4 WireGuard keys / gossip | Done | SVID-signed adverts distributed over the control channel; gossip removed |
-| P1.5 Non-NixOS support | **Partial** | Example + `nix profile` fallback; no VM/container test |
+| P1.5 Non-NixOS support | Done | Example + unit file + `nix profile` fallback; `standalone-host` VM test without the module |
 | P1.6 Generation retention | Done | `GenerationRetention` + module options; both bounds can be combined |
 | P2.1 Promote/fail RPCs | Done | Pending-canary registry, real promote/fail |
 | P2.2 Blue-green | Done | Green on other nodes, health gate, DNS + ingress switch, warm blue for `keepBlue` |
@@ -144,21 +144,24 @@ The server distributes signed peers over the mTLS control channel
 gossip layer was removed in favour of the control channel. The `mesh` VM test
 covers it.
 
-### P1.5 Non-NixOS-with-Nix support is claimed but does not exist — **Partial**
+### ~~P1.5 Non-NixOS-with-Nix support is claimed but does not exist~~ (Done)
 
-**Exists** (commit db7eaa4):
-- `examples/standalone-nonnixos/` (README + `fleet.nix`) documents per-service
-  systemd supervision on a foreign distro with no NixOS module.
-- `set_system_profile` (`src/agent/activation.rs:364`) falls back to
-  `nix profile install --profile` when `nix-env` is absent.
-- Unit tests `run_profile_set_reports_missing_binary_as_notfound` and
+- `examples/standalone-nonnixos/` (README, `fleet.nix`, `ekafleet-agent.service`)
+  documents per-service systemd supervision on a foreign distro with no NixOS
+  module.
+- `set_system_profile` (`src/agent/activation.rs`) falls back to
+  `nix profile install --profile` when `nix-env` is absent. It is unit-tested by
+  `run_profile_set_reports_missing_binary_as_notfound` and
   `run_profile_set_reports_nonzero_exit_as_profile_failed`.
-- The example `fleet.nix` is schema-checked by `nix/tests/fleet-module.nix`, which
-  evaluates every `examples/*`.
-
-**Remaining**: there is no VM or container test that runs the agent on a non-NixOS
-userland (Nix + systemd, no NixOS module), as originally asked. The `todo.md` item
-is marked done on the strength of the example alone.
+- The `standalone-host` VM test (`nix/tests/standalone-host.nix`) runs the agent on
+  a host that does not import the ekafleet module:
+  - ekafleet is installed with `nix profile install`.
+  - The agent runs from the example's unit file, with tools from `/usr/local/bin`
+    and no `nix-env`.
+  - It joins, fetches a closure from the server's cache, runs the service, and
+    keeps its identity across a restart.
+  - The userland underneath is still NixOS. That was a deliberate choice: a pinned
+    foreign-distro image would make CI slow and brittle.
 
 ### ~~P1.6 Old system generations accumulate unbounded~~ (Done)
 

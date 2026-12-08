@@ -907,7 +907,13 @@ async fn systemctl(args: &[&str]) -> Result<(), SupervisorError> {
     let output = tokio::process::Command::new("systemctl")
         .args(args)
         .output()
-        .await?;
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                SupervisorError::Systemctl("systemctl is not on the agent's PATH".into())
+            }
+            _ => e.into(),
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

@@ -1,0 +1,37 @@
+# systemd unit for the ekafleet agent on a host without NixOS.
+#
+# Install ekafleet into its own profile, put the server's CA certificate and
+# a join token in /etc/ekafleet, replace SERVER_ADDR, then:
+#
+#   cp ekafleet-agent.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now ekafleet-agent
+#
+# The join token is used once; the node keeps its SVID in --data-dir.
+[Unit]
+Description=ekafleet data plane agent
+After=network-online.target nix-daemon.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Nix from the multi-user installer, then the distribution's tools
+# (systemctl, ip, wg, nft, nsenter).
+Environment=PATH=/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=RUST_LOG=info
+Environment=XDG_CACHE_HOME=/var/cache/ekafleet-agent
+ExecStart=/nix/var/nix/profiles/ekafleet/bin/ekafleet agent \
+    --join SERVER_ADDR \
+    --node-name %H \
+    --data-dir /var/lib/ekafleet-agent \
+    --ca-cert /etc/ekafleet/ca.pem \
+    --join-token-file /etc/ekafleet/join-token
+Restart=on-failure
+RestartSec=5
+# Service units see the agent's /run/ekafleet (Workload API socket, secrets).
+RuntimeDirectory=ekafleet
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+CacheDirectory=ekafleet-agent
+
+[Install]
+WantedBy=multi-user.target

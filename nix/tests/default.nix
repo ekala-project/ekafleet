@@ -19,4 +19,5 @@
   lifecycle = import ./lifecycle.nix { inherit pkgs lib; };
   fleet-module = import ./fleet-module.nix { inherit pkgs lib; };
   ha-cluster = import ./ha-cluster.nix { inherit pkgs lib; };
+  standalone-host = import ./standalone-host.nix { inherit pkgs lib; };
 }

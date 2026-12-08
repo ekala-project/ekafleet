@@ -33,7 +33,7 @@ foreign distro, so no `/run/current-system` or NixOS module is required.
 - the `ekafleet` binary:
 
   ```bash
-  nix profile install github:ekala-project/ekaos-fleet
+  nix profile install --profile /nix/var/nix/profiles/ekafleet github:ekala-project/ekaos-fleet
   ```
 
 ## Try it locally
@@ -51,13 +51,27 @@ ekafleet plan --flake <your-fleet-flake> --server 127.0.0.1:7400
 # Start the server on one host (can itself be non-NixOS with Nix + systemd)
 ekafleet server --data-dir /var/lib/ekafleet --domain fleet.internal
 
-# On each worker host: install Nix, install ekafleet, then join
-TOKEN=$(ekafleet token create --type=agent)
-ekafleet agent --join server-ip:7400 --join-token "$TOKEN" --ca-cert /path/to/ca.pem
+# On the control host: a one-time join token for each worker (its host
+# name), and the server's CA certificate. Copy both to the worker.
+ekafleet token create --type agent --node worker-1
+
+# On each worker host: install Nix and ekafleet (above), then join with the
+# unit file in this directory
+mkdir -p /etc/ekafleet
+cp ca.pem /etc/ekafleet/ca.pem
+(umask 077; printf '%s' "<token>" > /etc/ekafleet/join-token)
+sed 's/SERVER_ADDR/server-ip:7400/' ekafleet-agent.service > /etc/systemd/system/ekafleet-agent.service
+systemctl daemon-reload && systemctl enable --now ekafleet-agent
 
 # Apply the configuration from the control host
 ekafleet apply --flake <your-fleet-flake>
 ```
+
+The node name is the host name (`%H` in the unit). The join token is used once:
+the node keeps its SVID in `/var/lib/ekafleet-agent` and reconnects with it.
+
+The `standalone-host` NixOS VM test (`nix/tests/standalone-host.nix`) follows
+these steps on a host without the ekafleet module or `nix-env`.
 
 ## Flakes-only hosts
 
