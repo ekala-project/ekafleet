@@ -67,6 +67,7 @@ async fn listen(cluster: &Cluster, peers: &[(&str, FederationPeer)]) -> String {
         rollback_of: None,
         closures: Default::default(),
         images: Default::default(),
+        watch: None,
     })
     .await
     .unwrap();

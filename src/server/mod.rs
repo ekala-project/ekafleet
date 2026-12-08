@@ -4,6 +4,7 @@ mod agent_msg;
 pub mod alerts;
 pub mod api;
 mod api_system;
+pub mod apply;
 pub mod audit;
 pub mod autoscaler;
 pub mod bootstrap;
@@ -16,6 +17,7 @@ pub mod dynamic;
 pub mod events;
 pub mod external;
 pub mod federation;
+pub mod flake_watch;
 pub mod fleetkey;
 pub mod http_tls;
 pub mod identity;
@@ -91,6 +93,9 @@ pub struct ServerConfig {
     pub node_eviction_timeout: std::time::Duration,
     /// How the REST API is served.
     pub http_tls: http_tls::HttpTls,
+    /// Shared secret GitHub and GitLab push webhooks prove themselves with
+    /// to `POST /v1/flake-watch/check`; `None` accepts only bearer tokens.
+    pub flake_webhook_secret_file: Option<PathBuf>,
 }
 
 /// The in-process agent of `ekafleet server --embedded-agent` and
@@ -466,6 +471,16 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
 
     // Start gRPC and HTTP servers concurrently
     let federation_view = federation::FederationView::new();
+    let flake_watcher = flake_watch::FlakeWatcher::new();
+    let flake_webhook_secret = match &config.flake_webhook_secret_file {
+        Some(path) => flake_watch::WebhookSecret::load(path).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot read the flake webhook secret {}: {e}",
+                path.display()
+            )
+        })?,
+        None => flake_watch::WebhookSecret::default(),
+    };
     let mut grpc_config = api::GrpcServerConfig {
         addr: grpc_addr,
         tls,
@@ -488,6 +503,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         federation_listen: config.federation_listen,
         leadership: leadership.clone(),
         leader_tasks: Box::new(|_| {}),
+        flake_watcher: flake_watcher.clone(),
     };
 
     let grpc_shutdown = shutdown.clone();
@@ -586,6 +602,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     }
 
     let http_raft_state = grpc_config.raft_state.clone();
+    let http_flake_raft_state = grpc_config.raft_state.clone();
     tokio::select! {
         result = api::serve_grpc(grpc_config, fleet_state.clone(), token_store.clone(), grpc_shutdown) => {
             result?;
@@ -603,6 +620,13 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
             http_tls,
             audit_log,
             Some(leadership),
+            rest::FlakeHook {
+                watcher: flake_watcher,
+                secret: flake_webhook_secret,
+                raft_state: http_flake_raft_state,
+                tokens: rbac::TokenStore::new(),
+                audit: audit::AuditLog::new(),
+            },
             http_shutdown,
         ) => {
             result?;

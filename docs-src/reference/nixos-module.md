@@ -45,6 +45,7 @@ Enable `services.ekafleet.server` to deploy the control plane. This creates two 
 | `httpTls.certFile` | path or null | `null` | Certificate chain (PEM) for the HTTP API instead of the server SVID; read in place, reloaded when it changes, readable by `ekafleet` |
 | `httpTls.keyFile` | path or null | `null` | Private key (PEM) of `httpTls.certFile` |
 | `nodeEvictionTimeout` | int (30–86400) | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled |
+| `flakeWebhookSecretFile` | null or path | `null` | Shared secret for GitHub/GitLab push webhooks to `POST /v1/flake-watch/check` (via `LoadCredential`) |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caSocketPath` | string | `/run/ekafleet-ca/ca.sock` | Unix socket for CA signer (group `ekafleet-ca`, mode 0660) |
 

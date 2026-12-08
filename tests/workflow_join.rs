@@ -61,6 +61,7 @@ async fn start_server_with(
         federation_listen: None,
         node_eviction_timeout: ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT,
         http_tls: ekafleet::server::http_tls::HttpTls::Svid,
+        flake_webhook_secret_file: None,
     };
     tokio::spawn(async move {
         if let Err(e) = ekafleet::server::run(config).await {

@@ -258,6 +258,39 @@ fn apply_fails_without_server() {
     ekafleet().args(["apply"]).assert().failure();
 }
 
+#[test]
+fn apply_checks_the_watch_interval_before_connecting() {
+    for (interval, problem) in [
+        ("10s", "between 30s and 24h"),
+        ("2d", "between 30s and 24h"),
+        ("soon", "invalid duration"),
+    ] {
+        ekafleet()
+            .args([
+                "apply",
+                "--auto-approve",
+                "--server",
+                "127.0.0.1:1",
+                "--watch-flake",
+                interval,
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(problem));
+    }
+}
+
+#[test]
+fn flake_watch_subcommands_exist() {
+    for action in ["show", "stop", "check"] {
+        ekafleet()
+            .args(["flake-watch", action, "--help"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--server"));
+    }
+}
+
 // ─── Status subcommand ──────────────────────────────────────────────
 
 #[test]

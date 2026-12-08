@@ -59,6 +59,13 @@ service FleetControl {
   // later reconcile that changes or fails).
   rpc Apply(ApplyRequest) returns (stream ApplyEvent);
 
+  // The watched flake, if any, and the leader's last check of it.
+  rpc GetFlakeWatch(GetFlakeWatchRequest) returns (FlakeWatchStatus);
+  // Stop watching the flake, leaving the current revision (Deploy).
+  rpc StopFlakeWatch(StopFlakeWatchRequest) returns (StopFlakeWatchResponse);
+  // Check the watched flake now rather than at the next interval (Deploy).
+  rpc CheckFlakeWatch(CheckFlakeWatchRequest) returns (CheckFlakeWatchResponse);
+
   // Query fleet status.
   rpc Status(StatusRequest) returns (FleetStatus);
 
@@ -1058,7 +1065,34 @@ message ApplyRequest {
   string flake_ref = 1;
   // Keep streaming later reconciles that change something or fail.
   bool follow = 2;
+  // Non-zero: keep watching `flake_ref`, applying each new revision it
+  // locks to, checked this often (30s to 24h). Zero stops any watch.
+  uint64 watch_interval_secs = 3;
 }
+
+message GetFlakeWatchRequest {}
+
+message FlakeWatchStatus {
+  bool watching = 1;
+  string flake_ref = 2;
+  uint64 interval_secs = 3;
+  string set_by = 4;
+  uint64 set_at = 5;
+  // The leader's last check this term (unix seconds; 0 before the first).
+  uint64 checked_at = 6;
+  string locked_ref = 7;
+  // Why the last check or apply failed, if it did.
+  string error = 8;
+}
+
+message StopFlakeWatchRequest {}
+message StopFlakeWatchResponse {
+  // Whether a watch was running.
+  bool stopped = 1;
+}
+
+message CheckFlakeWatchRequest {}
+message CheckFlakeWatchResponse {}
 
 message ApplyEvent {
   string operation_id = 1;

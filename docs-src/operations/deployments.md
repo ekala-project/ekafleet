@@ -10,6 +10,52 @@ ekafleet orchestrates deployments with dependency ordering, health gates, and au
 4. **Deploy** — Each tier is deployed according to its update strategy
 5. **Verify** — Health checks gate progression between batches
 
+## Watching a Flake
+
+`ekafleet apply --watch-flake [INTERVAL]` applies the flake and then keeps
+watching it: the leader re-locks the flake every INTERVAL (5 minutes by
+default; 30 seconds to 24 hours), bypassing Nix's cache of remote flakes, and
+applies each new locked revision through the same steps as `apply`
+(evaluation, validation, admission, image pinning, closure builds, audit).
+Revisions it records are applied by `flake-watch (<who started the watch>)`.
+
+```sh
+ekafleet apply --flake github:example/fleet --auto-approve --watch-flake 2m
+ekafleet flake-watch show     # flake, interval, last check and any error
+ekafleet flake-watch check    # check now
+ekafleet flake-watch stop     # stop; the current revision stays applied
+```
+
+The watch is stored in Raft with the revision, so it survives restarts and
+failover. It never overrides an operator: any other `apply`, a `rollback`, or
+`flake-watch stop` ends it, and a revision already building when the watch
+ends or changes is discarded. A commit that fails to evaluate, validate, or
+pass admission is reported (`config.watch.failed` event, `flake-watch show`)
+and not retried until the flake moves again; the fleet keeps the last good
+revision.
+
+### Applying on Push
+
+Instead of waiting for the interval, a CI job or a git forge webhook can ask
+for a check with `POST /v1/flake-watch/check`, authenticated by one of:
+
+- a Deploy bearer token (`Authorization: Bearer <token>`), e.g. from CI after
+  a merge;
+- a GitHub webhook whose secret matches `--flake-webhook-secret-file`
+  (`X-Hub-Signature-256`, an HMAC-SHA256 of the body);
+- a GitLab webhook whose secret token matches it (`X-Gitlab-Token`).
+
+```nix
+services.ekafleet.server.flakeWebhookSecretFile = "/run/secrets/flake-webhook";
+```
+
+Point the forge's push webhook at `https://<server>:7402/v1/flake-watch/check`.
+Only the leader serves it; followers answer `503` with the leader in the
+`x-ekafleet-leader` header, so give the webhook an address that reaches the
+leader (for example a load balancer that health-checks it). The request only
+triggers a check: the leader still locks the flake itself, so a webhook can't
+choose what gets applied.
+
 ## Update Strategies
 
 ### Rolling

@@ -22,7 +22,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P0.2 Plaintext CA / fleet keys | Done | `seal.rs` envelope + `Zeroizing` |
 | P0.3 GC roots for closures | Done | Supervisor adds and removes indirect roots |
 | P0.4 Multi-node Raft | Done | openraft over the encrypted store; leader-only control plane; `ekafleet raft` membership |
-| P1.1 Event-driven reconcile | **Partial** | Server-owned controller on the leader, configurable eviction; flakes not watched |
+| P1.1 Event-driven reconcile | Done | Server-owned controller on the leader, configurable eviction, `apply --watch-flake` + push webhooks |
 | P1.2 Workload attestation env var | Done | Cgroup-only attestation |
 | P1.3 Node attestation is TOFU | **Partial** | Name-bound join tokens, optionally bound to the SSH host key; no TPM or cloud instance identity |
 | P1.4 WireGuard keys / gossip | Done | SVID-signed adverts distributed over the control channel; gossip removed |
@@ -89,17 +89,18 @@ before it is committed (`src/server/fleetkey.rs`). `tests/workflow_ha.rs` covers
 
 ## P1 — Foundational gaps for the stated goal
 
-### P1.1 Reconciliation is timer/`apply`-driven, not event-driven — **Partial**
+### ~~P1.1 Reconciliation is timer/`apply`-driven, not event-driven~~ (Done)
 
 **Exists**: the leader runs a server-owned controller (`src/server/controller.rs`)
 that reconciles the current config revision periodically and on every
 `ReconcileTrigger`: agent disconnect, heartbeat-timeout eviction (after
 `--node-eviction-timeout`, 300s by default), a service
 newly reporting `ServiceFailed`, or a new revision from `apply`. `apply --follow`
-only subscribes to its results.
-
-**Remaining**:
-- A flake is not watched for changes. A new revision comes only from `apply`.
+only subscribes to its results. `apply --watch-flake` makes the leader re-lock
+the flake on an interval and apply each new revision through the apply
+pipeline (`src/server/flake_watch.rs`); `POST /v1/flake-watch/check` (Deploy
+token, GitHub HMAC or GitLab token) or `ekafleet flake-watch check` triggers a
+check at once.
 
 ### ~~P1.2 Workload attestation trusts a spoofable env var~~ (Done)
 
@@ -391,7 +392,7 @@ Follow-ups:
 
 1. ~~**P0.1**, **P0.2**, **P0.3**~~: done.
 2. ~~**P0.4**, **P1.4**~~: done.
-3. ~~**P1.1** configurable dead-node eviction~~: done. Flake watching remains.
+3. ~~**P1.1** configurable dead-node eviction and flake watching~~: done.
 4. **P1.3**: hardware/instance attestation (TPM, cloud instance identity).
 5. Remaining Partial P1/P2 items (P2.2 true blue-green, ~~P2.7
    default to `evalFleet`~~, ~~P2.8/P2.9 UX~~), then tests for each.

@@ -204,6 +204,19 @@ in
         '';
       };
 
+      flakeWebhookSecretFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          File holding the shared secret GitHub (`X-Hub-Signature-256`) and
+          GitLab (`X-Gitlab-Token`) push webhooks prove themselves with to
+          `POST /v1/flake-watch/check`, so a push applies a watched flake
+          (`ekafleet apply --watch-flake`) at once. Passed with systemd
+          `LoadCredential`, so it may be readable by root only. Without it,
+          only Deploy bearer tokens can ask for a check.
+        '';
+      };
+
       nixEvalTimeout = lib.mkOption {
         type = lib.types.ints.unsigned;
         default = 120;
@@ -618,6 +631,9 @@ in
               LoadCredential = [
                 "admin-token:${cfg.server.tokenFile}"
               ]
+              ++ lib.optional (
+                cfg.server.flakeWebhookSecretFile != null
+              ) "flake-webhook-secret:${cfg.server.flakeWebhookSecretFile}"
               ++ sealCredentials
               ++ keyBundleCredentials;
               ExecStartPre = lib.mkIf hasKeyBundle (importKeys "server" cfg.server.dataDir);
@@ -639,6 +655,9 @@ in
           // lib.optionalAttrs (cfg.server.httpTls.certFile != null) {
             EKAFLEET_HTTP_TLS_CERT = toString cfg.server.httpTls.certFile;
             EKAFLEET_HTTP_TLS_KEY = toString cfg.server.httpTls.keyFile;
+          }
+          // lib.optionalAttrs (cfg.server.flakeWebhookSecretFile != null) {
+            EKAFLEET_FLAKE_WEBHOOK_SECRET_FILE = "%d/flake-webhook-secret";
           }
           // lib.optionalAttrs (cfg.server.nixOptions != { }) {
             EKAFLEET_NIX_OPTIONS = lib.concatStringsSep ";" (

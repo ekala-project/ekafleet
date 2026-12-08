@@ -278,10 +278,10 @@ async fn run_nix(args: Vec<String>, timeout: Duration, what: &str) -> Result<Str
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Lock `flake_ref`, then evaluate its fleet attribute from the locked
-/// reference, so the recorded reference names exactly what was evaluated
-/// even if a branch moves in between.
-pub async fn eval_flake(flake_ref: &str) -> Result<EvaluatedFleet, NixError> {
+/// Resolve `flake_ref` (`flake#attr`) to its locked form, e.g. a branch to
+/// the commit it points at. With `refresh`, ignore Nix's cache of remote
+/// flakes (`tarball-ttl`), so a moved branch is seen at once.
+pub async fn lock_flake(flake_ref: &str, refresh: bool) -> Result<String, NixError> {
     let (flake, attr) = split_flake_ref(flake_ref);
     if flake.is_empty() {
         return Err(NixError::EvalFailed("empty flake reference".into()));
@@ -291,8 +291,11 @@ pub async fn eval_flake(flake_ref: &str) -> Result<EvaluatedFleet, NixError> {
         "flake".to_string(),
         "metadata".to_string(),
         "--json".to_string(),
-        flake.to_string(),
     ];
+    if refresh {
+        args.push("--refresh".to_string());
+    }
+    args.push(flake.to_string());
     args.extend(opts.option_args());
     let metadata = run_nix(args, opts.eval_timeout, "nix flake metadata").await?;
     let metadata: serde_json::Value =
@@ -300,7 +303,15 @@ pub async fn eval_flake(flake_ref: &str) -> Result<EvaluatedFleet, NixError> {
     let locked = metadata["url"]
         .as_str()
         .ok_or_else(|| NixError::ParseError("nix flake metadata printed no url".into()))?;
-    let locked_ref = format!("{locked}#{attr}");
+    Ok(format!("{locked}#{attr}"))
+}
+
+/// Lock `flake_ref`, then evaluate its fleet attribute from the locked
+/// reference, so the recorded reference names exactly what was evaluated
+/// even if a branch moves in between.
+pub async fn eval_flake(flake_ref: &str) -> Result<EvaluatedFleet, NixError> {
+    let locked_ref = lock_flake(flake_ref, false).await?;
+    let opts = options();
 
     let mut args = vec!["eval".to_string(), "--json".to_string(), locked_ref.clone()];
     args.extend(opts.option_args());

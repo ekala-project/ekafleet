@@ -18,6 +18,8 @@ ekafleet validate --config fleet.nix            # Validate config offline
 ekafleet plan --flake .                         # Preview changes (server evaluates the flake)
 ekafleet apply --flake .                        # Plan, confirm, record a revision, reconcile
 ekafleet apply --flake . --auto-approve --follow  # Apply and stream later reconciles
+ekafleet apply --flake github:org/fleet --auto-approve --watch-flake 2m  # Apply each new commit
+ekafleet flake-watch show                        # Watched flake and last check (stop, check)
 ekafleet history                                # Configuration revisions (* = current)
 ekafleet rollback                               # Re-apply the previous revision
 ekafleet rollback --to 5                        # Re-apply revision 5

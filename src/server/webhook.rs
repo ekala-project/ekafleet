@@ -529,6 +529,7 @@ mod tests {
                 rollback_of: None,
                 closures: Default::default(),
                 images: Default::default(),
+                watch: None,
             })
             .await
             .unwrap();

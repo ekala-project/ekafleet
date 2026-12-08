@@ -22,21 +22,22 @@ use crate::proto::fleet_bootstrap_server::FleetBootstrapServer;
 use crate::proto::fleet_control_server::{FleetControl, FleetControlServer};
 use crate::proto::server_message::Payload as ServerPayload;
 use crate::proto::{
-    AgentMessage, ApplyEvent, ApplyRequest, CreateAclTokenRequest, CreateAclTokenResponse,
-    CreateJoinTokenRequest, CreateJoinTokenResponse, DiffGenerationsRequest,
-    DiffGenerationsResponse, DrainRequest, DrainResponse, EventsRequest, EventsResponse,
-    ExecRequest, ExecResponse, FailDeploymentRequest, FailDeploymentResponse, FleetStatus,
-    GetNodeRequest, InspectServiceRequest, InspectServiceResponse, ListAclTokensRequest,
-    ListAclTokensResponse, ListDeploymentsRequest, ListDeploymentsResponse, ListGenerationsRequest,
-    ListGenerationsResponse, ListNodesRequest, ListNodesResponse, LogsChunk, LogsRequest,
-    NodeDetail, OperationType, PlanRequest, PlanResponse, PlannedOperation, PromoteRequest,
-    PromoteResponse, RebalanceMove, RebalanceRequest, RebalanceResponse, RebalanceSkip,
-    RestoreRequest, RestoreResponse, RevokeAclTokenRequest, RevokeAclTokenResponse,
-    RollbackRequest, RollbackResponse, RotateFleetKeyRequest, RotateFleetKeyResponse, ScaleRequest,
-    ScaleResponse, ServerMessage, SnapshotRequest, SnapshotResponse, StatusRequest,
-    SwitchGenerationRequest, SwitchGenerationResponse, SystemGcRequest, SystemGcResponse,
-    SystemRebootRequest, SystemRebootResponse, SystemRebuildRequest, SystemRebuildResponse,
-    TopRequest, TopResponse, UpdateNodeRequest, UpdateNodeResponse,
+    AgentMessage, ApplyEvent, ApplyRequest, CheckFlakeWatchRequest, CheckFlakeWatchResponse,
+    CreateAclTokenRequest, CreateAclTokenResponse, CreateJoinTokenRequest, CreateJoinTokenResponse,
+    DiffGenerationsRequest, DiffGenerationsResponse, DrainRequest, DrainResponse, EventsRequest,
+    EventsResponse, ExecRequest, ExecResponse, FailDeploymentRequest, FailDeploymentResponse,
+    FlakeWatchStatus, FleetStatus, GetFlakeWatchRequest, GetNodeRequest, InspectServiceRequest,
+    InspectServiceResponse, ListAclTokensRequest, ListAclTokensResponse, ListDeploymentsRequest,
+    ListDeploymentsResponse, ListGenerationsRequest, ListGenerationsResponse, ListNodesRequest,
+    ListNodesResponse, LogsChunk, LogsRequest, NodeDetail, OperationType, PlanRequest,
+    PlanResponse, PlannedOperation, PromoteRequest, PromoteResponse, RebalanceMove,
+    RebalanceRequest, RebalanceResponse, RebalanceSkip, RestoreRequest, RestoreResponse,
+    RevokeAclTokenRequest, RevokeAclTokenResponse, RollbackRequest, RollbackResponse,
+    RotateFleetKeyRequest, RotateFleetKeyResponse, ScaleRequest, ScaleResponse, ServerMessage,
+    SnapshotRequest, SnapshotResponse, StatusRequest, StopFlakeWatchRequest,
+    StopFlakeWatchResponse, SwitchGenerationRequest, SwitchGenerationResponse, SystemGcRequest,
+    SystemGcResponse, SystemRebootRequest, SystemRebootResponse, SystemRebuildRequest,
+    SystemRebuildResponse, TopRequest, TopResponse, UpdateNodeRequest, UpdateNodeResponse,
 };
 use crate::raft::state::FleetStateMachine;
 use crate::secrets::store::SecretStore;
@@ -88,6 +89,8 @@ pub struct FleetControlService {
     pub(super) federation: super::federation::FederationView,
     /// Dials the other servers (a rotation stages its key on them).
     pub(super) raft_network: Option<super::raft_rpc::GrpcNetwork>,
+    /// The leader's flake watcher (spawned by `serve_grpc`).
+    pub(super) flake_watcher: super::flake_watch::FlakeWatcher,
 }
 
 impl FleetControlService {
@@ -141,6 +144,27 @@ impl FleetControlService {
             allow_bearer_agents: false,
             binary_cache: None,
             raft_network: None,
+            flake_watcher: super::flake_watch::FlakeWatcher::new(),
+        }
+    }
+
+    /// Share `watcher` (triggered by the HTTP API as well).
+    pub fn with_flake_watcher(mut self, watcher: super::flake_watch::FlakeWatcher) -> Self {
+        self.flake_watcher = watcher;
+        self
+    }
+
+    /// The pipeline `Apply` and the flake watcher record revisions through.
+    pub(super) fn apply_pipeline(&self) -> super::apply::ApplyPipeline {
+        super::apply::ApplyPipeline {
+            raft_state: self.raft_state.clone(),
+            controller: self.controller.clone(),
+            gcroots: self.data_dir.join("gcroots"),
+            secret_store: self.secret_store.clone(),
+            webhook_client: self.webhook_client.clone(),
+            audit_log: self.audit_log.clone(),
+            event_store: self.event_store.clone(),
+            flake_watcher: self.flake_watcher.clone(),
         }
     }
 
@@ -722,14 +746,31 @@ impl FleetControl for FleetControlService {
         let follow = request.get_ref().follow;
         tracing::info!(%flake_ref, follow, "Apply requested");
 
+        let watch = match request.get_ref().watch_interval_secs {
+            0 => super::apply::WatchChange::Stop,
+            secs => {
+                let interval = Duration::from_secs(secs);
+                if !(super::flake_watch::MIN_INTERVAL..=super::flake_watch::MAX_INTERVAL)
+                    .contains(&interval)
+                {
+                    return Err(Status::invalid_argument(format!(
+                        "watch interval must be between {}s and {}s",
+                        super::flake_watch::MIN_INTERVAL.as_secs(),
+                        super::flake_watch::MAX_INTERVAL.as_secs()
+                    )));
+                }
+                super::apply::WatchChange::Start(crate::raft::state::FlakeWatch {
+                    flake_ref: flake_ref.clone(),
+                    interval_secs: secs,
+                    set_by: actor.clone(),
+                    set_at: unix_now(),
+                })
+            }
+        };
+
         let (tx, rx) = tokio::sync::mpsc::channel(64);
-        let raft_state = self.raft_state.clone();
+        let pipeline = self.apply_pipeline();
         let controller = self.controller.clone();
-        let gcroots = self.data_dir.join("gcroots");
-        let secret_store = self.secret_store.clone();
-        let webhook_client = self.webhook_client.clone();
-        let audit_log = self.audit_log.clone();
-        let event_store = self.event_store.clone();
         tokio::spawn(async move {
             let send = |revision: u64, status: crate::proto::ApplyStatus, message: String| {
                 let tx = tx.clone();
@@ -744,152 +785,22 @@ impl FleetControl for FleetControlService {
                     .is_ok()
                 }
             };
-            use crate::proto::ApplyStatus::{ApplyFailed, ApplyInProgress};
 
-            send(0, ApplyInProgress, format!("Evaluating {flake_ref}")).await;
-            let evaluated = match super::nix::eval_flake(&flake_ref).await {
-                Ok(evaluated) => evaluated,
-                Err(e) => {
-                    send(0, ApplyFailed, format!("Apply failed: {e}")).await;
-                    return;
-                }
-            };
-            if let Err(errors) = crate::config::validate(&evaluated.config) {
-                send(
-                    0,
-                    ApplyFailed,
-                    format!("Apply failed: validation failed: {}", errors.join("; ")),
-                )
-                .await;
-                return;
-            }
-            let previous = raft_state.current_config().await;
-            let previous_config = previous.as_ref().and_then(|r| r.config().ok());
-            let admission = super::admission::admit(
-                &webhook_client,
-                &evaluated.config,
-                previous
-                    .as_ref()
-                    .zip(previous_config.as_ref())
-                    .map(|(r, c)| (r.revision, c)),
-                super::admission::Request {
-                    actor: &actor,
-                    flake_ref: &evaluated.locked_ref,
-                    dry_run: false,
-                },
-            )
-            .await;
-            if !admission.admitted() {
-                let reason = admission.errors.join("; ");
-                audit_log
-                    .record(
-                        &actor,
-                        super::audit::AuditAction::Apply,
-                        &flake_ref,
-                        &format!("admission rejected: {reason}"),
-                        super::audit::AuditOutcome::Denied,
-                    )
-                    .await;
-                event_store
-                    .emit_kind(
-                        "config.rejected",
-                        super::events::EventLevel::Warning,
-                        super::events::EventCategory::Configuration,
-                        None,
-                        None,
-                        &format!("{actor} applying {flake_ref}: {reason}"),
-                    )
-                    .await;
-                send(
-                    0,
-                    ApplyFailed,
-                    format!("Apply failed: admission rejected the configuration: {reason}"),
-                )
-                .await;
-                return;
-            }
-            for warning in admission.warnings.into_iter().chain(
-                super::secrets::missing_secret_warnings(&evaluated.config, &raft_state).await,
-            ) {
-                send(0, ApplyInProgress, format!("Warning: {warning}")).await;
-            }
-
-            let pinned = {
-                let previous = raft_state.current_config().await;
-                let secrets = raft_state.secrets().await;
-                let store = secret_store.read().await;
-                super::images::pin_images(
-                    &evaluated.config,
-                    previous.as_ref(),
-                    &secrets,
-                    &store,
-                    |message| send(0, ApplyInProgress, message),
-                )
-                .await
-            };
-            let images = match pinned {
-                Ok(pinned) => {
-                    for warning in pinned.warnings {
-                        send(0, ApplyInProgress, format!("Warning: {warning}")).await;
-                    }
-                    pinned.images
-                }
-                Err(e) => {
-                    send(0, ApplyFailed, format!("Apply failed: {e}")).await;
-                    return;
-                }
-            };
-
-            let closures =
-                match build_service_closures(&evaluated.locked_ref, &gcroots, &send).await {
-                    Ok(closures) => closures,
-                    Err(e) => {
-                        send(0, ApplyFailed, format!("Apply failed: {e}")).await;
-                        return;
-                    }
-                };
-
+            // Subscribed before the revision is recorded, so its first
+            // reconcile is not missed.
             let mut updates = controller.subscribe();
-            let revision = match raft_state
-                .apply_config(crate::raft::state::Command::ApplyConfig {
-                    flake_ref: evaluated.locked_ref.clone(),
-                    config_json: evaluated.json,
-                    applied_at: unix_now(),
-                    applied_by: actor,
-                    rollback_of: None,
-                    closures,
-                    images,
-                })
-                .await
-            {
+            let revision = match pipeline.run(&flake_ref, &actor, watch, &send).await {
                 Ok(revision) => revision,
                 Err(e) => {
                     send(
                         0,
-                        ApplyFailed,
-                        format!("Apply failed: cannot record configuration: {e}"),
+                        crate::proto::ApplyStatus::ApplyFailed,
+                        format!("Apply failed: {e}"),
                     )
                     .await;
                     return;
                 }
             };
-            super::autoscaler::settle_overrides(
-                &raft_state,
-                previous_config.as_ref(),
-                &evaluated.config,
-            )
-            .await;
-            controller.trigger();
-            prune_gcroots(&gcroots, &raft_state.config_revisions().await).await;
-            if !send(
-                revision,
-                ApplyInProgress,
-                format!("Recorded revision {revision} ({})", evaluated.locked_ref),
-            )
-            .await
-            {
-                return;
-            }
 
             let Some(first) = super::controller::Controller::wait_for(&mut updates, revision).await
             else {
@@ -912,6 +823,63 @@ impl FleetControl for FleetControlService {
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn get_flake_watch(
+        &self,
+        request: Request<GetFlakeWatchRequest>,
+    ) -> Result<Response<FlakeWatchStatus>, Status> {
+        require_fleet_permission(&request, Permission::Read)?;
+        let Some(watch) = self.raft_state.flake_watch().await else {
+            return Ok(Response::new(FlakeWatchStatus::default()));
+        };
+        let check = self.flake_watcher.status().await;
+        Ok(Response::new(FlakeWatchStatus {
+            watching: true,
+            flake_ref: watch.flake_ref,
+            interval_secs: watch.interval_secs,
+            set_by: watch.set_by,
+            set_at: watch.set_at,
+            checked_at: check.checked_at,
+            locked_ref: check.locked_ref,
+            error: check.error,
+        }))
+    }
+
+    async fn stop_flake_watch(
+        &self,
+        request: Request<StopFlakeWatchRequest>,
+    ) -> Result<Response<StopFlakeWatchResponse>, Status> {
+        require_fleet_permission(&request, Permission::Deploy)?;
+        let Some(watch) = self.raft_state.flake_watch().await else {
+            return Ok(Response::new(StopFlakeWatchResponse { stopped: false }));
+        };
+        self.raft_state
+            .apply_next(crate::raft::state::Command::FlakeWatchStop)
+            .await
+            .map_err(|e| Status::internal(format!("cannot stop the watch: {e}")))?;
+        self.audit(
+            &request,
+            super::audit::AuditAction::Apply,
+            &watch.flake_ref,
+            "flake watch stopped",
+            super::audit::AuditOutcome::Success,
+        )
+        .await;
+        tracing::info!(flake_ref = %watch.flake_ref, "Flake watch stopped");
+        Ok(Response::new(StopFlakeWatchResponse { stopped: true }))
+    }
+
+    async fn check_flake_watch(
+        &self,
+        request: Request<CheckFlakeWatchRequest>,
+    ) -> Result<Response<CheckFlakeWatchResponse>, Status> {
+        require_fleet_permission(&request, Permission::Deploy)?;
+        if self.raft_state.flake_watch().await.is_none() {
+            return Err(Status::failed_precondition("no flake is being watched"));
+        }
+        self.flake_watcher.check_now();
+        Ok(Response::new(CheckFlakeWatchResponse {}))
     }
 
     async fn create_join_token(
@@ -1025,6 +993,7 @@ impl FleetControl for FleetControlService {
                 rollback_of: Some(wanted),
                 closures: target.closures.clone(),
                 images: target.images.clone(),
+                watch: None,
             })
             .await
             .map_err(|e| Status::internal(format!("cannot record configuration: {e}")))?;
@@ -2515,6 +2484,8 @@ pub struct GrpcServerConfig {
     pub leadership: super::leadership::Leadership,
     /// More background tasks to run for each term this server leads.
     pub leader_tasks: Box<dyn Fn(tokio_util::sync::CancellationToken) + Send>,
+    /// Watches the applied flake while this server leads.
+    pub flake_watcher: super::flake_watch::FlakeWatcher,
 }
 
 /// Start the gRPC server with TLS and RBAC-based authentication.
@@ -2546,6 +2517,7 @@ pub async fn serve_grpc(
         federation_listen,
         leadership,
         leader_tasks,
+        flake_watcher,
     } = config;
 
     tracing::info!(%addr, domain = %domain, "gRPC server listening (TLS + RBAC + SPIFFE)");
@@ -2649,6 +2621,7 @@ pub async fn serve_grpc(
     .with_metrics(metrics)
     .with_audit_log(audit_log.clone())
     .with_federation(federation.clone())
+    .with_flake_watcher(flake_watcher)
     .with_raft_network(super::raft_rpc::GrpcNetwork::new(
         tls.identity.clone(),
         &tls.ca_cert_pem,
@@ -2674,6 +2647,7 @@ pub async fn serve_grpc(
     let term_bundle = trust_bundle_pem.clone();
     let identity = tls.identity.clone();
     let stop_state = service.state.clone();
+    let term_pipeline = service.apply_pipeline();
     let term_gcroots = service
         .binary_cache
         .is_some()
@@ -2703,6 +2677,9 @@ pub async fn serve_grpc(
                     }
                 });
             }
+            term_pipeline
+                .flake_watcher
+                .spawn(term_pipeline.clone(), term.clone());
             controller.clone().spawn(
                 term_bundle.clone(),
                 super::controller::RECONCILE_INTERVAL,
@@ -2847,7 +2824,7 @@ fn closure_root_dir(gcroots: &std::path::Path, closures: &Closures) -> Option<st
 
 /// Build the store paths every service of `locked_ref` refers to, rooted
 /// under `gcroots`, reporting progress through `send`.
-async fn build_service_closures<F, Fut>(
+pub(super) async fn build_service_closures<F, Fut>(
     locked_ref: &str,
     gcroots: &std::path::Path,
     send: &F,
@@ -2949,7 +2926,10 @@ async fn root_closures(
 }
 
 /// Drop GC roots of closures no retained revision uses.
-async fn prune_gcroots(gcroots: &std::path::Path, retained: &[crate::raft::state::ConfigRevision]) {
+pub(super) async fn prune_gcroots(
+    gcroots: &std::path::Path,
+    retained: &[crate::raft::state::ConfigRevision],
+) {
     let keep: std::collections::HashSet<std::path::PathBuf> = retained
         .iter()
         .filter_map(|r| closure_root_dir(gcroots, &r.closures))
@@ -2970,7 +2950,7 @@ async fn prune_gcroots(gcroots: &std::path::Path, retained: &[crate::raft::state
     }
 }
 
-fn unix_now() -> u64 {
+pub(super) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

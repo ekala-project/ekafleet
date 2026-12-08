@@ -186,6 +186,13 @@ enum Command {
         )]
         node_eviction_timeout: u64,
 
+        /// File holding the shared secret GitHub (`X-Hub-Signature-256`) and
+        /// GitLab (`X-Gitlab-Token`) push webhooks prove themselves with to
+        /// `POST /v1/flake-watch/check`. Without it only bearer tokens can
+        /// ask for a check.
+        #[arg(long, env = "EKAFLEET_FLAKE_WEBHOOK_SECRET_FILE")]
+        flake_webhook_secret_file: Option<PathBuf>,
+
         /// Admin bearer token for the API. Prefer --token-file: argv is
         /// readable by every local user.
         #[arg(long, env = "EKAFLEET_TOKEN", required_unless_present = "token_file")]
@@ -343,6 +350,17 @@ enum Command {
         /// Keep streaming the server's later reconciles (alias: --watch)
         #[arg(long, visible_alias = "watch")]
         follow: bool,
+
+        /// Keep watching the flake: the server re-locks it this often
+        /// (default 5m; 30s to 24h) and applies each new revision. Any
+        /// other apply or rollback, or `flake-watch stop`, ends the watch.
+        #[arg(
+            long,
+            value_name = "INTERVAL",
+            num_args = 0..=1,
+            default_missing_value = "5m"
+        )]
+        watch_flake: Option<String>,
     },
 
     /// Fleet health overview
@@ -350,6 +368,12 @@ enum Command {
 
     /// Detect state divergence
     Drift {},
+
+    /// Show, stop or trigger the flake watch (`apply --watch-flake`)
+    FlakeWatch {
+        #[command(subcommand)]
+        action: FlakeWatchAction,
+    },
 
     /// List applied configuration revisions
     History {},
@@ -666,6 +690,16 @@ enum ContextAction {
         /// The context's name
         name: String,
     },
+}
+
+#[derive(Subcommand)]
+enum FlakeWatchAction {
+    /// Show the watched flake and the leader's last check of it
+    Show,
+    /// Stop watching, leaving the current revision applied
+    Stop,
+    /// Check the watched flake now instead of at the next interval
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -1235,6 +1269,7 @@ async fn main() -> anyhow::Result<()> {
             http_tls_cert,
             http_tls_key,
             node_eviction_timeout,
+            flake_webhook_secret_file,
             token,
             token_file,
             domain,
@@ -1284,6 +1319,7 @@ async fn main() -> anyhow::Result<()> {
                     http_tls_cert,
                     http_tls_key,
                 )?,
+                flake_webhook_secret_file,
             })
             .await?
         }
@@ -1329,7 +1365,14 @@ async fn main() -> anyhow::Result<()> {
             flake,
             auto_approve,
             follow,
-        } => commands::cmd_apply(flake, auto_approve, follow, server).await?,
+            watch_flake,
+        } => commands::cmd_apply(flake, auto_approve, follow, watch_flake, server).await?,
+
+        Command::FlakeWatch { action } => match action {
+            FlakeWatchAction::Show => commands::cmd_flake_watch_show(server, &cli.output).await?,
+            FlakeWatchAction::Stop => commands::cmd_flake_watch_stop(server).await?,
+            FlakeWatchAction::Check => commands::cmd_flake_watch_check(server).await?,
+        },
 
         Command::History {} => commands::cmd_history(server, &cli.output).await?,
 

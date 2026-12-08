@@ -78,6 +78,7 @@ ekafleet server [OPTIONS]
 | `--http-tls-cert` | — | Certificate chain (PEM) for the HTTP API instead of the server SVID, reloaded when it changes (`EKAFLEET_HTTP_TLS_CERT`); needs `--http-tls-key` |
 | `--http-tls-key` | — | Private key (PEM) of `--http-tls-cert` (`EKAFLEET_HTTP_TLS_KEY`) |
 | `--node-eviction-timeout` | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled (`EKAFLEET_NODE_EVICTION_TIMEOUT`); at least 30, same value on every server |
+| `--flake-webhook-secret-file` | | Shared secret GitHub and GitLab push webhooks use with `POST /v1/flake-watch/check` (`EKAFLEET_FLAKE_WEBHOOK_SECRET_FILE`); see [Watching a Flake](../operations/deployments.md#watching-a-flake) |
 | `--token` | | Initial admin bearer token (`EKAFLEET_TOKEN`); prefer `--token-file` |
 | `--token-file` | | File holding the admin token (`EKAFLEET_TOKEN_FILE`); one of `--token`/`--token-file` is required |
 | `--domain` | `fleet.internal` | SPIFFE trust domain for fleet identities |
@@ -163,6 +164,17 @@ ekafleet apply [OPTIONS]
 | `--flake` (alias `--config`) | `.` | Flake reference evaluated by the server |
 | `--auto-approve` | `false` | Skip the plan and confirmation prompt (required when stdin is not a terminal) |
 | `--follow` (alias `--watch`) | `false` | Keep streaming later reconciles that change something or fail |
+| `--watch-flake [INTERVAL]` | off (`5m` when given without a value) | Keep watching the flake: the leader re-locks it every INTERVAL (30s to 24h) and applies each new revision. Any other apply or rollback ends the watch |
+
+### `ekafleet flake-watch`
+
+Inspect or control the watch started by `apply --watch-flake` (see [Watching a Flake](../operations/deployments.md#watching-a-flake)).
+
+| Subcommand | Description |
+|------------|-------------|
+| `show` | The watched flake, its interval, who started it, and the leader's last check (locked reference, error). Supports `--output json` |
+| `stop` | Stop watching; the current revision stays applied (Deploy) |
+| `check` | Check the flake now instead of at the next interval (Deploy) |
 
 ### `ekafleet history`
 
@@ -577,6 +589,7 @@ All endpoints are served on the HTTP listen address (default `0.0.0.0:7402`). Al
 | `GET /v1/alerts/silences` | List alert silences |
 | `POST /v1/alerts/silences` | Create an alert silence |
 | `DELETE /v1/alerts/silences/:id` | Remove an alert silence |
+| `POST /v1/flake-watch/check` | Check the watched flake now: a Deploy bearer token, or a GitHub/GitLab push webhook signed with `--flake-webhook-secret-file`. `202` when a check starts, `409` when nothing is watched |
 | `GET /metrics` | Prometheus exposition format |
 | `GET /ui/` | Web dashboard (embedded SPA) |
 

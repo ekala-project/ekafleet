@@ -23,10 +23,11 @@ use ekafleet::proto::fleet_control_client::FleetControlClient;
 use ekafleet::proto::server_message::Payload as ServerPayload;
 use ekafleet::proto::{
     AgentMessage, ApplyRequest, ApplyStatus, CacheNarInfoRequest, CacheNarRequest,
-    CreateAclTokenRequest, CreateJoinTokenRequest, DrainRequest, EventsRequest, HealthReport,
-    HealthStatus, Heartbeat, ListConfigRevisionsRequest, ListDeploymentsRequest, ListNodesRequest,
-    LogsRequest, PlanRequest, RollbackRequest, ScaleRequest, ServiceHealth, ServiceInstance,
-    ServiceSpec, ServiceState, SnapshotRequest, StatusReport, StatusRequest,
+    CheckFlakeWatchRequest, CreateAclTokenRequest, CreateJoinTokenRequest, DrainRequest,
+    EventsRequest, GetFlakeWatchRequest, HealthReport, HealthStatus, Heartbeat,
+    ListConfigRevisionsRequest, ListDeploymentsRequest, ListNodesRequest, LogsRequest, PlanRequest,
+    RollbackRequest, ScaleRequest, ServiceHealth, ServiceInstance, ServiceSpec, ServiceState,
+    SnapshotRequest, StatusReport, StatusRequest, StopFlakeWatchRequest,
 };
 use tokio::sync::mpsc;
 use tonic::transport::{Channel, Endpoint, Identity};
@@ -44,7 +45,11 @@ fn free_addr() -> SocketAddr {
 struct Server {
     child: Child,
     grpc: SocketAddr,
+    http: SocketAddr,
 }
+
+/// The secret forge webhooks sign `POST /v1/flake-watch/check` with.
+const HOOK_SECRET: &str = "apply-hook-secret";
 
 impl Drop for Server {
     fn drop(&mut self) {
@@ -63,14 +68,18 @@ impl Server {
 async fn start(dir: &Path) -> Server {
     let token_file = dir.join("admin-token");
     std::fs::write(&token_file, ADMIN_TOKEN).unwrap();
-    let grpc = free_addr();
+    let hook_secret = dir.join("hook-secret");
+    std::fs::write(&hook_secret, format!("{HOOK_SECRET}\n")).unwrap();
+    let (grpc, http) = (free_addr(), free_addr());
     let child = Command::new(assert_cmd::cargo::cargo_bin("ekafleet"))
         .args(["server", "--data-dir"])
         .arg(dir.join("data"))
         .args(["--listen", &grpc.to_string()])
-        .args(["--http-listen", &free_addr().to_string()])
+        .args(["--http-listen", &http.to_string()])
         .arg("--token-file")
         .arg(&token_file)
+        .arg("--flake-webhook-secret-file")
+        .arg(&hook_secret)
         .env_remove("EKAFLEET_TOKEN")
         .env_remove("EKAFLEET_SEAL_PASSPHRASE")
         .env_remove("EKAFLEET_SEAL_PASSPHRASE_FILE")
@@ -79,7 +88,7 @@ async fn start(dir: &Path) -> Server {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let server = Server { child, grpc };
+    let server = Server { child, grpc, http };
     for _ in 0..300 {
         if dir.join("data/ca-cert.pem").exists()
             && tokio::net::TcpStream::connect(grpc).await.is_ok()
@@ -369,10 +378,21 @@ impl Agent {
 
 /// Run `Apply` to completion: (final status, final revision, messages).
 async fn apply(client: &mut Client, flake: &Path) -> (ApplyStatus, u64, Vec<String>) {
+    apply_watching(client, flake, 0).await
+}
+
+/// `apply`, then keep watching the flake every `watch_interval_secs` (0:
+/// stop any watch).
+async fn apply_watching(
+    client: &mut Client,
+    flake: &Path,
+    watch_interval_secs: u64,
+) -> (ApplyStatus, u64, Vec<String>) {
     let mut stream = client
         .apply(ApplyRequest {
             flake_ref: flake.display().to_string(),
             follow: false,
+            watch_interval_secs,
         })
         .await
         .unwrap()
@@ -501,6 +521,153 @@ async fn apply_rollback_and_resume_after_a_crash() {
     assert_eq!(revisions.len(), 3);
 }
 
+/// `apply --watch-flake`: the leader applies each new commit of the watched
+/// flake when asked to check (a forge webhook or `flake-watch check`), skips
+/// a commit that does not apply, and stops watching on a manual apply.
+#[tokio::test]
+async fn a_watched_flake_is_applied_as_it_moves() {
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let flake = dir.path().join("fleet");
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let identity = join_agent(&server, dir.path(), &dir.path().join("agent")).await;
+    let mut agent = connect_agent(&server, dir.path(), identity).await;
+
+    write_fleet(&flake, "/bin/v1");
+    commit(&flake);
+    let err = admin
+        .apply(ApplyRequest {
+            flake_ref: flake.display().to_string(),
+            follow: false,
+            watch_interval_secs: 5,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+    let (status, revision, messages) = apply_watching(&mut admin, &flake, 3600).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    assert_eq!(revision, 1);
+    agent.expect_command("/bin/v1").await;
+    let watch = admin
+        .get_flake_watch(GetFlakeWatchRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(watch.watching);
+    assert_eq!(watch.flake_ref, flake.display().to_string());
+    assert_eq!(watch.interval_secs, 3600);
+
+    // A push webhook: refused without the secret, then applied with it.
+    write_fleet(&flake, "/bin/v2");
+    commit_again(&flake);
+    let https = reqwest::Client::builder()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(ca_pem(dir.path()).as_bytes()).unwrap(),
+        )
+        .resolve("ekafleet", server.http)
+        .build()
+        .unwrap();
+    let hook = |token: &'static str| {
+        https
+            .post(format!(
+                "https://ekafleet:{}/v1/flake-watch/check",
+                server.http.port()
+            ))
+            .header("X-Gitlab-Token", token)
+            .body("{}")
+            .send()
+    };
+    assert_eq!(hook("guess").await.unwrap().status(), 401);
+    assert_eq!(hook(HOOK_SECRET).await.unwrap().status(), 202);
+    agent.expect_command("/bin/v2").await;
+    let current = current_revision(&mut admin).await;
+    assert_eq!(current.revision, 2);
+    assert!(
+        current.applied_by.starts_with("flake-watch ("),
+        "{}",
+        current.applied_by
+    );
+
+    // A commit that does not evaluate is reported and not recorded.
+    std::fs::write(flake.join("fleet.json"), "{ not json").unwrap();
+    commit_again(&flake);
+    admin
+        .check_flake_watch(CheckFlakeWatchRequest {})
+        .await
+        .unwrap();
+    let watch = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let watch = admin
+                .get_flake_watch(GetFlakeWatchRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+            if !watch.error.is_empty() {
+                return watch;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the failed check was never reported");
+    assert!(watch.watching, "a failed commit keeps the watch");
+    assert_eq!(current_revision(&mut admin).await.revision, 2);
+
+    // A manual apply ends the watch; so does `flake-watch stop`. (Another
+    // flake, so a check still queued on the watched one finds only the
+    // commit that already failed.)
+    let other = dir.path().join("other");
+    write_fleet(&other, "/bin/v3");
+    commit(&other);
+    let (status, revision, messages) = apply(&mut admin, &other).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    assert_eq!(revision, 3);
+    let watch = admin
+        .get_flake_watch(GetFlakeWatchRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!watch.watching);
+    let err = admin
+        .check_flake_watch(CheckFlakeWatchRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(hook(HOOK_SECRET).await.unwrap().status(), 409);
+
+    let (status, _, messages) = apply_watching(&mut admin, &other, 60).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    let stopped = admin
+        .stop_flake_watch(StopFlakeWatchRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(stopped.stopped);
+    assert!(
+        !admin
+            .get_flake_watch(GetFlakeWatchRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .watching
+    );
+}
+
+async fn current_revision(client: &mut Client) -> ekafleet::proto::ConfigRevisionInfo {
+    client
+        .list_config_revisions(ListConfigRevisionsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .revisions
+        .into_iter()
+        .find(|r| r.current)
+        .expect("no current revision")
+}
+
 /// `apply --follow`: the stream stays open after the applied revision
 /// converges, reports the later reconciliations that change something (a
 /// newer revision applied elsewhere), and skips the cycles that change
@@ -523,6 +690,7 @@ async fn following_an_apply_streams_later_reconciliations() {
         .apply(ApplyRequest {
             flake_ref: flake.display().to_string(),
             follow: true,
+            watch_interval_secs: 0,
         })
         .await
         .unwrap()
@@ -621,6 +789,7 @@ async fn viewers_cannot_apply_or_roll_back() {
         .apply(ApplyRequest {
             flake_ref: "/nonexistent".into(),
             follow: false,
+            watch_interval_secs: 0,
         })
         .await
         .unwrap_err();
@@ -1024,6 +1193,7 @@ async fn namespace_tokens_reach_only_their_own_services() {
         team.apply(ApplyRequest {
             flake_ref: flake.display().to_string(),
             follow: false,
+            watch_interval_secs: 0,
         })
         .await
         .map(drop),

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 
 use super::events::EventStore;
 use super::rbac::{Permission, TokenStore, extract_bearer_token};
@@ -211,6 +211,7 @@ pub async fn serve_http(
     tls: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
     audit_log: super::audit::AuditLog,
     leadership: Option<super::leadership::Leadership>,
+    flake_hook: FlakeHook,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let api_state = HttpApiState {
@@ -223,6 +224,21 @@ pub async fn serve_http(
         instance_tracker,
         audit_log: audit_log.clone(),
     };
+
+    // Authenticated by the handler: forge webhooks sign with a shared
+    // secret rather than a bearer token.
+    let flake_hook = FlakeHook {
+        tokens: token_store.clone(),
+        audit: audit_log.clone(),
+        ..flake_hook
+    };
+    let hook_routes = Router::new()
+        .route("/v1/flake-watch/check", post(rest_flake_watch_check))
+        .with_state(flake_hook)
+        .layer(axum::middleware::from_fn_with_state(
+            leadership.clone(),
+            require_leader,
+        ));
 
     let authenticated_routes = Router::new()
         .route("/metrics", get(metrics_handler))
@@ -280,6 +296,7 @@ pub async fn serve_http(
                 }
             }),
         )
+        .merge(hook_routes)
         .merge(authenticated_routes);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -768,6 +785,67 @@ async fn require_leader(
             .insert(super::leadership::LEADER_METADATA, value);
     }
     response
+}
+
+/// What `POST /v1/flake-watch/check` needs.
+#[derive(Clone)]
+pub struct FlakeHook {
+    pub watcher: super::flake_watch::FlakeWatcher,
+    pub secret: super::flake_watch::WebhookSecret,
+    pub raft_state: crate::raft::state::FleetStateMachine,
+    /// Filled in by [`serve_http`].
+    pub tokens: TokenStore,
+    pub audit: super::audit::AuditLog,
+}
+
+/// Ask the leader to check the watched flake now: for CI jobs (a Deploy
+/// bearer token) and GitHub or GitLab push webhooks (the shared secret).
+async fn rest_flake_watch_check(
+    axum::extract::State(hook): axum::extract::State<FlakeHook>,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use super::flake_watch::{HookCaller, HookError, authorize_hook};
+    let remote = Some(remote.ip());
+    let caller = match authorize_hook(&headers, &body, &hook.tokens, &hook.secret) {
+        Ok(caller) => caller,
+        Err(e) => {
+            let status = match e {
+                HookError::Forbidden => StatusCode::FORBIDDEN,
+                _ => StatusCode::UNAUTHORIZED,
+            };
+            if let Some(action) = super::access_audit::classify_http(status) {
+                let authorization = headers.get("authorization").and_then(|v| v.to_str().ok());
+                let actor = super::access_audit::actor(&hook.tokens, authorization, None);
+                hook.audit
+                    .record(
+                        &actor,
+                        action,
+                        "POST /v1/flake-watch/check",
+                        &super::access_audit::detail(&e.to_string(), remote),
+                        super::audit::AuditOutcome::Denied,
+                    )
+                    .await;
+            }
+            return (status, format!("{e}\n")).into_response();
+        }
+    };
+    let Some(watch) = hook.raft_state.flake_watch().await else {
+        return (StatusCode::CONFLICT, "no flake is being watched\n").into_response();
+    };
+    let actor = match &caller {
+        HookCaller::Token(name) => name.clone(),
+        HookCaller::GitHub => "github-webhook".to_string(),
+        HookCaller::GitLab => "gitlab-webhook".to_string(),
+    };
+    tracing::info!(%actor, flake_ref = %watch.flake_ref, "Flake watch check requested");
+    hook.watcher.check_now();
+    (
+        StatusCode::ACCEPTED,
+        axum::Json(serde_json::json!({ "flake_ref": watch.flake_ref, "checking": true })),
+    )
+        .into_response()
 }
 
 /// Authenticate and authorize an HTTP API request, auditing refusals.

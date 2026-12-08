@@ -27,9 +27,15 @@ pkgs.testers.nixosTest {
         mode = "0400";
       };
 
+      environment.etc."ekafleet-flake-webhook" = {
+        text = "hook-secret";
+        mode = "0400";
+      };
+
       services.ekafleet.server = {
         enable = true;
         tokenFile = "/etc/ekafleet-admin-token";
+        flakeWebhookSecretFile = "/etc/ekafleet-flake-webhook";
       };
 
       networking.firewall.allowedTCPPorts = [
@@ -37,7 +43,10 @@ pkgs.testers.nixosTest {
         7402
       ];
 
-      environment.systemPackages = [ pkgs.jq ];
+      environment.systemPackages = [
+        pkgs.jq
+        pkgs.openssl
+      ];
     };
 
   nodes.custom =
@@ -236,5 +245,25 @@ pkgs.testers.nixosTest {
     )
     custom.fail(REST)
     assert custom.succeed("systemctl show -p MainPID --value ekafleet-server.service").strip() == pid
+
+    # ── Flake watch push webhook ──
+
+    def check(headers):
+        return machine.succeed(
+            f"curl -s -o /dev/null -w '%{{http_code}}' -X POST {headers} "
+            "-d '{}' https://ekafleet:7402/v1/flake-watch/check"
+        ).strip()
+
+    # The secret from flakeWebhookSecretFile authenticates; nothing is
+    # watched yet, so the check is refused with 409.
+    assert check("") == "401"
+    assert check("-H 'X-Gitlab-Token: guess'") == "401"
+    assert check("-H 'X-Gitlab-Token: hook-secret'") == "409"
+    signature = machine.succeed(
+        "printf '{}' | openssl dgst -sha256 -hmac hook-secret | sed 's/.* //'"
+    ).strip()
+    assert check(f"-H 'X-Hub-Signature-256: sha256={signature}'") == "409"
+    assert check("-H 'X-Hub-Signature-256: sha256=00'") == "401"
+    assert check(AUTH) == "409"
   '';
 }

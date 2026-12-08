@@ -60,6 +60,19 @@ pub struct JoinTokenRecord {
     pub host_key: Option<String>,
 }
 
+/// A flake the leader re-locks periodically, applying each new revision
+/// (`ekafleet apply --watch`). Set and cleared by [`Command::ApplyConfig`],
+/// so a manual apply or rollback stops the watch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlakeWatch {
+    /// The unlocked reference, e.g. `github:org/fleet#fleet`.
+    pub flake_ref: String,
+    pub interval_secs: u64,
+    /// Principal that started the watch.
+    pub set_by: String,
+    pub set_at: u64,
+}
+
 /// Write access to the state; refreshes the [`AclView`] when dropped.
 pub(super) struct StateWrite<'a> {
     guard: RwLockWriteGuard<'a, StateMachineInner>,
@@ -171,6 +184,9 @@ pub(super) struct StateMachineInner {
     /// Join tokens, by digest.
     #[serde(default)]
     join_tokens: BTreeMap<String, JoinTokenRecord>,
+    /// The flake being watched, if any.
+    #[serde(default)]
+    flake_watch: Option<FlakeWatch>,
     /// Identifies the current fleet key without revealing it (see
     /// `server::secrets::key_check`), so a server can tell its own copy
     /// is out of date.
@@ -352,7 +368,12 @@ pub enum Command {
         closures: BTreeMap<String, Vec<String>>,
         #[serde(default)]
         images: BTreeMap<String, String>,
+        /// The watch to keep after this revision; `None` stops any watch.
+        #[serde(default)]
+        watch: Option<FlakeWatch>,
     },
+    /// Stop watching the flake, leaving the current revision.
+    FlakeWatchStop,
     Deploy {
         service_name: String,
         store_path: String,
@@ -946,7 +967,9 @@ impl FleetStateMachine {
                 rollback_of,
                 closures,
                 images,
+                watch,
             } => {
+                state.flake_watch = watch;
                 let revision = state.config_revisions.last().map_or(1, |r| r.revision + 1);
                 state.config_revisions.push(ConfigRevision {
                     revision,
@@ -963,6 +986,9 @@ impl FleetStateMachine {
                     .len()
                     .saturating_sub(MAX_CONFIG_REVISIONS);
                 state.config_revisions.drain(..excess);
+            }
+            Command::FlakeWatchStop => {
+                state.flake_watch = None;
             }
             Command::AllocateNamespaceSubnet { namespace, octet } => {
                 state.namespace_subnets.insert(namespace, octet);
@@ -1107,6 +1133,11 @@ impl FleetStateMachine {
     /// The configuration the server currently reconciles toward.
     pub async fn current_config(&self) -> Option<ConfigRevision> {
         self.inner.read().await.config_revisions.last().cloned()
+    }
+
+    /// The flake being watched, if any.
+    pub async fn flake_watch(&self) -> Option<FlakeWatch> {
+        self.inner.read().await.flake_watch.clone()
     }
 
     /// Retained configuration revisions, oldest first.
@@ -1912,7 +1943,47 @@ mod tests {
             rollback_of,
             closures: BTreeMap::new(),
             images: BTreeMap::new(),
+            watch: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_flake_watch_follows_its_revisions_and_survives_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RaftStorage::new(dir.path(), &[3u8; 32]));
+        storage.initialize().await.unwrap();
+        let sm = FleetStateMachine::with_log(storage);
+        let watch = FlakeWatch {
+            flake_ref: "github:org/fleet".into(),
+            interval_secs: 300,
+            set_by: "admin".into(),
+            set_at: 1,
+        };
+        let watched = |flake_ref: &str| {
+            let mut command = apply_config_cmd(flake_ref, None);
+            if let Command::ApplyConfig { watch: w, .. } = &mut command {
+                *w = Some(watch.clone());
+            }
+            command
+        };
+        sm.apply_config(watched("r1")).await.unwrap();
+        assert_eq!(sm.flake_watch().await.as_ref(), Some(&watch));
+
+        let restarted =
+            FleetStateMachine::with_log(Arc::new(RaftStorage::new(dir.path(), &[3u8; 32])));
+        restarted.load().await.unwrap();
+        assert_eq!(restarted.flake_watch().await.as_ref(), Some(&watch));
+
+        // A plain apply (or rollback) ends the watch; so does a stop.
+        restarted
+            .apply_config(apply_config_cmd("r2", None))
+            .await
+            .unwrap();
+        assert_eq!(restarted.flake_watch().await, None);
+        restarted.apply_config(watched("r3")).await.unwrap();
+        restarted.apply_next(Command::FlakeWatchStop).await.unwrap();
+        assert_eq!(restarted.flake_watch().await, None);
+        assert_eq!(restarted.current_config().await.unwrap().flake_ref, "r3");
     }
 
     #[tokio::test]

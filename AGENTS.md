@@ -109,6 +109,8 @@ src/
 │   ├── bootstrap.rs     # FleetBootstrap: join-token attestation → node SVID
 │   ├── cache.rs         # ed25519-signed binary cache for service closures (CacheGet)
 │   ├── controller.rs    # Server-owned reconciliation of config revisions (leader)
+│   ├── apply.rs         # Apply pipeline: eval, validate, admit, pin images, build, record
+│   ├── flake_watch.rs   # Leader re-locks a watched flake and applies new revisions; push webhooks
 │   ├── images.rs        # Pins container image tags to verified digests at apply
 │   ├── mesh.rs          # Mesh IP assignment + signed WireGuard peer distribution
 │   ├── netpolicy.rs     # Per-node nftables policy from allowedCallers/egressRules
@@ -312,7 +314,7 @@ Do not commit with attribution lines (no `Co-Authored-By`).
 - **`#[allow(dead_code)]`** on modules in `lib.rs` is intentional during buildout.
   Do not remove these unless you've verified all items in the module are used.
 - **CLI commands**: `server`, `agent`, `dev`, `plan`, `apply`, `status`, `drift`,
-  `rollback`, `capacity`, `services`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
+  `rollback`, `flake-watch show/stop/check`, `capacity`, `services`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
   `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
   `acl token create/list/revoke`, `secret set/list/delete/versions/rollback/leases/revoke`,
   `transit key create/rotate/list/delete`, `transit encrypt/decrypt`, `generation list/switch/diff`,

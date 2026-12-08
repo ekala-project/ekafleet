@@ -223,6 +223,7 @@ pub async fn cmd_dev(
         node_eviction_timeout: server::DEFAULT_NODE_EVICTION_TIMEOUT,
         // A local playground: plain HTTP on the dev token.
         http_tls: server::http_tls::HttpTls::Off,
+        flake_webhook_secret_file: None,
     };
 
     server::run(config).await?;
@@ -410,10 +411,15 @@ pub async fn cmd_apply(
     flake: String,
     auto_approve: bool,
     follow: bool,
+    watch_flake: Option<String>,
     server: String,
 ) -> anyhow::Result<()> {
     use std::io::IsTerminal;
     let flake_ref = resolve_flake_ref(&flake);
+    let watch_interval_secs = match watch_flake {
+        Some(interval) => watch_interval(&interval)?.as_secs(),
+        None => 0,
+    };
     let mut client = connect_server(&server).await?;
 
     if !auto_approve {
@@ -437,7 +443,11 @@ pub async fn cmd_apply(
     }
 
     let mut stream = client
-        .apply(ekafleet::proto::ApplyRequest { flake_ref, follow })
+        .apply(ekafleet::proto::ApplyRequest {
+            flake_ref: flake_ref.clone(),
+            follow,
+            watch_interval_secs,
+        })
         .await?
         .into_inner();
 
@@ -456,6 +466,114 @@ pub async fn cmd_apply(
     if failed {
         anyhow::bail!("Apply failed");
     }
+    if watch_interval_secs > 0 {
+        println!(
+            "Watching {flake_ref}: the server checks it every {} and applies each new revision.",
+            describe_secs(watch_interval_secs)
+        );
+    }
+    Ok(())
+}
+
+/// `--watch-flake` interval, checked here so a bad value fails before
+/// connecting.
+fn watch_interval(text: &str) -> anyhow::Result<std::time::Duration> {
+    let interval = parse_duration(text)?;
+    let (min, max) = (
+        ekafleet::server::flake_watch::MIN_INTERVAL,
+        ekafleet::server::flake_watch::MAX_INTERVAL,
+    );
+    if !(min..=max).contains(&interval) {
+        anyhow::bail!(
+            "--watch-flake interval must be between {} and {}",
+            describe_secs(min.as_secs()),
+            describe_secs(max.as_secs())
+        );
+    }
+    Ok(interval)
+}
+
+/// `90` → "1m30s", `3600` → "1h".
+fn describe_secs(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    let mut out = String::new();
+    for (n, unit) in [(h, "h"), (m, "m"), (s, "s")] {
+        if n > 0 {
+            out.push_str(&format!("{n}{unit}"));
+        }
+    }
+    if out.is_empty() { "0s".into() } else { out }
+}
+
+pub async fn cmd_flake_watch_show(server: String, output: &OutputFormat) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let watch = client
+        .get_flake_watch(ekafleet::proto::GetFlakeWatchRequest {})
+        .await?
+        .into_inner();
+    if matches!(output, OutputFormat::Json) {
+        let json = if watch.watching {
+            serde_json::json!({
+                "watching": true,
+                "flakeRef": watch.flake_ref,
+                "intervalSecs": watch.interval_secs,
+                "setBy": watch.set_by,
+                "setAt": watch.set_at,
+                "checkedAt": (watch.checked_at > 0).then_some(watch.checked_at),
+                "lockedRef": (!watch.locked_ref.is_empty()).then_some(&watch.locked_ref),
+                "error": (!watch.error.is_empty()).then_some(&watch.error),
+            })
+        } else {
+            serde_json::json!({ "watching": false })
+        };
+        println!("{}", serde_json::to_string_pretty(&json)?);
+        return Ok(());
+    }
+    if !watch.watching {
+        println!("No flake is being watched (start one with `ekafleet apply --watch-flake`).");
+        return Ok(());
+    }
+    println!("Flake:     {}", watch.flake_ref);
+    println!("Interval:  {}", describe_secs(watch.interval_secs));
+    println!("Started:   {} by {}", ago(watch.set_at), watch.set_by);
+    if watch.checked_at == 0 {
+        println!("Checked:   not yet by this leader");
+    } else {
+        println!("Checked:   {}", ago(watch.checked_at));
+        if !watch.locked_ref.is_empty() {
+            println!("Locked:    {}", watch.locked_ref);
+        }
+    }
+    if !watch.error.is_empty() {
+        println!("Error:     {}", watch.error);
+    }
+    Ok(())
+}
+
+pub async fn cmd_flake_watch_stop(server: String) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let stopped = client
+        .stop_flake_watch(ekafleet::proto::StopFlakeWatchRequest {})
+        .await?
+        .into_inner()
+        .stopped;
+    println!(
+        "{}",
+        if stopped {
+            "Stopped watching the flake; the current revision stays applied."
+        } else {
+            "No flake was being watched."
+        }
+    );
+    Ok(())
+}
+
+pub async fn cmd_flake_watch_check(server: String) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    client
+        .check_flake_watch(ekafleet::proto::CheckFlakeWatchRequest {})
+        .await?;
+    println!("The leader is checking the watched flake (see `ekafleet flake-watch show`).");
     Ok(())
 }
 
