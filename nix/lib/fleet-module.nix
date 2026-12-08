@@ -516,6 +516,11 @@ let
       ];
       default = "checks";
     };
+    keepBlue = mkOption {
+      type = types.ints.unsigned;
+      default = 300;
+      description = "blue-green: seconds blue keeps running after traffic switches to green, ready to switch back.";
+    };
   };
 
   toleration = strictSubmodule {

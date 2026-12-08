@@ -1996,6 +1996,20 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
     }
 
     for (name, service) in &config.services {
+        // Green starts on other nodes and blue is retired: there is no
+        // place for volumes or a replica per node to carry over.
+        if service.scheduling.update.strategy == scheduling::UpdateStrategy::BlueGreen {
+            if service.scheduling.job_type != JobType::Service {
+                errors.push(format!(
+                    "service '{name}': strategy 'blue-green' needs type 'service'"
+                ));
+            }
+            if !service.volumes.is_empty() {
+                errors.push(format!(
+                    "service '{name}': strategy 'blue-green' cannot carry volumes to the green nodes"
+                ));
+            }
+        }
         for (i, rule) in service.identity.egress_rules.iter().enumerate() {
             if let Err(e) = parse_ipv4_cidr(&rule.dest_cidr) {
                 errors.push(format!("service '{name}' egressRules[{i}].destCidr: {e}"));
@@ -2532,6 +2546,36 @@ mod nix_module_tests {
         ] {
             assert!(errors.contains(expected), "{expected}: {errors}");
         }
+    }
+
+    #[test]
+    fn blue_green_needs_a_service_without_volumes() {
+        let config = |scheduling: serde_json::Value, volumes: serde_json::Value| -> FleetConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "domain": "fleet.test",
+                "services": {"api": {
+                    "command": "/bin/api",
+                    "scheduling": scheduling,
+                    "volumes": volumes,
+                }},
+            }))
+            .unwrap()
+        };
+        let ok = config(
+            serde_json::json!({"update": {"strategy": "blue-green", "keepBlue": 60}}),
+            serde_json::json!([]),
+        );
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        assert_eq!(ok.services["api"].scheduling.update.keep_blue_secs, 60);
+
+        let bad = config(
+            serde_json::json!({"type": "stateful", "update": {"strategy": "blue-green"}}),
+            serde_json::json!([{"name": "data", "mountPath": "/var/lib/api"}]),
+        );
+        let errors = validate(&bad).unwrap_err().join("\n");
+        assert!(errors.contains("needs type 'service'"), "{errors}");
+        assert!(errors.contains("cannot carry volumes"), "{errors}");
     }
 
     #[test]

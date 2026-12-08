@@ -87,17 +87,29 @@ update = {
 
 ### Blue-Green
 
-Deploys the new version to every target node at once and waits for all instances to become healthy. If any node is unreachable or fails the health gate, every node that received the new version is rolled back to the previous one, so the fleet is never left half-updated.
+Starts a full set of the new version (green) on nodes the running version (blue) does not use, while blue keeps serving. Traffic moves only once green is healthy, and blue stays warm for a while so a switch back is instant.
 
-The update is currently performed in place: the previous (blue) instances are replaced rather than kept running alongside green, and there is no separate traffic-switch step.
+1. **Staging.** Green is placed with every replica on a node blue does not use. DNS and ingress keep answering with blue only. If the fleet has too few other nodes for a full green set, blue keeps serving and the cutover is retried each reconcile.
+2. **Switch.** Once every green replica has been running, and healthy if it is probed, for `minHealthyTime`, DNS and ingress switch to green. Blue keeps running idle.
+3. **Retire.** After `keepBlue` seconds blue stops, and green becomes the service's version.
+
+If green is not healthy within `healthyDeadline` of being staged, the cutover fails. Green stops and blue keeps serving, and nothing is retried until the service's configuration changes again (including back to blue's). With `autoRevert`, a green that turns unhealthy during the `keepBlue` window switches traffic back to blue.
+
+Only a change to the service itself starts a cutover. Changing its `scheduling` (replicas, constraints) moves replicas as usual. Between deployments a blue-green service stays on its nodes and moves only when one can no longer run it. The first deployment, which has no blue to keep, is made in place.
 
 ```nix
 update = {
   strategy = "blue-green";
   minHealthyTime = 10;
   healthyDeadline = 300;
+  keepBlue = 300;   # seconds blue stays warm after the switch (default: 300)
+  autoRevert = true;
 };
 ```
+
+Blue-green needs `type = "service"` and no volumes, because green starts on other nodes. Each node runs only one version of a service, so the fleet needs room for two full sets of replicas during a cutover.
+
+`ekafleet deployment promote <service>` switches to a healthy green now, or retires a warm blue now. `ekafleet deployment fail <service>` switches traffic back to blue and stops green. Each step is recorded as a `deploy.bluegreen.staged`, `.switched`, `.failed` or `.retired` event.
 
 ### Auto-promote
 

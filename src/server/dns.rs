@@ -79,14 +79,15 @@ impl DnsInputs {
             }
         }
         let (_, services, _) = state.fleet_status().await;
+        // The idle side of a blue-green cutover runs but takes no traffic.
+        let hidden = state.hidden_replicas().await;
         for service in services {
             for instance in service.instances {
                 let running = instance.state == ServiceState::ServiceRunning as i32;
                 let unhealthy = instance.health == HealthStatus::Unhealthy as i32;
-                if running && !unhealthy {
-                    inputs
-                        .serving
-                        .insert((instance.node_id, service.name.clone()));
+                let replica = (instance.node_id, service.name.clone());
+                if running && !unhealthy && !hidden.contains(&replica) {
+                    inputs.serving.insert(replica);
                 }
             }
         }

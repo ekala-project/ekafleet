@@ -34,6 +34,8 @@ pub(super) fn evaluate_operator(actual: Option<&str>, op: &str, expected: &str) 
                 .map(|r| r.is_match(a))
                 .unwrap_or(false)
         }),
+        "in" => actual.is_some_and(|a| expected.split(',').any(|v| v.trim() == a)),
+        "not_in" => actual.is_none_or(|a| expected.split(',').all(|v| v.trim() != a)),
         "is_set" => actual.is_some(),
         "is_not_set" => actual.is_none(),
         _ => false,
@@ -52,14 +54,6 @@ pub(super) fn passes_constraints(
 
         let passes = match constraint.op.as_str() {
             // Constraint-specific operators not in evaluate_operator
-            "in" => {
-                let values: Vec<&str> = expected.split(',').map(|s| s.trim()).collect();
-                actual.as_deref().is_some_and(|a| values.contains(&a))
-            }
-            "not_in" => {
-                let values: Vec<&str> = expected.split(',').map(|s| s.trim()).collect();
-                actual.as_deref().is_none_or(|a| !values.contains(&a))
-            }
             "set_contains" => actual.as_deref().is_some_and(|a| {
                 let attr_items: std::collections::HashSet<&str> =
                     a.split(',').map(|s| s.trim()).collect();
@@ -99,6 +93,8 @@ pub(super) fn passes_constraints(
                     "lte",
                     "regexp",
                     "matches",
+                    "in",
+                    "not_in",
                     "is_set",
                     "is_not_set",
                 ]

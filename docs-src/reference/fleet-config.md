@@ -360,6 +360,7 @@ update = {
   autoPromote      = false;      # Auto-promote canaries when healthy (default: false)
   progressDeadline = 600;        # Overall deployment timeout in seconds (optional)
   healthCheck      = "checks";   # "checks", "taskStates", or "manual" (default: "checks")
+  keepBlue         = 300;        # blue-green: seconds blue stays warm after the switch (default: 300)
 };
 ```
 

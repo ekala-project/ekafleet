@@ -29,7 +29,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P1.5 Non-NixOS support | **Partial** | Example + `nix profile` fallback; no VM/container test |
 | P1.6 Generation retention | Done | `GenerationRetention` + module options; both bounds can be combined |
 | P2.1 Promote/fail RPCs | Done | Pending-canary registry, real promote/fail |
-| P2.2 Blue-green | **Partial** | All-or-nothing in-place cutover; no parallel blue/green or traffic switch |
+| P2.2 Blue-green | Done | Green on other nodes, health gate, DNS + ingress switch, warm blue for `keepBlue` |
 | P2.3 Migration failure handling | **Partial** | Partial-failure semantics done; no destination health gate |
 | P2.4 cgroup enforcement | Done | `to_cgroup_controls` → systemd directives |
 | P2.5 Agent re-adopts units | Done | `adopt_existing_units` at agent startup |
@@ -214,24 +214,31 @@ Follow-ups:
   "Fail a stuck deployment".
 - There is no RPC-level or VM test.
 
-### P2.2 Blue-green deployment incomplete — **Partial**
+### P2.2 Blue-green deployment — **Done**
 
-**Exists** (commit b6547d7): `execute_blue_green` (`src/server/deployer.rs:588`)
-sends the new version to every target node, gates on all instances becoming
-healthy (`wait_healthy`), and on an unreachable node or health timeout calls
-`abort_blue_green` (`deployer.rs:661`) to roll every node that received green back
-to the previous store path. Unit tests: `blue_green_empty_plan_is_noop`,
-`blue_green_unreachable_green_aborts_cutover`,
-`blue_green_unhealthy_green_aborts_cutover`.
+`src/server/bluegreen.rs` keeps a per-service record in Raft (KV
+`blue-green/<service>`): blue's configuration and nodes, and the cutover in
+progress. When an applied configuration changes a `blue-green` service (anything
+but its `scheduling`), the reconciler schedules a full green set with a
+`name not_in <blue nodes>` constraint and runs both versions, each node with its
+own spec. DNS and ingress leave the idle side out (`FleetState` hidden replicas,
+filtered in `DnsInputs::gather`). The leader's `bluegreen::Driver` switches
+traffic once every green replica has been healthy for `minHealthyTime`, keeps
+blue running for `update.keepBlue` seconds (switching back on `autoRevert` if
+green turns unhealthy), then records green as the deployment and retires blue.
+Green missing `healthyDeadline` fails and stops, and blue keeps serving until the
+configuration changes. `deployment promote` switches early or retires blue, and
+`deployment fail` switches back. Between deployments a heavy `name in` affinity
+keeps the service on its nodes. The first deployment is made in place.
+Validation requires `type = "service"` and no volumes.
 
-**Remaining**: this is an all-or-nothing *in-place* update, not true blue-green.
-- The agent does nothing strategy-specific with `DeployStrategy::BlueGreen`.
-  Green replaces blue on each node, so blue is not kept running alongside green.
-- There is no proxy or DNS traffic switch.
-- There is no post-cutover window to switch back while blue is still warm.
+Tests: `blue_green_stages_green_on_other_nodes_then_switches_and_retires_blue`,
+`a_failed_green_stops_and_blue_keeps_serving_until_the_config_changes`
+(reconciler), the `bluegreen` unit tests, `blue_green_needs_a_service_without_volumes`.
+Scheduler affinities now evaluate `in`/`not_in`, which they ignored before.
 
-Docs (`configuration.md`, `comparison.md`) describe "deploy all, then switch
-traffic".
+**Remaining**: no VM test of a cutover. While both versions run, the scheduler
+does not count blue's resources on its nodes.
 
 ### P2.3 Reschedule volume-migration failure handling is thin — **Partial**
 
@@ -394,5 +401,5 @@ Follow-ups:
 2. ~~**P0.4**, **P1.4**~~: done.
 3. ~~**P1.1** configurable dead-node eviction and flake watching~~: done.
 4. **P1.3**: hardware/instance attestation (TPM, cloud instance identity).
-5. Remaining Partial P1/P2 items (P2.2 true blue-green, ~~P2.7
+5. Remaining Partial P1/P2 items (~~P2.2 true blue-green~~, ~~P2.7
    default to `evalFleet`~~, ~~P2.8/P2.9 UX~~), then tests for each.

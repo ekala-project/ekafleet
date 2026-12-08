@@ -31,6 +31,8 @@ pub struct ReconcilePlan {
     pub has_changes: bool,
     /// Services blocked from deployment due to policy violations.
     pub policy_blocked: Vec<PolicyBlock>,
+    /// Blue-green services between versions: their ops place green only.
+    pub blue_green: HashMap<String, super::bluegreen::Stage>,
 }
 
 /// A service that was blocked from deployment by a policy rule.
@@ -238,10 +240,17 @@ pub async fn compute_plan(
     raft_state: &FleetStateMachine,
 ) -> ReconcilePlan {
     let SchedulingInputs {
-        services,
+        mut services,
         machines,
         mut current_placements,
     } = scheduling_inputs(desired, state, instance_tracker, raft_state).await;
+    // Green replicas of a blue-green cutover go to nodes blue does not use.
+    let blue_green = super::bluegreen::stages(desired, raft_state).await;
+    super::bluegreen::constrain(
+        &mut services,
+        &blue_green,
+        &super::bluegreen::records(raft_state).await,
+    );
     // Instances `ekafleet rebalance` asked to move prefer their destination.
     for ((service, instance), node) in raft_state.placement_moves().await {
         current_placements.insert((service, instance), node);
@@ -335,7 +344,7 @@ pub async fn compute_plan(
 
     // Detect services that should be destroyed (in current but not desired)
     for svc in &current_services {
-        if !placements_by_service.contains_key(&svc.name) {
+        if !placements_by_service.contains_key(&svc.name) && !blue_green.contains_key(&svc.name) {
             destroys.push(ServiceOp {
                 service_name: svc.name.clone(),
                 placements: vec![],
@@ -450,10 +459,13 @@ pub async fn compute_plan(
         updates.retain(|op| !blocked_services.contains(&op.service_name));
     }
 
+    // A service between versions runs two of them, which only an applied
+    // plan assigns.
     let has_changes = !creates.is_empty()
         || !updates.is_empty()
         || !destroys.is_empty()
-        || !reschedules.is_empty();
+        || !reschedules.is_empty()
+        || !blue_green.is_empty();
 
     ReconcilePlan {
         creates,
@@ -462,6 +474,7 @@ pub async fn compute_plan(
         reschedules,
         has_changes,
         policy_blocked,
+        blue_green,
     }
 }
 
@@ -476,6 +489,14 @@ fn probe_port(cfg: &config::ServiceConfig) -> Option<&config::PortConfig> {
             || p.readiness.is_some()
             || p.startup.is_some()
     })
+}
+
+/// Whether the agent reports readiness for `cfg`: a readiness, unified or
+/// liveness probe is declared (readiness falls back to the others); a
+/// startup probe alone reports none.
+pub(super) fn health_checked(cfg: &config::ServiceConfig) -> bool {
+    probe_port(cfg)
+        .is_some_and(|p| p.readiness.is_some() || p.health_check.is_some() || p.liveness.is_some())
 }
 
 /// Convert a fleet `ServiceConfig` to a proto `ServiceSpec` for sending to agents.
@@ -650,12 +671,17 @@ fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::pro
 /// keeps whatever spec it was last assigned for them. Store paths carry over
 /// from the node's previous assignment; new placements get theirs from the
 /// deployer.
+///
+/// A blue-green service between versions runs blue on blue's nodes and
+/// green where the plan placed it, each with its own version; `withheld`
+/// ones run blue only.
 async fn send_desired_state(
     desired: &FleetConfig,
     plan: &ReconcilePlan,
     state: &FleetState,
     raft_state: &FleetStateMachine,
     keep_previous: &std::collections::HashSet<String>,
+    withheld: &std::collections::HashSet<String>,
 ) -> Result<(), crate::raft::RaftError> {
     let mut nodes: std::collections::BTreeSet<String> =
         state.connected_nodes().await.into_iter().collect();
@@ -673,33 +699,68 @@ async fn send_desired_state(
         .iter()
         .chain(plan.updates.iter())
         .chain(plan.reschedules.iter())
-        .filter(|op| !keep_previous.contains(&op.service_name));
+        .filter(|op| !keep_previous.contains(&op.service_name))
+        .filter(|op| !withheld.contains(&op.service_name));
+    // Blue of each service between versions, on blue's nodes.
+    let blue_ops: Vec<(&String, &config::ServiceConfig, Vec<Placement>)> = plan
+        .blue_green
+        .iter()
+        .filter(|(name, _)| !keep_previous.contains(*name))
+        .map(|(name, stage)| {
+            let placements = stage
+                .blue_nodes
+                .iter()
+                .map(|node| Placement {
+                    service_name: name.clone(),
+                    instance_id: format!("{name}@{node}"),
+                    machine_name: node.clone(),
+                })
+                .collect();
+            (name, &stage.blue, placements)
+        })
+        .collect();
+    let all_ops = all_ops
+        .filter_map(|op| {
+            let cfg = desired.services.get(&op.service_name)?;
+            Some((&op.service_name, cfg, op.placements.clone()))
+        })
+        .chain(blue_ops);
 
-    for op in all_ops {
-        let Some(cfg) = desired.services.get(&op.service_name) else {
-            continue;
-        };
-        let spec = service_config_to_spec(&op.service_name, cfg);
+    for (service_name, cfg, placements) in all_ops {
+        let spec = service_config_to_spec(service_name, cfg);
         let isolated = !crate::agent::netns::is_default_namespace(&cfg.namespace);
+        // Both versions of a blue-green cutover run as specified here: the
+        // deployer does not take part.
+        let versioned = plan.blue_green.contains_key(service_name);
 
-        for placement in &op.placements {
+        for placement in &placements {
             let node = &placement.machine_name;
+            if per_node
+                .get(node)
+                .is_some_and(|specs| specs.contains_key(service_name))
+            {
+                continue;
+            }
             nodes.insert(node.clone());
             let mut node_spec = spec.clone();
-            node_spec.store_path = state
-                .assigned_store_path(node, &op.service_name)
-                .await
-                .unwrap_or_default();
+            node_spec.store_path = if versioned {
+                cfg.command.clone().unwrap_or_default()
+            } else {
+                state
+                    .assigned_store_path(node, service_name)
+                    .await
+                    .unwrap_or_default()
+            };
             // Each replica gets its own address in the namespace network.
             if isolated {
-                let holder = namespace_ip_holder(&op.service_name, node);
+                let holder = namespace_ip_holder(service_name, node);
                 match raft_state
                     .ensure_namespace_ip(&cfg.namespace, &holder)
                     .await?
                 {
                     Some(ip) => node_spec.namespace_ip = ip.to_string(),
                     None => tracing::error!(
-                        service = %op.service_name,
+                        service = %service_name,
                         namespace = %cfg.namespace,
                         node = %node,
                         "Namespace address space exhausted; replica gets no namespace IP"
@@ -709,7 +770,7 @@ async fn send_desired_state(
             per_node
                 .entry(node.clone())
                 .or_default()
-                .insert(op.service_name.clone(), node_spec);
+                .insert(service_name.clone(), node_spec);
         }
     }
 
@@ -1077,7 +1138,25 @@ async fn apply_plan(
     // DeployCommand triggers. This ensures agents have the complete service
     // definition — including resource limits — before starting workloads,
     // and stop services no longer assigned to them.
-    send_desired_state(desired, plan, state, raft_state, &keep_previous).await?;
+    let mut green: HashMap<String, Vec<Placement>> = HashMap::new();
+    for op in plan
+        .creates
+        .iter()
+        .chain(plan.updates.iter())
+        .chain(plan.reschedules.iter())
+        .filter(|op| plan.blue_green.contains_key(&op.service_name))
+    {
+        let placed = green.entry(op.service_name.clone()).or_default();
+        for p in &op.placements {
+            if !placed.iter().any(|q| q.machine_name == p.machine_name) {
+                placed.push(p.clone());
+            }
+        }
+    }
+    let withheld =
+        super::bluegreen::begin(desired, &plan.blue_green, &green, raft_state, events).await?;
+    super::bluegreen::publish_hidden(state, raft_state).await;
+    send_desired_state(desired, plan, state, raft_state, &keep_previous, &withheld).await?;
     record_undeploys(desired, raft_state).await?;
 
     // Compute deployment order
@@ -1089,6 +1168,10 @@ async fn apply_plan(
             // Held-back services (policy-blocked, failed migrations) are not
             // deployed to their new placements at all.
             if keep_previous.contains(service_name) {
+                continue;
+            }
+            // Cutovers move along in `super::bluegreen`.
+            if plan.blue_green.contains_key(service_name) {
                 continue;
             }
             let ops: Vec<&ServiceOp> = plan
@@ -1133,12 +1216,7 @@ async fn apply_plan(
                     disruption_budget: service_cfg.scheduling.disruption_budget.clone(),
                     total_replicas: service_cfg.scheduling.replicas,
                     previous_store_path,
-                    // The agent reports readiness when a readiness, unified
-                    // or liveness probe is declared (readiness falls back to
-                    // the others); a startup probe alone reports none.
-                    health_checked: probe_port(service_cfg).is_some_and(|p| {
-                        p.readiness.is_some() || p.health_check.is_some() || p.liveness.is_some()
-                    }),
+                    health_checked: health_checked(service_cfg),
                 };
                 let store_path = deploy_plan.store_path.clone();
 
@@ -1146,6 +1224,13 @@ async fn apply_plan(
                     Ok(()) => {
                         record_deployment(raft_state, service_name, &store_path, &op.placements)
                             .await?;
+                        super::bluegreen::settle(
+                            raft_state,
+                            service_name,
+                            service_cfg,
+                            &op.placements,
+                        )
+                        .await?;
                     }
                     Err(deployer::DeployError::AwaitingPromotion(id)) => {
                         tracing::info!(
@@ -1292,6 +1377,7 @@ mod tests {
         ServiceConfig,
     };
     use crate::raft::state::FleetStateMachine;
+    use std::collections::HashSet;
 
     fn mig_result(instance: &str, dest: &str, err: Option<&str>) -> MigrationResult {
         MigrationResult {
@@ -1594,6 +1680,242 @@ mod tests {
         let plan = compute_plan(&config, &["node-1".to_string()], &state, None, &raft).await;
         // The service should be blocked by the policy.
         assert!(plan.creates.is_empty(), "blocked-svc should not be created");
+    }
+
+    #[tokio::test]
+    async fn blue_green_stages_green_on_other_nodes_then_switches_and_retires_blue() {
+        use super::super::bluegreen::{self, Phase};
+        let state = FleetState::new();
+        let mut config = empty_fleet_config();
+        let mut receivers = Vec::new();
+        for node in ["alpha", "beta"] {
+            receivers.push(
+                state
+                    .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                    .await,
+            );
+            config.machines.insert(
+                node.into(),
+                MachineConfig {
+                    target_host: node.into(),
+                    labels: HashMap::new(),
+                    capacity: CapacityConfig {
+                        cpu: 4000,
+                        memory: 8192,
+                        disk: 0,
+                    },
+                    pool: "default".into(),
+                    reserved: CapacityConfig::default(),
+                    taints: vec![],
+                    extended_resources: HashMap::new(),
+                },
+            );
+        }
+        let mut web = simple_service();
+        web.command = Some("/v1".into());
+        web.scheduling.update.strategy = config::UpdateStrategy::BlueGreen;
+        web.scheduling.update.min_healthy_time_secs = 5;
+        web.scheduling.update.keep_blue_secs = 60;
+        let raft = FleetStateMachine::new();
+        let apply = |config: &FleetConfig| Command::ApplyConfig {
+            flake_ref: "test".into(),
+            config_json: serde_json::to_string(config).unwrap(),
+            applied_at: 0,
+            applied_by: "test".into(),
+            rollback_of: None,
+            closures: Default::default(),
+            images: Default::default(),
+            watch: None,
+        };
+        // v1 runs on alpha.
+        let on_alpha = [Placement {
+            service_name: "web".into(),
+            instance_id: "web-0".into(),
+            machine_name: "alpha".into(),
+        }];
+        record_deployment(&raft, "web", "/v1", &on_alpha)
+            .await
+            .unwrap();
+        bluegreen::settle(&raft, "web", &web, &on_alpha)
+            .await
+            .unwrap();
+
+        // v2 is staged on beta; alpha keeps running v1 and serving.
+        web.command = Some("/v2".into());
+        config.services.insert("web".into(), web);
+        raft.apply_config(apply(&config)).await.unwrap();
+        reconcile(&config, &state, None, &raft, None).await.unwrap();
+        let path = |node: &'static str| {
+            let state = state.clone();
+            async move {
+                state
+                    .assigned_desired_state(node)
+                    .await
+                    .and_then(|d| d.services.into_iter().find(|s| s.name == "web"))
+                    .map(|s| s.store_path)
+            }
+        };
+        assert_eq!(path("alpha").await.as_deref(), Some("/v1"));
+        assert_eq!(path("beta").await.as_deref(), Some("/v2"));
+        let hidden = |node: &str| HashSet::from([(node.to_string(), "web".to_string())]);
+        assert_eq!(state.hidden_replicas().await, hidden("beta"));
+        let started = bluegreen::record(&raft, "web")
+            .await
+            .and_then(|r| r.cutover)
+            .expect("a cutover")
+            .started;
+
+        // Green turns healthy and stays so: traffic switches to it.
+        let running = |instance: &str| {
+            vec![crate::proto::ServiceInstance {
+                service_name: "web".into(),
+                instance_id: instance.into(),
+                store_path: String::new(),
+                state: crate::proto::ServiceState::ServiceRunning as i32,
+            }]
+        };
+        state.update_status("alpha", running("web-0")).await;
+        state.update_status("beta", running("web-0")).await;
+        let driver = bluegreen::Driver {
+            raft: raft.clone(),
+            state: state.clone(),
+            events: super::super::events::EventStore::new(),
+        };
+        let mut healthy = HashMap::new();
+        driver.tick(&mut healthy, started).await;
+        driver.tick(&mut healthy, started + 4).await;
+        let phase = || async {
+            bluegreen::record(&raft, "web")
+                .await
+                .and_then(|r| r.cutover)
+                .map(|c| c.phase)
+        };
+        assert_eq!(phase().await, Some(Phase::Staging));
+        driver.tick(&mut healthy, started + 5).await;
+        assert_eq!(phase().await, Some(Phase::Live));
+        assert_eq!(state.hidden_replicas().await, hidden("alpha"));
+        // Both still run while blue is kept.
+        reconcile(&config, &state, None, &raft, None).await.unwrap();
+        assert_eq!(path("alpha").await.as_deref(), Some("/v1"));
+        assert_eq!(path("beta").await.as_deref(), Some("/v2"));
+
+        // After the keep window blue is retired and the service is v2 on beta.
+        driver.tick(&mut healthy, started + 5 + 60).await;
+        let record = bluegreen::record(&raft, "web").await.unwrap();
+        assert!(record.cutover.is_none());
+        assert_eq!(record.live_nodes, ["beta"]);
+        assert!(state.hidden_replicas().await.is_empty());
+        let deployment = raft.get_deployment("web").await.unwrap();
+        assert_eq!(deployment.store_path, "/v2");
+        assert_eq!(deployment.placements[0].machine_name, "beta");
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(plan.blue_green.is_empty());
+        let placed: Vec<_> = plan
+            .updates
+            .iter()
+            .flat_map(|op| op.placements.iter().map(|p| p.machine_name.as_str()))
+            .collect();
+        assert_eq!(placed, ["beta"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_green_stops_and_blue_keeps_serving_until_the_config_changes() {
+        use super::super::bluegreen::{self, Phase};
+        let state = FleetState::new();
+        let mut config = empty_fleet_config();
+        let mut receivers = Vec::new();
+        for node in ["alpha", "beta"] {
+            receivers.push(
+                state
+                    .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                    .await,
+            );
+            config.machines.insert(
+                node.into(),
+                MachineConfig {
+                    target_host: node.into(),
+                    labels: HashMap::new(),
+                    capacity: CapacityConfig {
+                        cpu: 4000,
+                        memory: 8192,
+                        disk: 0,
+                    },
+                    pool: "default".into(),
+                    reserved: CapacityConfig::default(),
+                    taints: vec![],
+                    extended_resources: HashMap::new(),
+                },
+            );
+        }
+        let mut web = simple_service();
+        web.command = Some("/v1".into());
+        web.scheduling.update.strategy = config::UpdateStrategy::BlueGreen;
+        web.scheduling.update.healthy_deadline_secs = 30;
+        let raft = FleetStateMachine::new();
+        let on_alpha = [Placement {
+            service_name: "web".into(),
+            instance_id: "web-0".into(),
+            machine_name: "alpha".into(),
+        }];
+        bluegreen::settle(&raft, "web", &web, &on_alpha)
+            .await
+            .unwrap();
+        let v1 = web.clone();
+        web.command = Some("/v2".into());
+        config.services.insert("web".into(), web);
+        raft.apply_config(Command::ApplyConfig {
+            flake_ref: "test".into(),
+            config_json: serde_json::to_string(&config).unwrap(),
+            applied_at: 0,
+            applied_by: "test".into(),
+            rollback_of: None,
+            closures: Default::default(),
+            images: Default::default(),
+            watch: None,
+        })
+        .await
+        .unwrap();
+        reconcile(&config, &state, None, &raft, None).await.unwrap();
+        let started = bluegreen::record(&raft, "web")
+            .await
+            .and_then(|r| r.cutover)
+            .unwrap()
+            .started;
+
+        // Green never reports running: past the deadline it fails.
+        let driver = bluegreen::Driver {
+            raft: raft.clone(),
+            state: state.clone(),
+            events: super::super::events::EventStore::new(),
+        };
+        driver.tick(&mut HashMap::new(), started + 30).await;
+        let record = bluegreen::record(&raft, "web").await.unwrap();
+        assert_eq!(record.cutover.map(|c| c.phase), Some(Phase::Failed));
+
+        // Green stops; blue stays; nothing is retried.
+        reconcile(&config, &state, None, &raft, None).await.unwrap();
+        let services = |node: &'static str| {
+            let state = state.clone();
+            async move {
+                state
+                    .assigned_desired_state(node)
+                    .await
+                    .map(|d| {
+                        d.services
+                            .into_iter()
+                            .map(|s| s.store_path)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        assert_eq!(services("alpha").await, ["/v1"]);
+        assert!(services("beta").await.is_empty());
+
+        // Reverting to blue's version ends the cutover.
+        config.services.insert("web".into(), v1);
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(plan.blue_green.is_empty());
     }
 
     #[tokio::test]
@@ -1962,6 +2284,7 @@ mod tests {
             reschedules: vec![],
             has_changes: true,
             policy_blocked: vec![],
+            blue_green: HashMap::new(),
         }
     }
 
@@ -2004,6 +2327,7 @@ mod tests {
             &state,
             &raft,
             &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
@@ -2024,6 +2348,7 @@ mod tests {
             &plan,
             &state,
             &raft,
+            &std::collections::HashSet::new(),
             &std::collections::HashSet::new(),
         )
         .await
@@ -2077,7 +2402,7 @@ mod tests {
         let mut plan = empty_plan();
         plan.creates = vec![web_op(), op("db", "node-1")];
         let none = std::collections::HashSet::new();
-        send_desired_state(&config, &plan, &state, &raft, &none)
+        send_desired_state(&config, &plan, &state, &raft, &none, &none)
             .await
             .unwrap();
 
@@ -2108,7 +2433,7 @@ mod tests {
         );
 
         // Same placement again keeps the same addresses.
-        send_desired_state(&config, &plan, &state, &raft, &none)
+        send_desired_state(&config, &plan, &state, &raft, &none, &none)
             .await
             .unwrap();
         assert_eq!(ip(&drain(&mut rx2), "web"), web2);
@@ -2118,7 +2443,7 @@ mod tests {
         let mut plan = empty_plan();
         plan.updates = vec![web_op()];
         plan.destroys = vec![op("db", "node-1")];
-        send_desired_state(&config, &plan, &state, &raft, &none)
+        send_desired_state(&config, &plan, &state, &raft, &none, &none)
             .await
             .unwrap();
         assert!(raft.namespace_ips("globex").await.is_empty());
@@ -2149,6 +2474,7 @@ mod tests {
             &state,
             &raft,
             &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
         )
         .await
         .unwrap();
@@ -2160,7 +2486,7 @@ mod tests {
         let mut plan = empty_plan();
         plan.reschedules = vec![op("db", "node-2")];
         let keep: std::collections::HashSet<String> = ["db".to_string()].into();
-        send_desired_state(&config, &plan, &state, &raft, &keep)
+        send_desired_state(&config, &plan, &state, &raft, &keep, &Default::default())
             .await
             .unwrap();
         assert_eq!(desired_services(&mut rx1), vec!["db"]);

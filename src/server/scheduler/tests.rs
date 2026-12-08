@@ -1452,3 +1452,34 @@ fn equal_scores_resolve_the_same_way_every_time() {
         assert_eq!(place(), first);
     }
 }
+
+#[test]
+fn affinities_take_in_and_not_in() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("node-1", 4000, 8192, vec![]),
+        make_machine("node-2", 4000, 8192, vec![]),
+        make_machine("node-3", 4000, 8192, vec![]),
+    ]
+    .into();
+    for (op, value, expect) in [
+        ("in", "node-3, node-2", ["node-2", "node-3"]),
+        ("not_in", "node-1", ["node-2", "node-3"]),
+    ] {
+        let (name, mut web) = make_service("web", 500, 1024, 2);
+        web.scheduling.affinity.push(crate::config::AffinityConfig {
+            attribute: "name".into(),
+            op: op.into(),
+            value: value.into(),
+            weight: 1000,
+        });
+        let services: HashMap<String, ServiceConfig> = [(name, web)].into();
+        let plan = schedule(&services, &machines, &no_pools(), &HashMap::new());
+        let mut nodes: Vec<&str> = plan
+            .placements
+            .iter()
+            .map(|p| p.machine_name.as_str())
+            .collect();
+        nodes.sort();
+        assert_eq!(nodes, expect, "affinity {op} {value}");
+    }
+}

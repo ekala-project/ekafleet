@@ -223,6 +223,12 @@ impl FleetControlService {
         Ok((cache, self.state.assigned_store_paths(node).await))
     }
 
+    /// `service`'s configuration in the current revision.
+    async fn service_config(&self, service: &str) -> Option<crate::config::ServiceConfig> {
+        let config = self.raft_state.current_config().await?.config().ok()?;
+        config.services.get(service).cloned()
+    }
+
     /// For a namespace-scoped caller, the services of its namespace in the
     /// current configuration; `None` for fleet-wide callers.
     pub(super) async fn visible_services<T>(
@@ -1885,12 +1891,29 @@ impl FleetControl for FleetControlService {
             &request,
             super::audit::AuditAction::Apply,
             &request.get_ref().service_name,
-            "promote canary deployment",
+            "promote deployment",
             super::audit::AuditOutcome::Success,
         )
         .await;
         let req = request.into_inner();
         tracing::info!(service = %req.service_name, "Promote deployment requested");
+
+        if let Some(cfg) = self.service_config(&req.service_name).await
+            && let Some(result) = super::bluegreen::promote(
+                &self.raft_state,
+                &self.state,
+                Some(&self.event_store),
+                &req.service_name,
+                &cfg,
+            )
+            .await
+        {
+            let (success, message) = match result {
+                Ok(message) => (true, message),
+                Err(message) => (false, message),
+            };
+            return Ok(Response::new(PromoteResponse { success, message }));
+        }
 
         let pending = match self.state.pending_canaries().take(&req.service_name).await {
             Some(p) => p,
@@ -1942,12 +1965,27 @@ impl FleetControl for FleetControlService {
             &request,
             super::audit::AuditAction::Rollback,
             &request.get_ref().service_name,
-            "fail canary deployment",
+            "fail deployment",
             super::audit::AuditOutcome::Success,
         )
         .await;
         let req = request.into_inner();
         tracing::info!(service = %req.service_name, "Fail deployment requested");
+
+        if let Some(result) = super::bluegreen::fail(
+            &self.raft_state,
+            &self.state,
+            Some(&self.event_store),
+            &req.service_name,
+        )
+        .await
+        {
+            let (success, message) = match result {
+                Ok(message) => (true, message),
+                Err(message) => (false, message),
+            };
+            return Ok(Response::new(FailDeploymentResponse { success, message }));
+        }
 
         let pending = match self.state.pending_canaries().take(&req.service_name).await {
             Some(p) => p,
@@ -2692,6 +2730,12 @@ pub async fn serve_grpc(
                 secret_store.clone(),
                 &term_domain,
             )
+            .spawn(term.clone());
+            super::bluegreen::Driver {
+                raft: raft_state.clone(),
+                state: state.clone(),
+                events: events.clone(),
+            }
             .spawn(term.clone());
             super::dynamic::LeaseManager {
                 raft_state: raft_state.clone(),

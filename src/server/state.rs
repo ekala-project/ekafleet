@@ -75,6 +75,9 @@ struct FleetStateInner {
     /// Every node that has connected since the server started, including
     /// ones that have disconnected since.
     joined: std::collections::HashSet<String>,
+    /// (node, service) replicas that run but take no traffic: the idle side
+    /// of a blue-green cutover.
+    hidden: std::collections::HashSet<(String, String)>,
 }
 
 struct NodeInfo {
@@ -122,6 +125,7 @@ impl FleetState {
                 next_connection_id: 0,
                 assigned: HashMap::new(),
                 joined: Default::default(),
+                hidden: Default::default(),
             })),
             reconcile: ReconcileTrigger::new(),
             pending_canaries: super::deployer::PendingCanaryStore::new(),
@@ -281,6 +285,17 @@ impl FleetState {
             .service_requests
             .get(service_name)
             .copied()
+    }
+
+    /// Set the replicas that run but must take no traffic (see
+    /// [`super::bluegreen`]). DNS and ingress leave them out.
+    pub async fn set_hidden_replicas(&self, hidden: std::collections::HashSet<(String, String)>) {
+        self.inner.write().await.hidden = hidden;
+    }
+
+    /// The replicas that run but must take no traffic.
+    pub async fn hidden_replicas(&self) -> std::collections::HashSet<(String, String)> {
+        self.inner.read().await.hidden.clone()
     }
 
     /// Get a handle to the reconciliation trigger. Callers that observe a

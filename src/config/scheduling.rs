@@ -212,6 +212,10 @@ pub struct UpdateConfig {
     pub progress_deadline_secs: Option<u64>,
     #[serde(default)]
     pub health_check: HealthCheckMode,
+    /// `blue-green`: how long blue keeps running after traffic switches to
+    /// green, ready to switch back.
+    #[serde(default = "default_keep_blue", rename = "keepBlue")]
+    pub keep_blue_secs: u64,
 }
 
 impl Default for UpdateConfig {
@@ -226,8 +230,13 @@ impl Default for UpdateConfig {
             auto_promote: false,
             progress_deadline_secs: None,
             health_check: HealthCheckMode::default(),
+            keep_blue_secs: default_keep_blue(),
         }
     }
+}
+
+pub(crate) fn default_keep_blue() -> u64 {
+    300
 }
 
 fn default_strategy() -> UpdateStrategy {

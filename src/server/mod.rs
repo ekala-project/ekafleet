@@ -7,6 +7,7 @@ mod api_system;
 pub mod apply;
 pub mod audit;
 pub mod autoscaler;
+pub mod bluegreen;
 pub mod bootstrap;
 pub mod cache;
 pub mod cloud;

@@ -84,7 +84,8 @@ src/
 │   ├── seal.rs          # PBKDF2+AES-256-GCM envelope encryption for key material at rest
 │   ├── state.rs         # FleetState: in-memory agent registry, heartbeats, mesh IPs, command relay
 │   ├── reconciler.rs    # Desired-vs-actual reconciliation, ServiceConfig→ServiceSpec, namespace topology
-│   ├── deployer.rs      # Rolling / canary / blue-green deployment orchestration
+│   ├── deployer.rs      # Rolling / canary / in-place first blue-green deployment orchestration
+│   ├── bluegreen.rs     # Blue-green cutovers: green on other nodes, health gate, traffic switch, warm blue
 │   ├── scheduler/       # Filter + score placement (constraints, affinity, spread, preemption)
 │   ├── scaling.rs       # Service + pool autoscaling logic
 │   ├── nix.rs           # nix eval/build/copy subprocess wrapper (configurable timeouts)

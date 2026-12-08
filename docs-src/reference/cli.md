@@ -420,8 +420,8 @@ Deployment management subcommands.
 |------------|-------------|
 | `deployment list [--service X]` | List recent deployments |
 | `deployment status <SERVICE>` | Deployment history for a service |
-| `deployment promote <SERVICE>` | Promote a canary deployment to full rollout |
-| `deployment fail <SERVICE>` | Mark deployment as failed (triggers rollback) |
+| `deployment promote <SERVICE>` | Promote a canary deployment to full rollout; for blue-green, switch to a healthy green now or retire a warm blue |
+| `deployment fail <SERVICE>` | Mark deployment as failed (triggers rollback); for blue-green, switch traffic back to blue and stop green |
 
 ### `ekafleet acl`
 
