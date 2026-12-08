@@ -134,6 +134,37 @@ pub enum NixError {
     Io(#[from] std::io::Error),
 }
 
+/// Most lines of a failed Nix command's stderr kept in an error.
+const STDERR_HEAD: usize = 10;
+const STDERR_TAIL: usize = 30;
+
+/// The useful part of a failed Nix command's stderr: from the first
+/// `error:` line (dropping warnings, e.g. unreachable substituters, printed
+/// before it), with a long trace cut down to its start and its end, where
+/// Nix puts the innermost error.
+pub fn nix_stderr(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("error:"))
+        .unwrap_or(0);
+    let lines: Vec<&str> = lines[start..]
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.len() <= STDERR_HEAD + STDERR_TAIL {
+        return lines.join("\n");
+    }
+    let omitted = lines.len() - STDERR_HEAD - STDERR_TAIL;
+    let mut kept = lines[..STDERR_HEAD].to_vec();
+    let marker = format!("       … {omitted} lines omitted …");
+    kept.push(&marker);
+    kept.extend_from_slice(&lines[lines.len() - STDERR_TAIL..]);
+    kept.join("\n")
+}
+
 /// Evaluate fleet.nix and return the parsed fleet configuration.
 pub async fn eval_fleet(config_path: &Path) -> Result<FleetConfig, NixError> {
     let config_str = config_path
@@ -167,8 +198,7 @@ pub async fn eval_fleet(config_path: &Path) -> Result<FleetConfig, NixError> {
         })??;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(NixError::EvalFailed(stderr.to_string()));
+        return Err(NixError::EvalFailed(nix_stderr(&output.stderr)));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -216,8 +246,10 @@ async fn run_nix(args: Vec<String>, timeout: Duration, what: &str) -> Result<Str
         NixError::Timeout(format!("{what} timed out after {}s", timeout.as_secs()))
     })??;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(NixError::EvalFailed(format!("{what}: {}", stderr.trim())));
+        return Err(NixError::EvalFailed(format!(
+            "{what}: {}",
+            nix_stderr(&output.stderr)
+        )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -404,8 +436,7 @@ pub async fn build(flake_ref: &str) -> Result<String, NixError> {
         })??;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(NixError::BuildFailed(stderr.to_string()));
+        return Err(NixError::BuildFailed(nix_stderr(&output.stderr)));
     }
 
     let store_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -433,8 +464,7 @@ pub async fn copy_closure(store_path: &str, target_host: &str) -> Result<(), Nix
         })??;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(NixError::CopyFailed(stderr.to_string()));
+        return Err(NixError::CopyFailed(nix_stderr(&output.stderr)));
     }
 
     tracing::info!(
@@ -447,6 +477,32 @@ pub async fn copy_closure(store_path: &str, target_host: &str) -> Result<(), Nix
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nix_stderr_keeps_the_error_and_drops_warnings() {
+        let stderr = "warning: unable to download 'https://cache.example/nix-cache-info': HTTP error 401\n\n       response body:\n\n       <Error/>\nerror:\n       … while evaluating the attribute 'fleet'\n\n       error: attribute 'web' missing\n";
+        assert_eq!(
+            super::nix_stderr(stderr.as_bytes()),
+            "error:\n       … while evaluating the attribute 'fleet'\n       error: attribute 'web' missing"
+        );
+        // Not an evaluation error: kept whole.
+        assert_eq!(super::nix_stderr(b"killed\n"), "killed");
+    }
+
+    #[test]
+    fn nix_stderr_cuts_a_long_trace_in_the_middle() {
+        let mut stderr = String::from("error:\n");
+        for i in 0..100 {
+            stderr.push_str(&format!("       … frame {i}\n"));
+        }
+        stderr.push_str("       error: the innermost one\n");
+        let kept = super::nix_stderr(stderr.as_bytes());
+        let lines: Vec<&str> = kept.lines().collect();
+        assert_eq!(lines.len(), super::STDERR_HEAD + 1 + super::STDERR_TAIL);
+        assert_eq!(lines[0], "error:");
+        assert!(lines[super::STDERR_HEAD].contains("62 lines omitted"));
+        assert_eq!(*lines.last().unwrap(), "       error: the innermost one");
+    }
+
     use super::*;
 
     #[test]
