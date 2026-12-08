@@ -43,6 +43,8 @@ tower = "0.5"
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Names the field a fleet config fails to deserialize at.
+serde_path_to_error = "0.1"
 base64 = "0.22"
 
 # Logging

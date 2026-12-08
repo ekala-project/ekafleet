@@ -128,6 +128,9 @@ pub enum NixError {
     CopyFailed(String),
     #[error("failed to parse nix output: {0}")]
     ParseError(String),
+    /// The fleet attribute evaluated, but is not a valid configuration.
+    #[error("invalid fleet configuration{0}")]
+    InvalidConfig(String),
     #[error("nix command timed out: {0}")]
     Timeout(String),
     #[error("io error: {0}")]
@@ -163,6 +166,28 @@ pub fn nix_stderr(stderr: &[u8]) -> String {
     kept.push(&marker);
     kept.extend_from_slice(&lines[lines.len() - STDERR_TAIL..]);
     kept.join("\n")
+}
+
+/// Parse a fleet configuration as `nix eval --json` printed it. An error
+/// names the field it is at (``at `services.web.scheduling.replica`: unknown field
+/// `replica`, ...``), not a column of the one-line JSON.
+pub fn parse_fleet_json(json: &str) -> Result<FleetConfig, NixError> {
+    let de = &mut serde_json::Deserializer::from_str(json);
+    serde_path_to_error::deserialize(de).map_err(|e| {
+        let path = e.path().to_string();
+        let inner = e.into_inner();
+        // serde_json appends the position, meaningless in one-line JSON.
+        let message = inner.to_string();
+        let message = match message.rsplit_once(" at line ") {
+            Some((message, _)) if inner.line() > 0 => message.to_string(),
+            _ => message,
+        };
+        if path == "." {
+            NixError::InvalidConfig(format!(": {message}"))
+        } else {
+            NixError::InvalidConfig(format!(" at `{path}`: {message}"))
+        }
+    })
 }
 
 /// Evaluate fleet.nix and return the parsed fleet configuration.
@@ -202,8 +227,7 @@ pub async fn eval_fleet(config_path: &Path) -> Result<FleetConfig, NixError> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let config: FleetConfig =
-        serde_json::from_str(&stdout).map_err(|e| NixError::ParseError(e.to_string()))?;
+    let config = parse_fleet_json(&stdout)?;
 
     tracing::info!(
         fleet = %config.name,
@@ -282,8 +306,7 @@ pub async fn eval_flake(flake_ref: &str) -> Result<EvaluatedFleet, NixError> {
     args.extend(opts.option_args());
     let json = run_nix(args, opts.eval_timeout, "nix eval").await?;
     let json = json.trim().to_string();
-    let config: FleetConfig =
-        serde_json::from_str(&json).map_err(|e| NixError::ParseError(e.to_string()))?;
+    let config = parse_fleet_json(&json)?;
     tracing::info!(
         flake_ref = %locked_ref,
         fleet = %config.name,
@@ -501,6 +524,40 @@ mod tests {
         assert_eq!(lines[0], "error:");
         assert!(lines[super::STDERR_HEAD].contains("62 lines omitted"));
         assert_eq!(*lines.last().unwrap(), "       error: the innermost one");
+    }
+
+    #[test]
+    fn a_bad_fleet_config_names_the_field() {
+        let err = super::parse_fleet_json(
+            r#"{"name":"f","services":{"web":{"command":"x","scheduling":{"replica":2}}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.starts_with("invalid fleet configuration at `services.web.scheduling.replica`: unknown field `replica`, expected one of `replicas`"),
+            "{err}"
+        );
+        assert!(!err.contains("column"), "{err}");
+
+        let err = super::parse_fleet_json(
+            r#"{"name":"f","domain":"d","machines":{"a":{"targetHost":3}}}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("at `machines.a.targetHost`: invalid type"),
+            "{err}"
+        );
+
+        let err = super::parse_fleet_json(r#"{"services":{}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("invalid fleet configuration: missing field `name`"),
+            "{err}"
+        );
+
+        assert!(super::parse_fleet_json(r#"{"name":"f","domain":"d"}"#).is_ok());
     }
 
     use super::*;

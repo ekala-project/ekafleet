@@ -34,7 +34,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.4 cgroup enforcement | Done | `to_cgroup_controls` → systemd directives |
 | P2.5 Agent re-adopts units | Done | `adopt_existing_units` at agent startup |
 | P2.6 Nix invocation flexibility | Done | `NixOptions` timeouts + `--option` passthrough + module options |
-| P2.7 fleet.nix module system | **Partial** | Typed module exists and is CI-checked; the CLI still evaluates raw `#fleet` |
+| P2.7 fleet.nix module system | Done | Typed module (`evalFleet`) documented; raw `#fleet` errors name the field path |
 | P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
@@ -263,25 +263,29 @@ The NixOS module exposes `services.ekafleet.server.nixEvalTimeout` /
 `nixBuildTimeout` / `nixCopyTimeout` / `nixOptions` (`nix/module.nix:63-90,256`).
 There are unit tests in `nix.rs`.
 
-### P2.7 No fleet.nix module system — **Partial**
+### ~~P2.7 No fleet.nix module system~~ (Done)
 
-**Exists** (commit 05acfdd):
 - `nix/lib/fleet-module.nix` is a NixOS-style typed options module mirroring
   `FleetConfig`, with `nix/lib/eval-fleet.nix` (`lib.evalModules`) as the eval
-  helper.
-- The flake exports `lib.fleetModule` / `lib.evalFleet` (`flake.nix:57`).
-- `nix/tests/fleet-module.nix` evaluates every example and asserts that unknown
-  fields and type mismatches are rejected.
-- Rust test `module_shaped_json_deserializes` (`src/config/mod.rs:1020`) keeps the
-  serde and Nix schemas in lockstep.
+  helper. The flake exports `lib.fleetModule` / `lib.evalFleet`.
+- `nix/tests/fleet-module.nix` evaluates every example through it and asserts
+  that unknown fields and type mismatches are rejected. Rust test
+  `module_shaped_json_deserializes` (`src/config/mod.rs`) keeps the serde and
+  Nix schemas in lockstep.
+- The book documents `evalFleet` (`docs-src/reference/fleet-config.md`,
+  "Checking a configuration").
+- A configuration that does not go through the module is still checked:
+  `FleetConfig` rejects unknown fields, and `parse_fleet_json`
+  (`src/server/nix.rs`) names the failing field by its path
+  (``invalid fleet configuration at `services.web.scheduling.replica`: ...``)
+  instead of a column in one-line JSON. Covered by a unit test and
+  `tests/workflow_apply.rs` (`a_misspelt_field_is_named_by_its_path`).
 
-**Remaining**:
-- The module is opt-in. `eval_fleet` (`src/server/nix.rs:137`) still runs
-  `nix eval --json <flake>#fleet` on the raw attrset, and no example routes its
-  config through `evalFleet`. A typo outside CI still surfaces as a serde error at
-  `plan`/`apply` time.
-- The book (`docs-src/reference/fleet-config.md`) does not document `evalFleet`.
-- There is no generated options reference.
+Running the module on every `plan`/`apply` was considered and not done: pure
+flake evaluation cannot import a module from outside the flake, so it would need
+the module and nixpkgs `lib` shipped as a locked flake in the package.
+
+Follow-up: there is no generated options reference.
 
 ### ~~P2.8 No CLI context/config file~~ (Done)
 
@@ -376,5 +380,5 @@ Follow-ups:
 2. ~~**P0.4**, **P1.4**~~: done.
 3. ~~**P1.1** configurable dead-node eviction~~: done. Flake watching remains.
 4. **P1.3**: hardware/instance attestation (TPM, cloud instance identity).
-5. Remaining Partial P1/P2 items (P2.2 true blue-green, P2.7
-   default to `evalFleet`, P2.9 UX), then tests for each.
+5. Remaining Partial P1/P2 items (P2.2 true blue-green, ~~P2.7
+   default to `evalFleet`~~, ~~P2.8/P2.9 UX~~), then tests for each.

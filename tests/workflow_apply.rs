@@ -562,6 +562,43 @@ async fn following_an_apply_streams_later_reconciliations() {
 }
 
 #[tokio::test]
+async fn a_misspelt_field_is_named_by_its_path() {
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let flake = dir.path().join("flake");
+    write_fleet_services(
+        &flake,
+        serde_json::json!({ "web": { "command": "x", "scheduling": { "replica": 2 } } }),
+    );
+    commit(&flake);
+
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplyFailed);
+    let last = messages.last().unwrap();
+    assert!(
+        last.contains("invalid fleet configuration at `services.web.scheduling.replica`: unknown field `replica`"),
+        "{last}"
+    );
+    assert!(!last.contains("column"), "{last}");
+    let err = admin
+        .plan(PlanRequest {
+            flake_ref: flake.display().to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.message()
+            .contains("at `services.web.scheduling.replica`"),
+        "{}",
+        err.message()
+    );
+}
+
+#[tokio::test]
 async fn viewers_cannot_apply_or_roll_back() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path()).await;

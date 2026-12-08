@@ -19,6 +19,38 @@ Complete reference for the `fleet.nix` configuration schema.
 }
 ```
 
+## Checking a configuration
+
+`ekafleet validate`, `plan` and `apply` evaluate the flake's `fleet` output with `nix eval --json` and reject anything outside this schema: an unknown field, a wrong type or a missing required field. The error names the field by its path:
+
+```text
+invalid fleet configuration at `services.web.scheduling.replica`: unknown field `replica`, expected one of `replicas`, `type`, ...
+```
+
+For the error to come from Nix instead, with the file and line that set the value, run the configuration through the typed module the flake exports, `lib.evalFleet`. It checks the same schema and fills in the defaults:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    ekafleet.url = "github:ekala-project/ekafleet";
+  };
+
+  outputs = { nixpkgs, ekafleet, ... }: {
+    fleet = ekafleet.lib.evalFleet {
+      inherit (nixpkgs) lib;
+      userConfig = {
+        name = "my-fleet";
+        domain = "fleet.internal";
+        services.web.command = "...";
+      };
+    };
+  };
+}
+```
+
+`lib.fleetModule` is the module itself, for composing a fleet from several modules with `lib.evalModules`.
+
 ## Service
 
 A service must have either `command` (native Nix process) or `container` (OCI container), but not both.
