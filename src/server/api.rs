@@ -2408,7 +2408,7 @@ pub struct TlsConfig {
 /// on every handshake (so renewals apply to new connections), and client
 /// certificates are optional but must chain to the fleet CA when presented.
 pub(super) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let mut roots = rustls::RootCertStore::empty();
     for cert in crate::ca::pki::pem_certs(&mut tls.ca_cert_pem.as_bytes()) {
         roots.add(cert?)?;

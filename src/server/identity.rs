@@ -48,7 +48,7 @@ impl std::fmt::Debug for ServerIdentity {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider()
 }
 
 fn now() -> u64 {

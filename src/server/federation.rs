@@ -111,7 +111,7 @@ pub struct ExportedPort {
 // ── SPIFFE helpers ──────────────────────────────────────────────────
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider()
 }
 
 /// Split `spiffe://<trust domain><path>` into its trust domain and path.

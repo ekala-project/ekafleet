@@ -59,7 +59,7 @@ struct PullRequest {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider()
 }
 
 /// The node SVID chain and key, and the CA roots peers chain to.

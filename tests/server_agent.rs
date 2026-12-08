@@ -16,6 +16,9 @@ async fn bound_listener() -> (tokio::net::TcpListener, SocketAddr) {
 
 /// Start the server in background, returning (grpc_addr, http_addr, ca_cert_pem, token).
 async fn start_server() -> (SocketAddr, SocketAddr, String, String) {
+    // tonic's ServerTlsConfig uses the process default provider, and the
+    // dev-dependencies compile in ring as well, so name ours.
+    ekafleet::tls::install_default();
     let (grpc_listener, grpc_addr) = bound_listener().await;
     let (http_listener, http_addr) = bound_listener().await;
 

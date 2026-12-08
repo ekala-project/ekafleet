@@ -108,7 +108,7 @@ fn load(cert: &Path, key: &Path) -> Result<(Arc<CertifiedKey>, Stamp), HttpTlsEr
     let private_key = crate::ca::pki::pem_private_key(&mut read(key)?.as_slice())
         .map_err(|e| invalid(key, e))?
         .ok_or_else(|| invalid(key, "no private key"))?;
-    let signing_key = rustls::crypto::ring::default_provider()
+    let signing_key = crate::tls::provider()
         .key_provider
         .load_private_key(private_key)
         .map_err(|e| invalid(key, e))?;

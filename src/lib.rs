@@ -15,6 +15,7 @@ pub mod raft;
 pub mod secrets;
 pub mod server;
 pub mod spiffe;
+pub mod tls;
 
 pub mod proto {
     #![allow(clippy::result_large_err)]

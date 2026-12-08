@@ -511,3 +511,29 @@ async fn rest_lists_are_paginated() {
     assert_eq!(comments("?offset=3").await, ["s3", "s4"]);
     assert!(comments("?offset=9").await.is_empty());
 }
+
+#[tokio::test]
+async fn grpc_negotiates_post_quantum_key_exchange() {
+    use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(dir.path().join("data/ca-cert.pem")).unwrap())
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(
+        rustls::ClientConfig::builder_with_provider(ekafleet::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ));
+    let tcp = tokio::net::TcpStream::connect(server.grpc).await.unwrap();
+    let tls = connector
+        .connect(ServerName::try_from("ekafleet").unwrap(), tcp)
+        .await
+        .unwrap();
+    let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
+    assert_eq!(group.name(), rustls::NamedGroup::X25519MLKEM768);
+}

@@ -37,7 +37,7 @@ pub enum IngressTlsError {
 }
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    crate::tls::provider()
 }
 
 /// Parse a certificate chain and private key.

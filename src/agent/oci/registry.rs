@@ -150,7 +150,9 @@ impl RegistryClient {
     fn build_client(
         roots: rustls::RootCertStore,
     ) -> Client<HttpsConnector, http_body_util::Full<Bytes>> {
-        let tls = rustls::ClientConfig::builder()
+        let tls = rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("the provider supports the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         let https = hyper_rustls::HttpsConnectorBuilder::new()

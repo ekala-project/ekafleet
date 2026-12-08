@@ -33,7 +33,8 @@ check.
 - **Logging**: `tracing` macros only (`info!`, `warn!`, `error!`) with structured fields.
   Never `println!` — stdout is reserved for user-facing output (e.g. token generation).
 - **CLI**: `clap` derive with `#[arg(long, env = "...")]` for env var support.
-- **Crypto**: `ring` for cryptographic operations. Wrap key material in `zeroize::Zeroizing<T>`.
+- **Crypto**: `ring` for cryptographic operations. TLS uses `crate::tls::provider()`
+  (aws-lc-rs, hybrid post-quantum key exchange); never `rustls::crypto::ring`. Wrap key material in `zeroize::Zeroizing<T>`.
 - **Edition 2024**: Let-chains and other recently stabilized features are valid and in use.
   Do not "fix" syntax like `if cond && let Some(x) = expr { ... }`.
 
@@ -56,6 +57,7 @@ validation checks.
 | Mesh routing | `src/mesh/peers.rs`, `src/server/mesh.rs` | Signed adverts route only the peer's own /32; server-set `routed_ips` must stay single namespace-network addresses, one peer each |
 | Namespace uplinks | `src/agent/netns.rs` | `inet ekafleet-uplink`: namespaces reach outside only (never host, mesh, other namespaces) |
 | OCI Signatures | `src/agent/oci/signature.rs` | Cosign/sigstore image signature verification |
+| TLS provider | `src/tls.rs` | X25519MLKEM768 preferred on every link; don't drop it or bypass the shared provider |
 | Token Generation | `src/commands.rs` | 256-bit random via `ring::rand::SystemRandom` |
 
 ## Architecture
@@ -67,6 +69,7 @@ src/
 ├── client_config.rs     # Client-side connection config
 ├── lib.rs               # Re-exports all modules for integration tests
 ├── fsutil.rs            # Shared filesystem helpers (atomic writes)
+├── tls.rs               # The rustls provider for every link (aws-lc-rs, X25519MLKEM768 first)
 ├── types.rs             # Shared type definitions
 ├── config/
 │   ├── mod.rs           # FleetConfig, ServiceConfig, MachineConfig (serde, from nix eval JSON)

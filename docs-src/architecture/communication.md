@@ -115,6 +115,15 @@ service FleetBootstrap {
 
 All `FleetControl` RPCs enforce RBAC via `require_permission()`. Authentication is via bearer token or mTLS (the SPIFFE ID is extracted from the verified peer cert and mapped to a role). Client certificates are optional at the TLS layer; `StreamControl` requires a node SVID except under `ekafleet dev`. `FleetBootstrap.Attest` exchanges a one-time join token and a CSR for a node SVID.
 
+### Key exchange
+
+Every TLS link (gRPC, Raft, federation, volume migration, the proxy, webhooks
+and registry pulls) uses one rustls provider (`src/tls.rs`, aws-lc-rs). It
+prefers the hybrid post-quantum key exchange `X25519MLKEM768`, so recorded
+traffic stays confidential against a future quantum computer, and falls back
+to X25519, P-256 or P-384 for peers without ML-KEM. Certificates and signatures
+are still ECDSA P-256, so authentication is classical.
+
 ### SPIFFE Workload API (Unix Socket)
 
 Each agent also serves the standard SPIFFE Workload API over a Unix domain socket at `/run/ekafleet/workload-api.sock`. It is wire-compatible with the upstream definition (`proto/workload.proto`), so go-spiffe, rust-spiffe and other standard clients work unmodified. Callers must send the `workload.spiffe.io: true` metadata header.

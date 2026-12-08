@@ -1133,6 +1133,8 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // Before any TLS: tonic's client channels use the process default.
+    ekafleet::tls::install_default();
 
     let cli = Cli::parse();
 

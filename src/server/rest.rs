@@ -186,7 +186,7 @@ fn build_rustls_config(
     // Pin the ring crypto provider to match the gRPC server. When multiple
     // providers are compiled in, rustls cannot pick a process-level default
     // automatically, so we specify it explicitly.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow::anyhow!("failed to configure TLS protocol versions: {e}"))?

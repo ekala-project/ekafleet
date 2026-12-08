@@ -216,12 +216,12 @@ impl GrpcNetwork {
     ) -> anyhow::Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>>
     {
         let verifier = super::federation::PeerServerVerifier::new(roots, domain);
-        Ok(rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier)))
+        Ok(
+            rustls::ClientConfig::builder_with_provider(crate::tls::provider())
+                .with_safe_default_protocol_versions()?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(verifier)),
+        )
     }
 
     fn from_config(mut tls: rustls::ClientConfig) -> Self {
