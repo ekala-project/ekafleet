@@ -177,6 +177,7 @@ async fn join(server: &Server, node: &str, token: &str) -> anyhow::Result<()> {
         &server.ca_pem(),
         node,
         token,
+        None,
         &mut identity,
     )
     .await
@@ -247,6 +248,7 @@ async fn servers_fail_over_with_replicated_state_and_shared_keys() {
     let join_token = |node: &str| CreateJoinTokenRequest {
         node_name: node.into(),
         ttl_secs: 0,
+        host_key: String::new(),
     };
     let used = admin
         .create_join_token(join_token("web-1"))

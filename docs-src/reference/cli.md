@@ -97,6 +97,7 @@ ekafleet agent [OPTIONS]
 | `--node-name` | hostname | Fleet node name; the SVID is `spiffe://<domain>/agent/<name>` |
 | `--join-token` | | One-time join token (`EKAFLEET_JOIN_TOKEN`); prefer `--join-token-file` |
 | `--join-token-file` | | File holding the join token (`EKAFLEET_JOIN_TOKEN_FILE`); a missing file is ignored once the node has an SVID |
+| `--host-key-file` | `/etc/ssh/ssh_host_ed25519_key` | Host key that signs the join, for tokens bound with `token create --host-key` (`EKAFLEET_HOST_KEY_FILE`) |
 | `--token` / `--token-file` | | Bearer token; only accepted by `ekafleet dev` |
 | `--data-dir` | `/var/lib/ekafleet` | Data directory for local state |
 | `--ca-cert` | | Path to CA certificate PEM for TLS verification (required to join) |
@@ -537,6 +538,7 @@ ekafleet token create [OPTIONS]
 | `--type` | `server` | `server`: a random admin bearer token, generated locally. `agent`: a join token created by the server |
 | `--node` | | Node name the join token is bound to (required with `--type agent`) |
 | `--ttl` | `1h` | Join token lifetime (`30m`, `12h`, `7d`; max `7d`) |
+| `--host-key` | | Bind the join token to the node's `ssh-ed25519` host key (a `.pub` file or the key itself); the agent must sign with it |
 
 Join tokens need the `admin` role, can be used once, and only by an agent
 joining under the bound name. The server stores only their SHA-256 hashes.

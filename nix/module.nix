@@ -284,6 +284,17 @@ in
         '';
       };
 
+      hostKeyFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/etc/ssh/ssh_host_ed25519_key";
+        description = ''
+          The node's `ssh-ed25519` host key. When joining, the agent signs
+          with it, so a join token bound to this host
+          (`ekafleet token create --host-key`) works only here. A missing
+          key is fine for unbound tokens.
+        '';
+      };
+
       dataDir = lib.mkOption {
         type = lib.types.path;
         default = "/var/lib/ekafleet";
@@ -730,7 +741,7 @@ in
             Restart = "on-failure";
             RestartSec = 5;
 
-            ExecStart = "${cfg.agent.package}/bin/ekafleet agent --join ${cfg.agent.serverAddr} --node-name ${lib.escapeShellArg cfg.agent.nodeName} --data-dir ${cfg.agent.dataDir} ${joinTokenArg} ${caCertArg} ${meshArgs} ${dnsArgs}";
+            ExecStart = "${cfg.agent.package}/bin/ekafleet agent --join ${cfg.agent.serverAddr} --node-name ${lib.escapeShellArg cfg.agent.nodeName} --data-dir ${cfg.agent.dataDir} --host-key-file ${lib.escapeShellArg cfg.agent.hostKeyFile} ${joinTokenArg} ${caCertArg} ${meshArgs} ${dnsArgs}";
 
             # The agent requires root for systemd unit management,
             # WireGuard, nftables, and systemd-nspawn containers. It also
@@ -817,10 +828,15 @@ in
           EKAFLEET_CA_CERT=${cfg.agent.caCert}
           export EKAFLEET_TOKEN EKAFLEET_SERVER EKAFLEET_CA_CERT
           umask 077
+          # Bind the token to this host, when it has a host key.
+          set --
+          if [ -r ${lib.escapeShellArg "${cfg.agent.hostKeyFile}.pub"} ]; then
+            set -- --host-key ${lib.escapeShellArg "${cfg.agent.hostKeyFile}.pub"}
+          fi
           # The server may still be starting.
           for _ in $(seq 60); do
             if ${cfg.agent.package}/bin/ekafleet token create --type agent \
-                --node ${lib.escapeShellArg cfg.agent.nodeName} --ttl 10m >"$token_file.tmp"; then
+                --node ${lib.escapeShellArg cfg.agent.nodeName} --ttl 10m "$@" >"$token_file.tmp"; then
               mv "$token_file.tmp" "$token_file"
               exit 0
             fi

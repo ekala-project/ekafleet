@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use super::types::NodeIdentity;
+use crate::attestation::host_key::HostKey;
 use crate::proto::NodeAttestationRequest;
 use crate::proto::fleet_bootstrap_client::FleetBootstrapClient;
 
@@ -21,6 +22,31 @@ pub fn tls_config(server_addr: &str, ca_pem: &str) -> tonic::transport::ClientTl
         tls = tls.domain_name("ekafleet");
     }
     tls
+}
+
+/// The host key at `path`, to sign the join with. A missing key is normal
+/// (the token then must not be bound to one); an unusable one is reported.
+pub fn load_host_key(path: &std::path::Path) -> Option<HostKey> {
+    match HostKey::load(path) {
+        Ok(key) => {
+            tracing::info!(
+                path = %path.display(),
+                fingerprint = %key.public_key().fingerprint(),
+                "Signing the join with the host key"
+            );
+            Some(key)
+        }
+        Err(crate::attestation::host_key::HostKeyError::Read { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            tracing::info!(path = %path.display(), "No host key; joining without one");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "Host key unusable; joining without one");
+            None
+        }
+    }
 }
 
 /// Redirects followed from one server before trying the next.
@@ -66,13 +92,14 @@ pub async fn join_any(
     ca_pem: &str,
     node_name: &str,
     join_token: &str,
+    host_key: Option<&HostKey>,
     identity: &mut NodeIdentity,
 ) -> anyhow::Result<()> {
     let mut last = None;
     for (index, first) in servers.iter().enumerate() {
         let mut target = first.clone();
         for _ in 0..=MAX_REDIRECTS {
-            match join(&target, ca_pem, node_name, join_token, identity).await {
+            match join(&target, ca_pem, node_name, join_token, host_key, identity).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     let (next, _, redirected) = next_server(servers, index, Some(&e));
@@ -89,12 +116,14 @@ pub async fn join_any(
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no server address given")))
 }
 
-/// Attest as `node_name` with `join_token` and install the issued SVID.
+/// Attest as `node_name` with `join_token`, signed by `host_key` if given,
+/// and install the issued SVID.
 pub async fn join(
     server_addr: &str,
     ca_pem: &str,
     node_name: &str,
     join_token: &str,
+    host_key: Option<&HostKey>,
     identity: &mut NodeIdentity,
 ) -> anyhow::Result<()> {
     let csr = crate::ca::csr::generate_node_csr(None, node_name)
@@ -111,6 +140,9 @@ pub async fn join(
         .attest(NodeAttestationRequest {
             attestation_type: "join_token".into(),
             attestation_data: join_token.as_bytes().to_vec(),
+            host_key_signature: host_key
+                .map(|k| k.sign(node_name, &csr.csr_der))
+                .unwrap_or_default(),
             csr: csr.csr_der,
             node_name: node_name.to_string(),
         })

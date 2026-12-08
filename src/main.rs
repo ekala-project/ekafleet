@@ -269,6 +269,16 @@ enum Command {
         #[arg(long, env = "EKAFLEET_JOIN_TOKEN_FILE")]
         join_token_file: Option<PathBuf>,
 
+        /// SSH host key that signs the join, for join tokens bound to it
+        /// (`token create --host-key`). Joining without it is fine for
+        /// unbound tokens.
+        #[arg(
+            long,
+            env = "EKAFLEET_HOST_KEY_FILE",
+            default_value = ekafleet::attestation::host_key::DEFAULT_HOST_KEY
+        )]
+        host_key_file: PathBuf,
+
         /// This node's name; must match its `machines.<name>` entry in the
         /// fleet config. Defaults to the short system hostname.
         #[arg(long, env = "EKAFLEET_NODE_NAME")]
@@ -675,6 +685,12 @@ enum TokenAction {
         /// Join token lifetime, e.g. 30m, 1h, 7d (default 1h, max 7d)
         #[arg(long)]
         ttl: Option<String>,
+
+        /// Bind the join token to the node's `ssh-ed25519` host key: a
+        /// `.pub` file, or the key itself (`ssh-ed25519 AAAA...`, or an
+        /// `ssh-keyscan -t ed25519` line). The node must then sign with it.
+        #[arg(long, requires = "node")]
+        host_key: Option<String>,
     },
 }
 
@@ -1278,6 +1294,7 @@ async fn main() -> anyhow::Result<()> {
             token_file,
             join_token,
             join_token_file,
+            host_key_file,
             node_name,
             data_dir,
             ca_cert,
@@ -1295,6 +1312,7 @@ async fn main() -> anyhow::Result<()> {
                 node_name,
                 data_dir,
                 ca_cert,
+                host_key_file,
                 mesh: ekafleet::mesh::peers::MeshSettings {
                     enabled: !no_mesh,
                     advertise_addr,
@@ -1344,8 +1362,14 @@ async fn main() -> anyhow::Result<()> {
         } => commands::cmd_rebalance(apply, max_moves, services, server).await?,
 
         Command::Token {
-            action: TokenAction::Create { r#type, node, ttl },
-        } => commands::cmd_token_create(r#type, node, ttl, server).await?,
+            action:
+                TokenAction::Create {
+                    r#type,
+                    node,
+                    ttl,
+                    host_key,
+                },
+        } => commands::cmd_token_create(r#type, node, ttl, host_key, server).await?,
 
         Command::Logs {
             service,

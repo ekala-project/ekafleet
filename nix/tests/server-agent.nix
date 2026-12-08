@@ -60,6 +60,9 @@ pkgs.testers.nixosTest {
         joinTokenFile = "/etc/ekafleet/join-token";
       };
 
+      # Host keys: the join token is bound to this host's ed25519 key.
+      services.openssh.enable = true;
+
       environment.systemPackages = [
         pkgs.ekaos-fleet
         pkgs.jq
@@ -128,8 +131,28 @@ pkgs.testers.nixosTest {
           )
           assert "node SVID" in out, out
 
-      with subtest("the agent joins with its one-time token"):
-          token = server.succeed(f"{CLI} token create --type agent --node client --ttl 10m").strip()
+      client.wait_for_file("/etc/ssh/ssh_host_ed25519_key.pub")
+      host_key = client.succeed("cat /etc/ssh/ssh_host_ed25519_key.pub").strip()
+      server.succeed(f"echo '{host_key}' > /tmp/client-host-key.pub")
+
+      with subtest("a token bound to another host key cannot join"):
+          client.succeed('ssh-keygen -q -t ed25519 -N "" -f /tmp/elsewhere')
+          elsewhere = client.succeed("cat /tmp/elsewhere.pub").strip()
+          bound = server.succeed(
+              f"{CLI} token create --type agent --node client --host-key '{elsewhere}'"
+          ).strip()
+          out = client.fail(
+              f"ekafleet agent --join {SERVER} --node-name client --join-token {bound} "
+              "--ca-cert /etc/ekafleet/ca.pem --data-dir /tmp/elsewhere-data 2>&1"
+          )
+          assert "does not match" in out, out
+          client.fail("test -e /tmp/elsewhere-data/node-svid.pem")
+
+      with subtest("the agent joins with its one-time token, signed by its host key"):
+          token = server.succeed(
+              f"{CLI} token create --type agent --node client --ttl 10m "
+              "--host-key /tmp/client-host-key.pub"
+          ).strip()
           client.succeed(f"(umask 077; printf '%s' {token} > /etc/ekafleet/join-token)")
           client.systemctl("restart ekafleet-agent.service")
           client.wait_until_succeeds("test -s /var/lib/ekafleet/node-svid.pem", timeout=60)

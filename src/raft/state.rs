@@ -55,6 +55,9 @@ pub struct JoinTokenRecord {
     /// expired, so replays are reported as such.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<u64>,
+    /// The `ssh-ed25519` host key the node must sign with, if bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_key: Option<String>,
 }
 
 /// Write access to the state; refreshes the [`AclView`] when dropped.
@@ -480,6 +483,8 @@ pub enum Command {
         hash: String,
         node_name: String,
         expires_at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_key: Option<String>,
     },
     /// Mark a join token used, when proposed.
     JoinTokenConsume {
@@ -1002,6 +1007,7 @@ impl FleetStateMachine {
                 hash,
                 node_name,
                 expires_at,
+                host_key,
             } => {
                 state.join_tokens.insert(
                     hash,
@@ -1010,6 +1016,7 @@ impl FleetStateMachine {
                         created_at: now,
                         expires_at,
                         consumed_at: None,
+                        host_key,
                     },
                 );
             }

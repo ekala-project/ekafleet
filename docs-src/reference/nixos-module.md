@@ -93,6 +93,7 @@ than 24 hours needs a new token.
 | `serverAddr` | string | *(required)* | Server address to join |
 | `nodeName` | string | `networking.hostName` | Fleet node name; the `<name>` in `spiffe://<domain>/agent/<name>` |
 | `joinTokenFile` | null or string | `null` | One-time join token file, used only while the agent has no valid node SVID (requires `caCert`) |
+| `hostKeyFile` | string | `/etc/ssh/ssh_host_ed25519_key` | Host key that signs the join, for tokens bound with `token create --host-key` |
 | `dataDir` | path | `/var/lib/ekafleet` | Data directory for persistent state |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caCert` | path or null | `null` | CA certificate PEM for TLS verification |

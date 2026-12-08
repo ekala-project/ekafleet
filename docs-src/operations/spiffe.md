@@ -192,12 +192,38 @@ A token bound to a different name is refused without being consumed, as are
 malformed CSRs; if the CA fails to sign, the token is released for a retry.
 Failed attempts are rate-limited per source address.
 
+### Binding a Token to the Host Key
+
+A join token alone works on any machine that holds it. To make it work only
+on the intended host, bind it to that host's `ssh-ed25519` host key:
+
+```bash
+# The key from the host itself, or from a trusted inventory
+ekafleet token create --type agent --node web-1 \
+  --host-key /path/to/web-1/ssh_host_ed25519_key.pub
+# or inline: --host-key "ssh-ed25519 AAAAC3Nza..."  (an ssh-keyscan line also works)
+```
+
+When joining, the agent signs its node name and CSR with
+`/etc/ssh/ssh_host_ed25519_key` (`--host-key-file`, module option
+`hostKeyFile`). The server checks the signature against the bound key before
+it consumes the token. A missing signature, or one from a different key, is
+refused and the token is left unused. Because the signature also covers the
+CSR, an intercepted signature cannot certify any other key.
+
+Only unencrypted OpenSSH ed25519 keys are read, which is what `sshd`
+generates. Where the server and agent run on one host, the module binds the
+local agent's token to the host key automatically.
+
+Check the key out of band, the same way you would before trusting an SSH host
+key. `ssh-keyscan` over an untrusted network proves nothing.
+
 ### Attestation Flow
 
 ```text
 Admin:     ekafleet token create --type agent --node web-1  ->  prints "abc123..."
 Agent:     boots, calls FleetBootstrap.Attest (TLS, no client cert) with token + name + CSR
-Server:    validates the CSR and the name binding, consumes the token
+Server:    validates the CSR, the name binding and (if bound) the host-key signature, consumes the token
 Server:    issues a 24h node SVID signed by fleet CA
 Agent:     receives node SVID, persists to disk
 Agent:     connects via mTLS using node SVID (no bearer token needed)
@@ -205,8 +231,8 @@ Agent:     connects via mTLS using node SVID (no bearer token needed)
 
 ### Future Attestation Methods
 
-- **Nix store path attestation**: Verify the agent binary's Nix store path
 - **TPM attestation**: Hardware-backed identity via TPM 2.0
+- **Cloud instance identity**: AWS/GCP/Azure signed instance documents for the VMs the actuator creates
 
 ## mTLS Agent-Server Communication
 

@@ -101,7 +101,16 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         );
         match (&config.join_token, &config.ca_cert_pem) {
             (Some(join_token), Some(ca_pem)) => {
-                bootstrap::join_any(&servers, ca_pem, &node_id, join_token, &mut identity).await?;
+                let host_key = bootstrap::load_host_key(&config.host_key_file);
+                bootstrap::join_any(
+                    &servers,
+                    ca_pem,
+                    &node_id,
+                    join_token,
+                    host_key.as_ref(),
+                    &mut identity,
+                )
+                .await?;
             }
             (Some(_), None) => anyhow::bail!("--ca-cert is required to join the fleet"),
             (None, _) if config.token.is_some() => tracing::warn!(

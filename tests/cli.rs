@@ -594,3 +594,30 @@ fn subcommands_take_the_global_server_flag() {
         .success()
         .stdout(predicate::str::contains("--server"));
 }
+
+#[test]
+fn token_create_checks_the_host_key_before_connecting() {
+    // Nothing listens on port 1: the key is checked first.
+    ekafleet()
+        .args(["token", "create", "--type", "agent", "--node", "web-1"])
+        .args([
+            "--server",
+            "127.0.0.1:1",
+            "--host-key",
+            "ssh-rsa AAAAB3NzaC1yc2E",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not an ssh-ed25519 public key"));
+    ekafleet()
+        .args(["token", "create", "--type", "agent", "--node", "web-1"])
+        .args(["--server", "127.0.0.1:1", "--host-key", "/nonexistent.pub"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("read /nonexistent.pub"));
+    ekafleet()
+        .args(["token", "create", "--node", "web-1", "--host-key", "x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only apply to --type agent"));
+}

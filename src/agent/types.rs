@@ -181,6 +181,8 @@ pub struct AgentConfig {
     pub node_name: String,
     pub data_dir: PathBuf,
     pub ca_cert_pem: Option<String>,
+    /// The `ssh-ed25519` host key signing the join, for tokens bound to it.
+    pub host_key_file: PathBuf,
     pub mesh: crate::mesh::peers::MeshSettings,
     pub dns: crate::dns::agent::DnsSettings,
 }

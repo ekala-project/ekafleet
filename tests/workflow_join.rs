@@ -127,6 +127,7 @@ impl Server {
             .create_join_token(CreateJoinTokenRequest {
                 node_name: node.into(),
                 ttl_secs: 0,
+                host_key: String::new(),
             })
             .await
             .unwrap()
@@ -182,6 +183,7 @@ async fn join_tokens_require_manage_tokens_and_a_valid_name() {
         .create_join_token(CreateJoinTokenRequest {
             node_name: "../server/x".into(),
             ttl_secs: 0,
+            host_key: String::new(),
         })
         .await
         .unwrap_err();
@@ -193,6 +195,7 @@ async fn join_tokens_require_manage_tokens_and_a_valid_name() {
         .create_join_token(CreateJoinTokenRequest {
             node_name: "web-1".into(),
             ttl_secs: 0,
+            host_key: String::new(),
         })
         .await
         .unwrap_err();
@@ -210,6 +213,7 @@ async fn attest_refuses_bad_tokens_names_and_csrs_without_burning_the_token() {
         attestation_data: token.as_bytes().to_vec(),
         csr,
         node_name: name.into(),
+        host_key_signature: Vec::new(),
     };
 
     for (req, why) in [
@@ -266,6 +270,7 @@ async fn joined_agent_streams_over_mtls_and_renews_its_svid() {
         &server.ca_pem,
         "web-1",
         &token,
+        None,
         &mut identity,
     )
     .await
@@ -309,6 +314,7 @@ async fn joined_agent_streams_over_mtls_and_renews_its_svid() {
         .create_join_token(CreateJoinTokenRequest {
             node_name: "web-9".into(),
             ttl_secs: 0,
+            host_key: String::new(),
         })
         .await
         .unwrap_err();
@@ -397,4 +403,71 @@ async fn embedded_agent_joins_its_own_server_with_a_node_svid() {
         ekafleet::proxy::mtls::SpiffeAuthorizer::extract_spiffe_id_from_der(&der).as_deref(),
         Some(format!("spiffe://{DOMAIN}/agent/embedded").as_str())
     );
+}
+
+/// Join as `web-1` with `token`, signing with `host_key`, into a fresh data dir.
+async fn try_join(
+    server: &Server,
+    token: &str,
+    host_key: Option<&ekafleet::attestation::host_key::HostKey>,
+) -> Result<ekafleet::agent::NodeIdentity, String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut identity = ekafleet::agent::NodeIdentity::new(dir.path());
+    ekafleet::agent::bootstrap::join(
+        &server.grpc.to_string(),
+        &server.ca_pem,
+        "web-1",
+        token,
+        host_key,
+        &mut identity,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(identity)
+}
+
+#[tokio::test]
+async fn a_host_key_bound_token_joins_only_with_that_host_key() {
+    use ekafleet::attestation::host_key::HostKey;
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let host_key = HostKey::load(&fixtures.join("ssh_host_ed25519_key")).unwrap();
+    let other_key = HostKey::load(&fixtures.join("other_host_ed25519_key")).unwrap();
+    let server = start_server().await;
+    let token = server
+        .admin()
+        .await
+        .create_join_token(CreateJoinTokenRequest {
+            node_name: "web-1".into(),
+            ttl_secs: 0,
+            host_key: std::fs::read_to_string(fixtures.join("ssh_host_ed25519_key.pub")).unwrap(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .token;
+
+    let unsigned = try_join(&server, &token, None).await.err().unwrap();
+    assert!(unsigned.contains("no host key signature"), "{unsigned}");
+    let stolen = try_join(&server, &token, Some(&other_key))
+        .await
+        .err()
+        .unwrap();
+    assert!(stolen.contains("does not match"), "{stolen}");
+
+    // Neither attempt spent the token.
+    let identity = try_join(&server, &token, Some(&host_key)).await.unwrap();
+    assert!(identity.certifies_node("web-1"));
+
+    // A malformed host key is refused when the token is created.
+    let refused = server
+        .admin()
+        .await
+        .create_join_token(CreateJoinTokenRequest {
+            node_name: "web-2".into(),
+            ttl_secs: 0,
+            host_key: "ssh-rsa AAAAB3NzaC1yc2E".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
 }

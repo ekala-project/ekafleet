@@ -1,3 +1,4 @@
+pub mod host_key;
 pub mod join_token;
 
 /// Result of a successful node attestation.

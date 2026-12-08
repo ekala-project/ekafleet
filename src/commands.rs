@@ -298,6 +298,7 @@ pub struct AgentArgs {
     pub node_name: Option<String>,
     pub data_dir: PathBuf,
     pub ca_cert: Option<PathBuf>,
+    pub host_key_file: PathBuf,
     pub mesh: ekafleet::mesh::peers::MeshSettings,
     pub dns: ekafleet::dns::agent::DnsSettings,
 }
@@ -343,6 +344,7 @@ pub async fn cmd_agent(args: AgentArgs) -> anyhow::Result<()> {
         node_name,
         data_dir: args.data_dir,
         ca_cert_pem,
+        host_key_file: args.host_key_file,
         mesh: args.mesh,
         dns: args.dns,
     };
@@ -836,11 +838,12 @@ pub async fn cmd_token_create(
     type_str: String,
     node: Option<String>,
     ttl: Option<String>,
+    host_key: Option<String>,
     server: String,
 ) -> anyhow::Result<()> {
     if type_str != "agent" {
-        if node.is_some() || ttl.is_some() {
-            anyhow::bail!("--node and --ttl only apply to --type agent");
+        if node.is_some() || ttl.is_some() || host_key.is_some() {
+            anyhow::bail!("--node, --ttl and --host-key only apply to --type agent");
         }
         println!("{}", generate_token());
         return Ok(());
@@ -850,17 +853,40 @@ pub async fn cmd_token_create(
         Some(ttl) => parse_duration(&ttl)?.as_secs(),
         None => 0,
     };
+    let host_key = host_key.map(|k| host_key_arg(&k)).transpose()?;
     let mut client = connect_server(&server).await?;
     let resp = client
         .create_join_token(ekafleet::proto::CreateJoinTokenRequest {
             node_name: node_name.clone(),
             ttl_secs,
+            host_key: host_key
+                .as_ref()
+                .map(|k| k.to_openssh())
+                .unwrap_or_default(),
         })
         .await?
         .into_inner();
-    tracing::info!(node = %node_name, expires_at = resp.expires_at, "Join token created");
+    tracing::info!(
+        node = %node_name,
+        expires_at = resp.expires_at,
+        host_key = ?host_key.map(|k| k.fingerprint()),
+        "Join token created"
+    );
     println!("{}", resp.token);
     Ok(())
+}
+
+/// `--host-key`: an `ssh-ed25519` public key, inline (`ssh-ed25519 AAAA...`,
+/// or an `ssh-keyscan` line), or the path of a file holding one.
+fn host_key_arg(arg: &str) -> anyhow::Result<ekafleet::attestation::host_key::HostPublicKey> {
+    use ekafleet::attestation::host_key::HostPublicKey;
+    // A key always has a space between its type and body; a path need not.
+    if arg.trim().contains(char::is_whitespace) {
+        return HostPublicKey::parse(arg).map_err(|e| anyhow::anyhow!("--host-key: {e}"));
+    }
+    let contents =
+        std::fs::read_to_string(arg).map_err(|e| anyhow::anyhow!("--host-key: read {arg}: {e}"))?;
+    HostPublicKey::parse(&contents).map_err(|e| anyhow::anyhow!("--host-key {arg}: {e}"))
 }
 
 pub async fn cmd_logs(

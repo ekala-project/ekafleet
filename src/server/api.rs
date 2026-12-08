@@ -921,17 +921,27 @@ impl FleetControl for FleetControlService {
         require_fleet_permission(&request, Permission::ManageTokens)?;
         let req = request.get_ref();
         let ttl = (req.ttl_secs > 0).then(|| Duration::from_secs(req.ttl_secs));
+        let host_key = match req.host_key.trim() {
+            "" => None,
+            key => Some(
+                crate::attestation::host_key::HostPublicKey::parse(key)
+                    .map_err(|e| Status::invalid_argument(format!("host key: {e}")))?,
+            ),
+        };
         let (token, expires_at) = self
             .join_token_store
-            .create(&req.node_name, ttl)
+            .create_bound(&req.node_name, ttl, host_key.as_ref())
             .await
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let bound = host_key
+            .map(|k| format!(", host key {}", k.fingerprint()))
+            .unwrap_or_default();
         self.audit(
             &request,
             super::audit::AuditAction::TokenCreate,
             &format!("join-token/{}", req.node_name),
             &format!(
-                "join token for node {} (expires {expires_at})",
+                "join token for node {} (expires {expires_at}{bound})",
                 req.node_name
             ),
             super::audit::AuditOutcome::Success,

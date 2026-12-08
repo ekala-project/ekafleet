@@ -24,7 +24,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P0.4 Multi-node Raft | Done | openraft over the encrypted store; leader-only control plane; `ekafleet raft` membership |
 | P1.1 Event-driven reconcile | **Partial** | Server-owned controller on the leader, configurable eviction; flakes not watched |
 | P1.2 Workload attestation env var | Done | Cgroup-only attestation |
-| P1.3 Node attestation is TOFU | **Partial** | Name-bound join tokens → node SVID via `FleetBootstrap`; no TPM or instance binding |
+| P1.3 Node attestation is TOFU | **Partial** | Name-bound join tokens, optionally bound to the SSH host key; no TPM or cloud instance identity |
 | P1.4 WireGuard keys / gossip | Done | SVID-signed adverts distributed over the control channel; gossip removed |
 | P1.5 Non-NixOS support | **Partial** | Example + `nix profile` fallback; no VM/container test |
 | P1.6 Generation retention | Done | `GenerationRetention` + module options; both bounds can be combined |
@@ -118,8 +118,21 @@ replicated through Raft, rate-limited and replay-audited
 (`src/attestation/join_token.rs`). `tests/workflow_join.rs` and the VM tests cover
 the join.
 
-**Remaining**: there is no hardware or instance binding: no TPM, cloud
-instance-identity document, or host-key attestor.
+A token can also be bound to the node's `ssh-ed25519` host key
+(`token create --host-key`, `src/attestation/host_key.rs`). The agent signs its
+node name and CSR with `/etc/ssh/ssh_host_ed25519_key`, and the server verifies
+the signature before it consumes the token. A wrong or missing signature
+leaves the token unused. The binding is replicated with the token. The
+co-located module agent binds its token to the host key automatically. Tests:
+unit tests in `host_key.rs` and `join_token.rs`,
+`a_host_key_bound_token_joins_only_with_that_host_key` in
+`tests/workflow_join.rs`, and the `server-agent` VM test.
+
+**Remaining**:
+- There is no hardware or cloud binding: no TPM quote and no cloud
+  instance-identity document. Cloud VMs the actuator creates get unbound
+  tokens, because their host keys are generated on first boot.
+- Binding is opt-in per token. There is no server setting that requires it.
 
 ### ~~P1.4 WireGuard peer keys are not identity-bound; gossip is plaintext~~ (Done)
 

@@ -13,7 +13,10 @@
 //! - short-lived (default [`DEFAULT_TTL`], at most [`MAX_TTL`]);
 //! - consumed on first use, with a consumption record kept until the token
 //!   would have expired anyway, so replays are reported as such;
-//! - guarded by a per-source failure rate limit.
+//! - guarded by a per-source failure rate limit;
+//! - optionally bound to the node's `ssh-ed25519` host key
+//!   ([`super::host_key`]): the node must then sign its node name and CSR
+//!   with that key, so the token is useless on any other host.
 //!
 //! On a server the tokens are kept in the replicated fleet state
 //! ([`JoinTokenStore::with_replication`]), so a token created on one server
@@ -28,6 +31,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
+use super::host_key::HostPublicKey;
 use super::{AttestationError, AttestationResult};
 use crate::raft::state::{Command, FleetStateMachine};
 
@@ -71,6 +75,9 @@ struct TokenEntry {
     node_name: String,
     created_at: u64,
     expires_at: u64,
+    /// The host key the node must sign with, as `ssh-ed25519 <base64>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +85,16 @@ struct ConsumedRecord {
     node_name: String,
     consumed_at: u64,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_key: Option<String>,
+}
+
+/// What a node presents besides the token: the CSR it wants certified and,
+/// for a host-key-bound token, its host key's signature over both.
+#[derive(Clone, Copy, Default)]
+pub struct HostKeyProof<'a> {
+    pub csr_der: &'a [u8],
+    pub signature: &'a [u8],
 }
 
 impl Default for JoinTokenStore {
@@ -140,6 +157,7 @@ impl JoinTokenStore {
                     hash,
                     node_name: entry.node_name,
                     expires_at: entry.expires_at,
+                    host_key: entry.host_key,
                 })
                 .await?;
         }
@@ -149,6 +167,7 @@ impl JoinTokenStore {
                     hash: hash.clone(),
                     node_name: record.node_name,
                     expires_at: record.expires_at,
+                    host_key: record.host_key,
                 })
                 .await?;
             state.apply_next(Command::JoinTokenConsume { hash }).await?;
@@ -220,6 +239,19 @@ impl JoinTokenStore {
         node_name: &str,
         ttl: Option<Duration>,
     ) -> Result<(String, u64), AttestationError> {
+        self.create_bound(node_name, ttl, None).await
+    }
+
+    /// [`create`](Self::create), and if `host_key` is given, only a node
+    /// signing with that host key can use the token.
+    pub async fn create_bound(
+        &self,
+        node_name: &str,
+        ttl: Option<Duration>,
+        host_key: Option<&HostPublicKey>,
+    ) -> Result<(String, u64), AttestationError> {
+        let fingerprint = host_key.map(HostPublicKey::fingerprint);
+        let host_key = host_key.map(HostPublicKey::to_openssh);
         crate::ca::validate_identity_name(node_name)
             .map_err(|e| AttestationError::InvalidData(format!("invalid node name: {e}")))?;
         let ttl = ttl.unwrap_or(DEFAULT_TTL);
@@ -238,12 +270,13 @@ impl JoinTokenStore {
                     hash: token_hash(&token),
                     node_name: node_name.to_string(),
                     expires_at,
+                    host_key,
                 })
                 .await
                 .map_err(|e| {
                     AttestationError::Failed(format!("could not record the join token: {e}"))
                 })?;
-            tracing::info!(node = %node_name, expires_at, "Join token created");
+            tracing::info!(node = %node_name, expires_at, host_key = ?fingerprint, "Join token created");
             return Ok((token, expires_at));
         }
         self.inner.write().await.tokens.insert(
@@ -252,9 +285,10 @@ impl JoinTokenStore {
                 node_name: node_name.to_string(),
                 created_at: now,
                 expires_at,
+                host_key,
             },
         );
-        tracing::info!(node = %node_name, expires_at, "Join token created");
+        tracing::info!(node = %node_name, expires_at, host_key = ?fingerprint, "Join token created");
         self.persist().await;
         Ok((token, expires_at))
     }
@@ -313,6 +347,7 @@ impl JoinTokenStore {
         &self,
         token: &str,
         node_name: &str,
+        proof: HostKeyProof<'_>,
         source: Option<IpAddr>,
     ) -> Result<(), AttestationError> {
         let now = now_epoch();
@@ -337,8 +372,14 @@ impl JoinTokenStore {
                 let verdict = replicated
                     .consume_join_token(&hash, |record| {
                         check(
-                            record.map(|r| (r.consumed_at.is_some(), &*r.node_name, r.expires_at)),
+                            record.map(|r| Found {
+                                consumed: r.consumed_at.is_some(),
+                                node_name: &r.node_name,
+                                expires_at: r.expires_at,
+                                host_key: r.host_key.as_deref(),
+                            }),
                             node_name,
+                            proof,
                             now,
                         )
                     })
@@ -358,14 +399,22 @@ impl JoinTokenStore {
                 state
                     .tokens
                     .get(&hash)
-                    .map(|e| (false, &*e.node_name, e.expires_at))
+                    .map(|e| Found {
+                        consumed: false,
+                        node_name: &e.node_name,
+                        expires_at: e.expires_at,
+                        host_key: e.host_key.as_deref(),
+                    })
                     .or_else(|| {
-                        state
-                            .consumed
-                            .get(&hash)
-                            .map(|c| (true, &*c.node_name, c.expires_at))
+                        state.consumed.get(&hash).map(|c| Found {
+                            consumed: true,
+                            node_name: &c.node_name,
+                            expires_at: c.expires_at,
+                            host_key: c.host_key.as_deref(),
+                        })
                     }),
                 node_name,
+                proof,
                 now,
             ),
         };
@@ -389,6 +438,7 @@ impl JoinTokenStore {
                 node_name: node_name.to_string(),
                 consumed_at: now,
                 expires_at: entry.expires_at,
+                host_key: entry.host_key,
             },
         );
         drop(state);
@@ -422,6 +472,7 @@ impl JoinTokenStore {
                             node_name: record.node_name,
                             created_at: record.consumed_at,
                             expires_at: record.expires_at,
+                            host_key: record.host_key,
                         },
                     );
                     true
@@ -448,23 +499,50 @@ impl JoinTokenStore {
     }
 }
 
-/// Whether a token found as `(consumed, bound node name, expiry)` attests
-/// `node_name` at `now`, or why not.
-fn check(token: Option<(bool, &str, u64)>, node_name: &str, now: u64) -> Result<(), &'static str> {
-    match token {
-        Some((true, ..)) => Err("join token already used"),
-        None => Err("unknown join token"),
-        Some((_, _, expires_at)) if expires_at <= now => Err("join token expired"),
-        Some((_, bound, _)) if bound != node_name => {
-            tracing::warn!(
-                bound = %bound,
-                presented = %node_name,
-                "Join token presented for a different node name"
-            );
-            Err("join token is bound to a different node name")
-        }
-        Some(_) => Ok(()),
+/// A stored token, as [`check`] needs it.
+struct Found<'a> {
+    consumed: bool,
+    node_name: &'a str,
+    expires_at: u64,
+    host_key: Option<&'a str>,
+}
+
+/// Whether `token` attests `node_name` with `proof` at `now`, or why not.
+fn check(
+    token: Option<Found<'_>>,
+    node_name: &str,
+    proof: HostKeyProof<'_>,
+    now: u64,
+) -> Result<(), &'static str> {
+    let Some(token) = token else {
+        return Err("unknown join token");
+    };
+    if token.consumed {
+        return Err("join token already used");
     }
+    if token.expires_at <= now {
+        return Err("join token expired");
+    }
+    if token.node_name != node_name {
+        tracing::warn!(
+            bound = %token.node_name,
+            presented = %node_name,
+            "Join token presented for a different node name"
+        );
+        return Err("join token is bound to a different node name");
+    }
+    if let Some(bound) = token.host_key {
+        if proof.signature.is_empty() {
+            return Err("join token is bound to a host key, and no host key signature was sent");
+        }
+        let verified = HostPublicKey::parse(bound)
+            .is_ok_and(|key| key.verify(node_name, proof.csr_der, proof.signature));
+        if !verified {
+            tracing::warn!(node = %node_name, "Join token presented without its host key");
+            return Err("the host key signature does not match the key the token is bound to");
+        }
+    }
+    Ok(())
 }
 
 fn now_epoch() -> u64 {
@@ -479,6 +557,7 @@ pub async fn attest(
     store: &JoinTokenStore,
     attestation_data: &[u8],
     node_name: &str,
+    proof: HostKeyProof<'_>,
     source: Option<IpAddr>,
 ) -> Result<AttestationResult, AttestationError> {
     crate::ca::validate_identity_name(node_name)
@@ -490,7 +569,7 @@ pub async fn attest(
         return Err(AttestationError::InvalidData("empty token".into()));
     }
 
-    store.consume(token, node_name, source).await?;
+    store.consume(token, node_name, proof, source).await?;
 
     Ok(AttestationResult {
         node_id: node_name.to_string(),
@@ -505,6 +584,10 @@ pub async fn attest(
 mod tests {
     use super::*;
 
+    const NO_PROOF: HostKeyProof<'static> = HostKeyProof {
+        csr_der: &[],
+        signature: &[],
+    };
     const SRC: Option<IpAddr> = Some(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)));
 
     #[tokio::test]
@@ -515,24 +598,67 @@ mod tests {
         assert!(expires_at > now_epoch());
         assert_eq!(store.count().await, 1);
 
-        let result = attest(&store, token.as_bytes(), "web-1", SRC)
+        let result = attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC)
             .await
             .unwrap();
         assert_eq!(result.node_id, "web-1");
         assert_eq!(store.count().await, 0);
 
-        let replay = attest(&store, token.as_bytes(), "web-1", SRC).await;
+        let replay = attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC).await;
         assert!(matches!(replay, Err(AttestationError::Failed(e)) if e.contains("already used")));
+    }
+
+    #[tokio::test]
+    async fn a_host_key_bound_token_needs_that_keys_signature() {
+        use crate::attestation::host_key::HostKey;
+        let key = HostKey::from_openssh(include_str!("../../tests/fixtures/ssh_host_ed25519_key"))
+            .unwrap();
+        let other =
+            HostKey::from_openssh(include_str!("../../tests/fixtures/other_host_ed25519_key"))
+                .unwrap();
+        let store = JoinTokenStore::new();
+        let (token, _) = store
+            .create_bound("web-1", None, Some(&key.public_key()))
+            .await
+            .unwrap();
+        fn proof(signature: &[u8]) -> HostKeyProof<'_> {
+            HostKeyProof {
+                csr_der: b"csr",
+                signature,
+            }
+        }
+        let failed = |r: Result<_, AttestationError>, why: &str| matches!(r, Err(AttestationError::Failed(e)) if e.contains(why));
+
+        let unsigned = attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC).await;
+        assert!(failed(unsigned, "no host key signature"));
+        let foreign = other.sign("web-1", b"csr");
+        let wrong_key = attest(&store, token.as_bytes(), "web-1", proof(&foreign), SRC).await;
+        assert!(failed(wrong_key, "does not match"));
+        // Signed for another CSR: it could not certify the key it was meant for.
+        let other_csr = key.sign("web-1", b"other csr");
+        let swapped = attest(&store, token.as_bytes(), "web-1", proof(&other_csr), SRC).await;
+        assert!(failed(swapped, "does not match"));
+
+        // None of that burned the token.
+        let signed = key.sign("web-1", b"csr");
+        attest(&store, token.as_bytes(), "web-1", proof(&signed), SRC)
+            .await
+            .unwrap();
+
+        // A released token stays bound.
+        store.release(&token).await;
+        let unsigned = attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC).await;
+        assert!(failed(unsigned, "no host key signature"));
     }
 
     #[tokio::test]
     async fn token_is_bound_to_its_node_name() {
         let store = JoinTokenStore::new();
         let (token, _) = store.create("web-1", None).await.unwrap();
-        let wrong = attest(&store, token.as_bytes(), "web-2", SRC).await;
+        let wrong = attest(&store, token.as_bytes(), "web-2", NO_PROOF, SRC).await;
         assert!(matches!(wrong, Err(AttestationError::Failed(e)) if e.contains("different node")));
         // A mismatch does not burn the token for its rightful node.
-        attest(&store, token.as_bytes(), "web-1", SRC)
+        attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC)
             .await
             .unwrap();
     }
@@ -541,17 +667,17 @@ mod tests {
     async fn invalid_input_is_rejected() {
         let store = JoinTokenStore::new();
         assert!(matches!(
-            attest(&store, b"", "web-1", SRC).await,
+            attest(&store, b"", "web-1", NO_PROOF, SRC).await,
             Err(AttestationError::InvalidData(_))
         ));
         assert!(matches!(
-            attest(&store, b"nope", "web-1", SRC).await,
+            attest(&store, b"nope", "web-1", NO_PROOF, SRC).await,
             Err(AttestationError::Failed(_))
         ));
         for bad in ["", "../server/x", "a/b"] {
             assert!(store.create(bad, None).await.is_err(), "{bad:?}");
             assert!(matches!(
-                attest(&store, b"tok", bad, SRC).await,
+                attest(&store, b"tok", bad, NO_PROOF, SRC).await,
                 Err(AttestationError::InvalidData(_))
             ));
         }
@@ -578,11 +704,11 @@ mod tests {
             .unwrap()
             .expires_at = now_epoch() - 1;
 
-        let expired = attest(&store, token.as_bytes(), "web-1", SRC).await;
+        let expired = attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC).await;
         assert!(matches!(expired, Err(AttestationError::Failed(e)) if e.contains("expired")));
         assert_eq!(store.expire().await, 1);
         assert_eq!(store.count().await, 1);
-        attest(&store, fresh.as_bytes(), "web-2", SRC)
+        attest(&store, fresh.as_bytes(), "web-2", NO_PROOF, SRC)
             .await
             .unwrap();
     }
@@ -592,14 +718,14 @@ mod tests {
         let store = JoinTokenStore::new();
         let other = Some(IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 2)));
         for _ in 0..RATE_LIMIT_MAX_FAILURES {
-            let _ = attest(&store, b"nope", "web-1", SRC).await;
+            let _ = attest(&store, b"nope", "web-1", NO_PROOF, SRC).await;
         }
         let (token, _) = store.create("web-1", None).await.unwrap();
-        let blocked = attest(&store, token.as_bytes(), "web-1", SRC).await;
+        let blocked = attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC).await;
         assert!(matches!(blocked, Err(AttestationError::Failed(e)) if e.contains("too many")));
         assert_eq!(store.count().await, 1);
         // Another source is unaffected.
-        attest(&store, token.as_bytes(), "web-1", other)
+        attest(&store, token.as_bytes(), "web-1", NO_PROOF, other)
             .await
             .unwrap();
     }
@@ -608,12 +734,12 @@ mod tests {
     async fn released_token_can_be_retried() {
         let store = JoinTokenStore::new();
         let (token, _) = store.create("web-1", None).await.unwrap();
-        attest(&store, token.as_bytes(), "web-1", SRC)
+        attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC)
             .await
             .unwrap();
         store.release(&token).await;
         assert_eq!(store.count().await, 1);
-        attest(&store, token.as_bytes(), "web-1", SRC)
+        attest(&store, token.as_bytes(), "web-1", NO_PROOF, SRC)
             .await
             .unwrap();
         // Releasing an unknown token is a no-op.
@@ -654,7 +780,7 @@ mod tests {
         let legacy = JoinTokenStore::with_persistence(dir.path());
         let (old_used, _) = legacy.create("old-1", None).await.unwrap();
         let (old_live, _) = legacy.create("old-2", None).await.unwrap();
-        attest(&legacy, old_used.as_bytes(), "old-1", SRC)
+        attest(&legacy, old_used.as_bytes(), "old-1", NO_PROOF, SRC)
             .await
             .unwrap();
         let leader =
@@ -666,7 +792,7 @@ mod tests {
         let (token, _) = leader.create("web-1", None).await.unwrap();
         assert_eq!(leader.count().await, 2);
         // Consumed through the leader once; then refused everywhere.
-        attest(&leader, token.as_bytes(), "web-1", SRC)
+        attest(&leader, token.as_bytes(), "web-1", NO_PROOF, SRC)
             .await
             .unwrap();
         let follower = JoinTokenStore::new().with_replication(nodes[1].1.clone());
@@ -686,20 +812,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(replay.is_err(), "consumption replicated");
-        let again = attest(&leader, token.as_bytes(), "web-1", SRC).await;
+        let again = attest(&leader, token.as_bytes(), "web-1", NO_PROOF, SRC).await;
         assert!(matches!(again, Err(AttestationError::Failed(e)) if e.contains("already used")));
-        let replayed = attest(&leader, old_used.as_bytes(), "old-1", SRC).await;
+        let replayed = attest(&leader, old_used.as_bytes(), "old-1", NO_PROOF, SRC).await;
         assert!(matches!(replayed, Err(AttestationError::Failed(e)) if e.contains("already used")));
-        let wrong = attest(&leader, old_live.as_bytes(), "web-9", SRC).await;
+        let wrong = attest(&leader, old_live.as_bytes(), "web-9", NO_PROOF, SRC).await;
         assert!(matches!(wrong, Err(AttestationError::Failed(e)) if e.contains("different node")));
 
         // Released after a failed issuance: usable again.
         leader.release(&token).await;
-        attest(&leader, token.as_bytes(), "web-1", SRC)
+        attest(&leader, token.as_bytes(), "web-1", NO_PROOF, SRC)
             .await
             .unwrap();
         // A follower cannot consume: it would race the leader.
-        let refused = attest(&follower, old_live.as_bytes(), "old-2", SRC).await;
+        let refused = attest(&follower, old_live.as_bytes(), "old-2", NO_PROOF, SRC).await;
         assert!(matches!(refused, Err(AttestationError::Failed(e)) if e.contains("leader")));
         assert_eq!(follower.expire().await, 0);
         for (raft, _) in nodes {
@@ -713,7 +839,9 @@ mod tests {
         let store = JoinTokenStore::with_persistence(dir.path());
         let (used, _) = store.create("web-1", None).await.unwrap();
         let (live, _) = store.create("web-2", None).await.unwrap();
-        attest(&store, used.as_bytes(), "web-1", SRC).await.unwrap();
+        attest(&store, used.as_bytes(), "web-1", NO_PROOF, SRC)
+            .await
+            .unwrap();
 
         let path = dir.path().join("join_tokens.json");
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -728,9 +856,9 @@ mod tests {
         let reloaded = JoinTokenStore::with_persistence(dir.path());
         reloaded.load().await.unwrap();
         assert_eq!(reloaded.count().await, 1);
-        let replay = attest(&reloaded, used.as_bytes(), "web-1", SRC).await;
+        let replay = attest(&reloaded, used.as_bytes(), "web-1", NO_PROOF, SRC).await;
         assert!(matches!(replay, Err(AttestationError::Failed(e)) if e.contains("already used")));
-        attest(&reloaded, live.as_bytes(), "web-2", SRC)
+        attest(&reloaded, live.as_bytes(), "web-2", NO_PROOF, SRC)
             .await
             .unwrap();
     }

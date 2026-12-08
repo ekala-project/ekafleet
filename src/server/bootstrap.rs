@@ -4,7 +4,8 @@
 //! one-time, name-bound join token in the request is the credential: a
 //! valid token for `node_name` plus a CSR yields the node SVID
 //! `spiffe://<domain>/agent/<node_name>`, signed over the agent's own key.
-//! The server never sees the node's private key.
+//! The server never sees the node's private key. A token bound to a host
+//! key also needs that key's signature over the node name and CSR.
 
 use std::sync::Arc;
 
@@ -80,6 +81,10 @@ impl FleetBootstrapService {
             &self.join_tokens,
             &req.attestation_data,
             &req.node_name,
+            join_token::HostKeyProof {
+                csr_der: &req.csr,
+                signature: &req.host_key_signature,
+            },
             source,
         )
         .await

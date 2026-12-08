@@ -667,6 +667,8 @@ async fn spawn_embedded_agent(
         node_name: agent.node_name.clone(),
         data_dir: agent.data_dir,
         ca_cert_pem: Some(ca_cert_pem),
+        // Issued its SVID directly above; it never joins with a token.
+        host_key_file: crate::attestation::host_key::DEFAULT_HOST_KEY.into(),
         mesh: agent.mesh,
         dns: agent.dns,
     };

@@ -977,6 +977,10 @@ message NodeAttestationRequest {
   bytes attestation_data = 2;   // Type-specific payload (the join token)
   bytes csr = 3;                // PKCS#10 CSR (DER) for the node SVID; the key stays on the node
   string node_name = 4;         // Must match the name the join token is bound to
+  // ssh-ed25519 signature by the node's host key over the node name and CSR
+  // (see src/attestation/host_key.rs). Required when the token is bound to
+  // a host key; ignored otherwise.
+  bytes host_key_signature = 5;
 }
 
 // Server-initiated challenge (e.g., TPM nonce) sent during attestation.
@@ -1004,6 +1008,9 @@ message NodeAttestationResult {
 message CreateJoinTokenRequest {
   string node_name = 1;         // The machine name the token may join as
   uint64 ttl_secs = 2;          // 0 = default (1h); at most 7 days
+  // Optional `ssh-ed25519 <base64>` host key: only a node signing with it
+  // can use the token.
+  string host_key = 3;
 }
 
 message CreateJoinTokenResponse {
