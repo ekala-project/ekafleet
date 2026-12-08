@@ -698,7 +698,7 @@ async fn abort_blue_green(
 }
 
 /// Wait for instances to report healthy status.
-async fn wait_healthy(
+pub(super) async fn wait_healthy(
     state: &FleetState,
     service_name: &str,
     health_checked: bool,

@@ -276,7 +276,9 @@ pub async fn settle(
             Some(_) if stateful && failed.contains(&service) => Some((
                 "rebalance.failed",
                 EventLevel::Error,
-                format!("moving {instance} to {to_node} failed: its volumes could not be migrated"),
+                format!(
+                    "moving {instance} to {to_node} failed: its volumes could not be moved, or it did not come up there"
+                ),
             )),
             Some(node) if stateful && !rescheduled => Some((
                 "rebalance.failed",

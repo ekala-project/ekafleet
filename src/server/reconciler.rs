@@ -300,6 +300,13 @@ pub async fn compute_plan(
             .push(p);
     }
 
+    // Services moved back after a failed move stay where they came from
+    // for a while.
+    let pinned = super::moves::pin(
+        &mut placements_by_service,
+        &super::moves::reverts(raft_state).await,
+    );
+
     let mut creates = Vec::new();
     let mut updates = Vec::new();
     let mut destroys = Vec::new();
@@ -356,6 +363,9 @@ pub async fn compute_plan(
 
     // Detect reschedules (same service, different placement)
     for (service_name, desired_placements) in &placements_by_service {
+        if pinned.contains(service_name) {
+            continue;
+        }
         if let Some(current) = current_by_service.get(service_name) {
             let current_nodes: Vec<&str> = current.iter().map(String::as_str).collect();
             let desired_nodes: Vec<&str> = desired_placements
@@ -952,12 +962,14 @@ const MIGRATION_EXPORT_TTL_SECS: u32 = 900;
 /// Move `service`'s volumes from `source` to `dest`: the source stops the
 /// service and grants the destination one pull, then the destination pulls
 /// over the mesh. If the pull never happens the source starts the service
-/// again once the grant expires.
+/// again once the grant expires. The source keeps its copy for
+/// `keep_seconds` so the service can move back.
 async fn migrate_volumes(
     state: &FleetState,
     service: &str,
     source: &str,
     dest: &str,
+    keep_seconds: u32,
 ) -> Result<(), String> {
     use crate::proto::server_message::Payload;
     let source_ip = state
@@ -994,6 +1006,7 @@ async fn migrate_volumes(
             service_name: service.to_string(),
             dest_spiffe_id: dest_id,
             ttl_seconds: MIGRATION_EXPORT_TTL_SECS,
+            keep_seconds,
         }),
         correlation_id,
         Duration::from_secs(120),
@@ -1045,6 +1058,48 @@ async fn apply_plan(
         };
         let max_parallel = service_cfg.scheduling.migrate.max_parallel as usize;
 
+        // Nothing stops on the source unless every destination can take
+        // the volumes now.
+        let mut unready = Vec::new();
+        for migration in &op.migrations {
+            if let Err(e) =
+                super::moves::preflight(state, service_cfg, &migration.dest_machine).await
+            {
+                unready.push(e);
+            }
+        }
+        if !unready.is_empty() {
+            let reason = unready.join("; ");
+            tracing::warn!(service = %op.service_name, reason = %reason,
+                "Not moving the service's volumes");
+            if let Some(events) = events {
+                events
+                    .emit_kind(
+                        "migration.preflight_failed",
+                        super::events::EventLevel::Warning,
+                        super::events::EventCategory::Scheduling,
+                        Some(&op.service_name),
+                        None,
+                        &format!("Not moving {}: {reason}", op.service_name),
+                    )
+                    .await;
+            }
+            migration_failed_services.push(op.service_name.clone());
+            continue;
+        }
+        for migration in &op.migrations {
+            super::moves::unqueue_discard(raft_state, &op.service_name, &migration.dest_machine)
+                .await?;
+        }
+        // Long enough for the gate after the move to decide.
+        let gate = &service_cfg.scheduling.migrate;
+        let keep_seconds = u32::try_from(
+            gate.healthy_deadline_secs
+                .saturating_add(gate.min_healthy_time_secs)
+                .saturating_add(u64::from(MIGRATION_EXPORT_TTL_SECS)),
+        )
+        .unwrap_or(u32::MAX);
+
         let mut results: Vec<MigrationResult> = Vec::new();
         for chunk in op.migrations.chunks(max_parallel.max(1)) {
             let mut handles = Vec::new();
@@ -1059,9 +1114,10 @@ async fn apply_plan(
                 // the caller can reason about partial failures: which instances
                 // reached the destination and which did not.
                 handles.push(tokio::spawn(async move {
-                    let error = migrate_volumes(&s, &service_name, &source, &dest_machine)
-                        .await
-                        .err();
+                    let error =
+                        migrate_volumes(&s, &service_name, &source, &dest_machine, keep_seconds)
+                            .await
+                            .err();
                     match &error {
                         Some(e) => tracing::error!(
                             service = %service_name,
@@ -1120,6 +1176,10 @@ async fn apply_plan(
                 "Volume migration partially failed — skipping reschedule to prevent data loss; \
                  destinations listed hold orphaned partial copies from this attempt"
             );
+            for migration in &op.migrations {
+                super::moves::queue_discard(raft_state, &op.service_name, &migration.dest_machine)
+                    .await?;
+            }
             migration_failed_services.push(op.service_name.clone());
         }
     }
@@ -1158,9 +1218,11 @@ async fn apply_plan(
     super::bluegreen::publish_hidden(state, raft_state).await;
     send_desired_state(desired, plan, state, raft_state, &keep_previous, &withheld).await?;
     record_undeploys(desired, raft_state).await?;
+    super::moves::discard_queued(state, raft_state).await;
 
     // Compute deployment order
     let tiers = deployer::compute_deploy_order(&desired.services);
+    let mut reverted: Vec<String> = Vec::new();
 
     for tier in &tiers {
         for service_name in tier {
@@ -1174,13 +1236,17 @@ async fn apply_plan(
             if plan.blue_green.contains_key(service_name) {
                 continue;
             }
-            let ops: Vec<&ServiceOp> = plan
+            let mut ops: Vec<&ServiceOp> = plan
                 .creates
                 .iter()
                 .chain(plan.updates.iter())
                 .chain(plan.reschedules.iter())
                 .filter(|op| &op.service_name == service_name)
                 .collect();
+            // A service whose volumes moved deploys once, through the gate.
+            if ops.iter().any(|op| !op.migrations.is_empty()) {
+                ops.retain(|op| !op.migrations.is_empty());
+            }
 
             for op in ops {
                 let service_cfg = match desired.services.get(service_name) {
@@ -1219,8 +1285,63 @@ async fn apply_plan(
                     health_checked: health_checked(service_cfg),
                 };
                 let store_path = deploy_plan.store_path.clone();
+                // Volumes that moved this cycle: the service must come up
+                // on their destinations, or it moves back.
+                let moves: Vec<(String, String)> = op
+                    .migrations
+                    .iter()
+                    .map(|m| (m.source_machine.clone(), m.dest_machine.clone()))
+                    .collect();
+                let gate = (!moves.is_empty()).then(|| {
+                    let moved: Vec<Placement> = op
+                        .placements
+                        .iter()
+                        .filter(|p| moves.iter().any(|(_, dest)| *dest == p.machine_name))
+                        .cloned()
+                        .collect();
+                    let migrate = &service_cfg.scheduling.migrate;
+                    (
+                        moved,
+                        deploy_plan.health_checked,
+                        Duration::from_secs(migrate.min_healthy_time_secs),
+                        Duration::from_secs(migrate.healthy_deadline_secs),
+                    )
+                });
 
-                match deployer::execute(state, deploy_plan, events).await {
+                let mut result = deployer::execute(state, deploy_plan, events).await;
+                if let (Ok(()), Some((moved, health_checked, min_healthy, deadline))) =
+                    (&result, &gate)
+                {
+                    result = deployer::wait_healthy(
+                        state,
+                        service_name,
+                        *health_checked,
+                        moved,
+                        *min_healthy,
+                        *deadline,
+                    )
+                    .await;
+                }
+                if let (Err(e), Some(_)) = (&result, &gate)
+                    && !matches!(e, deployer::DeployError::AwaitingPromotion(_))
+                {
+                    super::moves::revert(
+                        raft_state,
+                        events,
+                        service_name,
+                        &super::moves::sources(&op.placements, &moves),
+                        &moves
+                            .iter()
+                            .map(|(_, dest)| dest.clone())
+                            .collect::<Vec<_>>(),
+                        &e.to_string(),
+                    )
+                    .await?;
+                    reverted.push(service_name.clone());
+                    continue;
+                }
+
+                match result {
                     Ok(()) => {
                         record_deployment(raft_state, service_name, &store_path, &op.placements)
                             .await?;
@@ -1231,6 +1352,11 @@ async fn apply_plan(
                             &op.placements,
                         )
                         .await?;
+                        if !moves.is_empty() {
+                            let sources: Vec<String> =
+                                moves.iter().map(|(source, _)| source.clone()).collect();
+                            super::moves::release_sources(state, service_name, &sources).await;
+                        }
                     }
                     Err(deployer::DeployError::AwaitingPromotion(id)) => {
                         tracing::info!(
@@ -1245,6 +1371,7 @@ async fn apply_plan(
         }
     }
 
+    migration_failed_services.extend(reverted);
     super::rebalance::settle(
         desired,
         plan,
@@ -2240,6 +2367,247 @@ mod tests {
             ),
             ("alpha", "beta")
         );
+    }
+
+    type Commands = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str)>>>;
+
+    /// `db` on alpha, asked to move to beta, with fake agents.
+    async fn moving_db(comes_up: bool) -> (FleetState, FleetStateMachine, FleetConfig, Commands) {
+        use crate::proto::server_message::Payload;
+        let state = FleetState::new();
+        state.set_trust_domain("fleet.test".into());
+        let mut config = empty_fleet_config();
+        let commands: Commands = Default::default();
+        for node in ["alpha", "beta"] {
+            let mut rx = state
+                .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                .await;
+            config.machines.insert(
+                node.into(),
+                MachineConfig {
+                    target_host: node.into(),
+                    labels: HashMap::new(),
+                    capacity: CapacityConfig {
+                        cpu: 4000,
+                        memory: 8192,
+                        disk: 0,
+                    },
+                    pool: "default".into(),
+                    reserved: CapacityConfig::default(),
+                    taints: vec![],
+                    extended_resources: HashMap::new(),
+                },
+            );
+            // An agent that carries out every volume command, and reports
+            // the service running after a pull if it `comes_up`.
+            let (state, commands) = (state.clone(), commands.clone());
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    let (cid, kind) = match msg.payload {
+                        Some(Payload::ExportVolumesCommand(c)) => {
+                            assert!(c.keep_seconds > 0);
+                            (c.correlation_id, "export")
+                        }
+                        Some(Payload::MigrateVolumeCommand(c)) => {
+                            if comes_up {
+                                state
+                                    .update_status(
+                                        node,
+                                        vec![crate::proto::ServiceInstance {
+                                            service_name: "db".into(),
+                                            instance_id: "db-0".into(),
+                                            store_path: String::new(),
+                                            state: crate::proto::ServiceState::ServiceRunning
+                                                as i32,
+                                        }],
+                                    )
+                                    .await;
+                            }
+                            (c.correlation_id, "pull")
+                        }
+                        Some(Payload::DiscardVolumesCommand(c)) if c.release => {
+                            (c.correlation_id, "release")
+                        }
+                        Some(Payload::DiscardVolumesCommand(c)) => (c.correlation_id, "discard"),
+                        _ => continue,
+                    };
+                    commands.lock().unwrap().push((node.to_string(), kind));
+                    state
+                        .complete_request(
+                            &cid,
+                            crate::proto::AgentCommandResponse {
+                                correlation_id: cid.clone(),
+                                success: true,
+                                error_message: String::new(),
+                                result: None,
+                            },
+                        )
+                        .await;
+                }
+            });
+        }
+        state
+            .update_mesh_ip("alpha", std::net::Ipv4Addr::new(10, 0, 0, 1))
+            .await;
+        let mut db = simple_service();
+        db.scheduling.job_type = config::JobType::Stateful;
+        db.scheduling.migrate.healthy_deadline_secs = 1;
+        db.scheduling.migrate.min_healthy_time_secs = 0;
+        db.volumes = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "data",
+                "mountPath": "/var/lib/db",
+            }))
+            .unwrap(),
+        ];
+        config.services.insert("db".into(), db);
+        let raft = FleetStateMachine::new();
+        raft.apply_next(crate::raft::state::Command::Deploy {
+            service_name: "db".into(),
+            store_path: String::new(),
+            placements: vec![crate::raft::state::PlacementRecord {
+                instance_id: "db-0".into(),
+                machine_name: "alpha".into(),
+            }],
+        })
+        .await
+        .unwrap();
+        raft.set_placement_move("db", "db-0", "beta").await.unwrap();
+
+        (state, raft, config, commands)
+    }
+
+    /// A stateful service that comes up where its volumes moved stays
+    /// there, and the source may reclaim its copy.
+    #[tokio::test]
+    async fn a_move_that_comes_up_releases_the_source() {
+        let (state, raft, mut config, commands) = moving_db(true).await;
+        // The gate checks once a second.
+        config
+            .services
+            .get_mut("db")
+            .unwrap()
+            .scheduling
+            .migrate
+            .healthy_deadline_secs = 10;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec![
+                ("alpha".into(), "export"),
+                ("beta".into(), "pull"),
+                ("alpha".into(), "release")
+            ]
+        );
+        assert!(super::super::moves::reverts(&raft).await.is_empty());
+        assert_eq!(
+            raft.get_deployment("db").await.unwrap().placements[0].machine_name,
+            "beta"
+        );
+    }
+
+    /// A stateful service that does not come up on the node its volumes
+    /// moved to moves back, stays there, and the copy it left is deleted.
+    #[tokio::test]
+    async fn a_move_that_does_not_come_up_moves_back() {
+        let (state, raft, config, commands) = moving_db(false).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert_eq!(plan.reschedules.len(), 1);
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec![("alpha".into(), "export"), ("beta".into(), "pull")]
+        );
+        let reverts = super::super::moves::reverts(&raft).await;
+        assert_eq!(
+            reverts["db"].placements,
+            vec![("db-0".to_string(), "alpha".to_string())]
+        );
+        // Not recorded as moved, and the requested move is abandoned.
+        assert!(raft.placement_moves().await.is_empty());
+        assert_eq!(
+            raft.get_deployment("db").await.unwrap().placements[0].machine_name,
+            "alpha"
+        );
+
+        // It stays on alpha, and beta's copy goes once beta no longer has it.
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(plan.reschedules.is_empty(), "{:?}", plan.reschedules);
+        let nodes: Vec<&str> = plan
+            .updates
+            .iter()
+            .flat_map(|op| op.placements.iter().map(|p| p.machine_name.as_str()))
+            .collect();
+        assert_eq!(nodes, vec!["alpha"]);
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        assert_eq!(state.assigned_store_path("beta", "db").await, None);
+        assert!(state.assigned_store_path("alpha", "db").await.is_some());
+        assert_eq!(
+            commands.lock().unwrap().last(),
+            Some(&("beta".to_string(), "discard"))
+        );
+        assert!(raft.kv_list_prefix("volume-discard/").await.is_empty());
+    }
+
+    /// Nothing stops on the source when the destination cannot take the
+    /// volumes.
+    #[tokio::test]
+    async fn a_move_to_a_draining_node_does_not_start() {
+        let state = FleetState::new();
+        state.set_trust_domain("fleet.test".into());
+        let mut db = simple_service();
+        db.scheduling.job_type = config::JobType::Stateful;
+        db.volumes = vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "data",
+                "mountPath": "/var/lib/db",
+            }))
+            .unwrap(),
+        ];
+        let mut config = empty_fleet_config();
+        config.services.insert("db".into(), db);
+        let mut receivers = Vec::new();
+        for node in ["alpha", "beta"] {
+            receivers.push(
+                state
+                    .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                    .await,
+            );
+        }
+        state.set_draining("beta").await;
+        let raft = FleetStateMachine::new();
+        let mut plan = empty_plan();
+        plan.reschedules.push(ServiceOp {
+            migrations: vec![MigrationOp {
+                instance_id: "db@alpha".into(),
+                source_machine: "alpha".into(),
+                dest_machine: "beta".into(),
+            }],
+            ..op("db", "beta")
+        });
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        // alpha got no export command, only its desired state.
+        while let Ok(msg) = receivers[0].try_recv() {
+            assert!(
+                !matches!(
+                    msg.payload,
+                    Some(crate::proto::server_message::Payload::ExportVolumesCommand(
+                        _
+                    ))
+                ),
+                "{msg:?}"
+            );
+        }
+        assert!(raft.get_deployment("db").await.is_none());
     }
 
     fn simple_service() -> ServiceConfig {

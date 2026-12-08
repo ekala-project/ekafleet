@@ -266,6 +266,21 @@ impl VolumeManager {
         granted
     }
 
+    /// Delete this node's copy of `service`'s volumes, and any copy still
+    /// arriving: what a move that did not complete left here. Snapshots
+    /// are kept. The caller makes sure the service is not assigned here.
+    pub async fn discard(&self, service: &str) -> Result<bool, VolumeError> {
+        validate_service(service)?;
+        self.protected
+            .lock()
+            .expect("protected lock")
+            .remove(service);
+        let present = self.service_dir(service).exists() || self.incoming_dir(service).exists();
+        remove_dir_if_exists(&self.incoming_dir(service)).await?;
+        remove_dir_if_exists(&self.service_dir(service)).await?;
+        Ok(present)
+    }
+
     /// Where an incoming copy of a service's volumes is unpacked.
     pub fn incoming_dir(&self, service: &str) -> PathBuf {
         self.base.join(format!(".incoming-{service}"))
@@ -615,6 +630,29 @@ mod tests {
 
         assert!(matches!(
             mgr.provision([&spec("db", &[("../x", true)])]).await,
+            Err(VolumeError::InvalidName(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn discarding_removes_a_left_over_copy_but_not_snapshots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = VolumeManager::new(tmp.path(), None);
+        let db = spec("db", &[("data", true)]);
+        mgr.provision([&db]).await.unwrap();
+        mgr.create_snapshot("db", "data").await.unwrap();
+        std::fs::create_dir_all(mgr.incoming_dir("db")).unwrap();
+        mgr.protect("db", Duration::from_secs(600));
+
+        assert!(mgr.discard("db").await.unwrap());
+        assert!(!mgr.service_dir("db").exists());
+        assert!(!mgr.incoming_dir("db").exists());
+        assert!(!mgr.is_protected("db"));
+        assert_eq!(mgr.list_snapshots("db", "data").await.unwrap().len(), 1);
+        // Nothing left: still fine.
+        assert!(!mgr.discard("db").await.unwrap());
+        assert!(matches!(
+            mgr.discard("../etc").await,
             Err(VolumeError::InvalidName(_))
         ));
     }

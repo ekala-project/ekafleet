@@ -102,6 +102,17 @@ struct NodeInfo {
     mesh_ip: Option<std::net::Ipv4Addr>,
 }
 
+/// A connected node's state, as far as taking on new work goes.
+#[derive(Debug, Clone)]
+pub struct NodeReadiness {
+    pub schedulable: bool,
+    pub draining: bool,
+    /// Time since the node's last heartbeat.
+    pub heartbeat_age: Duration,
+    /// Free disk the node last reported; 0 when unknown.
+    pub disk_available_mb: u64,
+}
+
 struct AgentServiceInfo {
     instance_id: String,
     store_path: String,
@@ -780,6 +791,17 @@ impl FleetState {
             .filter(|(_, n)| n.draining)
             .map(|(id, _)| id.to_string())
             .collect()
+    }
+
+    /// What a node can take on now, if it is connected.
+    pub async fn node_readiness(&self, node_id: &str) -> Option<NodeReadiness> {
+        let state = self.inner.read().await;
+        state.nodes.get(node_id).map(|n| NodeReadiness {
+            schedulable: n.schedulable,
+            draining: n.draining,
+            heartbeat_age: n.last_heartbeat.elapsed(),
+            disk_available_mb: n.available_resources.disk_mb,
+        })
     }
 
     /// Check if a node is eligible for scheduling.

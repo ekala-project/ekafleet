@@ -1063,6 +1063,14 @@ pub(super) async fn handle_server_message(
                 tracing::info!(service, dest = %cmd.dest_spiffe_id, ?ttl, "Stopping service to export its volumes");
                 volumes.hold(service, ttl);
                 volumes.grant_export(service, &cmd.dest_spiffe_id, ttl);
+                // The service may move back here if it does not come up on
+                // the destination.
+                if cmd.keep_seconds > 0 {
+                    volumes.protect(
+                        service,
+                        Duration::from_secs(u64::from(cmd.keep_seconds.min(MAX_KEEP_SECS))),
+                    );
+                }
                 converge_services(
                     supervisor,
                     local_state,
@@ -1081,6 +1089,21 @@ pub(super) async fn handle_server_message(
                     String::new()
                 }
             };
+            respond(tx, cmd.correlation_id, error_message, None).await;
+        }
+        ServerPayload::DiscardVolumesCommand(cmd) => {
+            let assigned = local_state
+                .read()
+                .await
+                .desired_services
+                .contains_key(&cmd.service_name);
+            let error_message = if cmd.release {
+                release_volumes(volumes, local_state, &cmd.service_name, assigned).await
+            } else {
+                discard_volumes(volumes, &cmd.service_name, assigned).await
+            }
+            .err()
+            .unwrap_or_default();
             respond(tx, cmd.correlation_id, error_message, None).await;
         }
         ServerPayload::Ingress(update) => {
@@ -1133,6 +1156,49 @@ pub(super) async fn handle_server_message(
             });
         }
     }
+}
+
+/// Longest a source keeps the volumes of a service that moved away.
+const MAX_KEEP_SECS: u32 = 24 * 3600;
+
+/// Delete the copy of `service`'s volumes a move left here, unless the
+/// service is `assigned` here (then the copy is its data).
+async fn discard_volumes(
+    volumes: &super::storage::VolumeManager,
+    service: &str,
+    assigned: bool,
+) -> Result<(), String> {
+    if assigned {
+        return Err(format!("{service} is assigned to this node"));
+    }
+    match volumes.discard(service).await {
+        Ok(present) => {
+            if present {
+                tracing::info!(service, "Discarded volumes left by an incomplete move");
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Stop keeping `service`'s volumes for a move back, and reclaim them as
+/// any unassigned service's are. Nothing to do while it is assigned here.
+async fn release_volumes(
+    volumes: &super::storage::VolumeManager,
+    local_state: &Arc<RwLock<LocalState>>,
+    service: &str,
+    assigned: bool,
+) -> Result<(), String> {
+    if assigned {
+        return Ok(());
+    }
+    volumes.protect(service, Duration::ZERO);
+    let desired = local_state.read().await.desired_services.clone();
+    volumes
+        .reclaim(desired.values())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Answer a correlated command; an empty `error_message` is success.
@@ -1491,4 +1557,21 @@ async fn inspect_systemd_service(
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn volumes_of_an_assigned_service_are_not_discarded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let volumes = super::super::storage::VolumeManager::new(tmp.path(), None);
+        std::fs::create_dir_all(volumes.service_dir("db").join("data")).unwrap();
+        let refused = discard_volumes(&volumes, "db", true).await.unwrap_err();
+        assert!(refused.contains("assigned"), "{refused}");
+        assert!(volumes.service_dir("db").exists());
+        discard_volumes(&volumes, "db", false).await.unwrap();
+        assert!(!volumes.service_dir("db").exists());
+    }
 }

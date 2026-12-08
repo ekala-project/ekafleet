@@ -27,7 +27,7 @@ pub struct PlacementPlan {
     pub preemptions: Vec<Preemption>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     pub service_name: String,
     pub instance_id: String,

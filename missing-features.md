@@ -30,7 +30,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P1.6 Generation retention | Done | `GenerationRetention` + module options; both bounds can be combined |
 | P2.1 Promote/fail RPCs | Done | Pending-canary registry, real promote/fail |
 | P2.2 Blue-green | Done | Green on other nodes, health gate, DNS + ingress switch, warm blue for `keepBlue` |
-| P2.3 Migration failure handling | **Partial** | Partial-failure semantics done; no destination health gate |
+| P2.3 Migration failure handling | Done | Destination pre-flight, health gate with revert to the source, Raft-queued discard of left-over copies |
 | P2.4 cgroup enforcement | Done | `to_cgroup_controls` → systemd directives |
 | P2.5 Agent re-adopts units | Done | `adopt_existing_units` at agent startup |
 | P2.6 Nix invocation flexibility | Done | `NixOptions` timeouts + `--option` passthrough + module options |
@@ -240,19 +240,26 @@ Scheduler affinities now evaluate `in`/`not_in`, which they ignored before.
 **Remaining**: no VM test of a cutover. While both versions run, the scheduler
 does not count blue's resources on its nodes.
 
-### P2.3 Reschedule volume-migration failure handling is thin — **Partial**
+### ~~P2.3 Reschedule volume-migration failure handling is thin~~ (Done)
 
-Migrations are computed and executed for reschedules (`src/server/reconciler.rs`).
-Commit ef22738 added per-instance `MigrationResult` collection and
-`summarize_migration_failure` (`reconciler.rs:86`). A reschedule is all-or-nothing:
-if any instance fails, the service stays on its untouched source nodes, and
-destinations holding partial copies are logged. There are unit tests in
-`reconciler.rs`, e.g. `all_migrations_succeed_allows_reschedule`.
+A reschedule is all-or-nothing (`summarize_migration_failure` in
+`src/server/reconciler.rs`), and `src/server/moves.rs` guards each move:
 
-**Remaining**:
-- There is no health gate on the destination before cutover.
-- Orphaned partial copies are logged but not cleaned up.
-- There is no integration or VM test of a real rsync migration.
+- **Pre-flight**: before the source stops anything, each destination must be
+  connected, schedulable, not draining, heartbeating, and have room for the
+  declared volume sizes when it reports free disk.
+- **Health gate + revert**: the service must pass `migrate.minHealthyTime` within
+  `migrate.healthyDeadline` on its destinations. Otherwise it moves back to the
+  source, which keeps its copy (`ExportVolumesCommand.keep_seconds`), and a
+  `migration-revert/<service>` Raft KV record pins it there for 15 minutes.
+- **Cleanup**: partial copies and the destinations of a revert are queued under
+  `volume-discard/<service>/<node>` and deleted with `DiscardVolumesCommand`.
+  Agents refuse while the service is assigned to them, and snapshots are kept.
+
+Tests: `a_move_that_does_not_come_up_moves_back` and
+`a_move_to_a_draining_node_does_not_start` (`reconciler.rs`) and the
+`moves.rs` and agent unit tests. The `volumes` VM test drains a node and moves
+real data.
 
 ### ~~P2.4 No cgroup resource enforcement~~ (Done)
 

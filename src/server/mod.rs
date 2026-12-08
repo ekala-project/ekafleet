@@ -28,6 +28,7 @@ pub mod keybundle;
 pub mod leadership;
 mod membership;
 pub mod mesh;
+pub mod moves;
 pub mod netpolicy;
 pub mod nix;
 pub mod policy;

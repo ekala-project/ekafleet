@@ -229,10 +229,12 @@ An ineligible node continues running its existing services but does not receive 
 
 When a `stateful` service is rescheduled to a different machine, its volume data is migrated automatically:
 
-1. The reconciler detects that a stateful instance has moved nodes
-2. A `MigrateVolumeCommand` is sent to the destination agent
-3. The destination agent pulls data via `rsync -avz --delete` from the source node
-4. The service is started on the destination machine after migration completes
+1. **Pre-flight.** Each destination must be connected, schedulable, not draining, heartbeating (within 30s) and, when it reports free disk, have room for the service's declared volume sizes. Otherwise nothing is stopped: the service stays where it is and a `migration.preflight_failed` event says why.
+2. **Copy.** The source stops the service and grants the destination one pull (`ExportVolumesCommand`); the destination pulls a tar stream over the mesh, authenticated with node SVIDs (`MigrateVolumeCommand`). The copy is made, not moved: the source keeps its data.
+3. **Gate.** The service starts on the destination and must be healthy (running, without probes) for `minHealthyTime` within `healthyDeadline`.
+4. **Revert.** If it does not come up, it moves back to its source nodes, which still hold their copy, and a `migration.reverted` event is recorded. It stays there for 15 minutes before the scheduler may move it again. The source keeps its copy for `healthyDeadline + minHealthyTime` plus 15 minutes after the export, so it is still there to move back to.
+
+Copies a move leaves behind are deleted with a `DiscardVolumesCommand`: a partial copy when one of several pulls fails, or the destination's copy after a revert. The queue lives in Raft, so it survives a leader change. A node deletes a copy only when it is connected and no longer assigned the service. Snapshots are kept.
 
 Migration respects the service's `migrate` config for pacing and health gates (`maxParallel`, `minHealthyTime`, `healthyDeadline`). Disable automatic migration by setting `migrateOnReschedule = false` in the service's `migrate` block.
 
@@ -260,7 +262,7 @@ Not moved:
 Run with --apply to make these moves.
 ```
 
-Applied moves are recorded in Raft; the reconciler then reschedules the instance to its new node, migrating its volumes first as it does for a drain. A move is reported as a `rebalance.started` event, then `rebalance.completed`, or `rebalance.failed` if the migration fails or the destination no longer fits. In that case the instance stays where it was.
+Applied moves are recorded in Raft; the reconciler then reschedules the instance to its new node, migrating its volumes first as it does for a drain. A move is reported as a `rebalance.started` event, then `rebalance.completed`, or `rebalance.failed` if the migration fails, the service does not come up on the destination, or the destination no longer fits. In that case the instance stays where it was.
 
 A service is only rebalanced when:
 

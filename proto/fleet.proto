@@ -456,6 +456,7 @@ message ServerMessage {
     ExportVolumesCommand export_volumes_command = 23;
     VolumeSnapshotCommand volume_snapshot_command = 24;
     IngressUpdate ingress = 25;
+    DiscardVolumesCommand discard_volumes_command = 26;
   }
 }
 
@@ -593,6 +594,21 @@ message ExportVolumesCommand {
   string service_name = 2;
   string dest_spiffe_id = 3;
   uint32 ttl_seconds = 4;
+  // Keep the volumes this long even once the service is no longer assigned
+  // here, so it can move back if it does not come up healthy on the
+  // destination. 0 keeps them only as long as the assignment does.
+  uint32 keep_seconds = 5;
+}
+
+// Delete this node's copy of a service's volumes: a partial or abandoned
+// copy from a move that did not complete. Refused while the service is
+// assigned here.
+message DiscardVolumesCommand {
+  string correlation_id = 1;
+  string service_name = 2;
+  // Instead, stop keeping the copy for a move back (the move completed):
+  // it is reclaimed as any unassigned service's volumes are.
+  bool release = 3;
 }
 
 enum VolumeSnapshotAction {
