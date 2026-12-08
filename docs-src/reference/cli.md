@@ -560,3 +560,25 @@ All endpoints are served on the HTTP listen address (default `0.0.0.0:7402`). Al
 | `DELETE /v1/alerts/silences/:id` | Remove an alert silence |
 | `GET /metrics` | Prometheus exposition format |
 | `GET /ui/` | Web dashboard (embedded SPA) |
+
+### Filtering and Paging Lists
+
+The list endpoints (`/v1/services`, the `pools` of `/v1/capacity`,
+`/v1/events`, `/v1/deployments`, `/v1/deployments/:service`, `/v1/alerts`,
+`/v1/alerts/silences` and `/v1/cloud/instances`) take the same query
+parameters:
+
+| Parameter | Description |
+|-----------|-------------|
+| `<field>=<value>` | Keep items whose field equals the value. Dotted names reach into objects (`labels.alertname=HighCpu`); through arrays an item matches when any element does (`instances.node_id=web-1`). Several filters must all match |
+| `fields=a,b` | Return only these fields of each item |
+| `offset`, `limit` | The window of matching items to return; `limit` defaults to 50 for events and deployments, 1000 otherwise, and is capped at 1000 |
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://server:7402/v1/services?instances.node_id=web-1&fields=name,healthy_count'
+curl -H "Authorization: Bearer $TOKEN" \
+  'https://server:7402/v1/events?service=api&level=error&limit=20'
+```
+
+A non-numeric `offset` or `limit` is refused with `400`.

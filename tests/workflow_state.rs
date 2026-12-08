@@ -102,6 +102,68 @@ async fn start(dir: &Path) -> Server {
     panic!("server did not start");
 }
 
+/// List endpoints filter by field, page through the matches, and project
+/// fields (alert silences, through the production server).
+#[tokio::test]
+async fn list_endpoints_filter_page_and_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let client = &server.client;
+    for (i, team) in ["a", "b", "a", "a"].iter().enumerate() {
+        let status = client
+            .post(server.url("/v1/alerts/silences"))
+            .bearer_auth(ADMIN_TOKEN)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "matchers": { "team": team },
+                    "starts_at": 0,
+                    "ends_at": 4_000_000_000u64,
+                    "comment": format!("silence {i}"),
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert!(status.is_success(), "{status}");
+    }
+    let list = |query: &'static str| {
+        let request = client
+            .get(server.url(&format!("/v1/alerts/silences?{query}")))
+            .bearer_auth(ADMIN_TOKEN)
+            .send();
+        async move {
+            let resp = request.await.unwrap();
+            (resp.status(), resp.text().await.unwrap())
+        }
+    };
+    let comments = |body: &str| -> Vec<String> {
+        serde_json::from_str::<Vec<serde_json::Value>>(body)
+            .unwrap()
+            .iter()
+            .map(|s| s["comment"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let (status, body) = list("matchers.team=a&offset=1&limit=1").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(comments(&body), ["silence 2"]);
+    let (_, body) = list("matchers.team=a&fields=comment").await;
+    let items: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        items,
+        serde_json::json!([
+            { "comment": "silence 0" },
+            { "comment": "silence 2" },
+            { "comment": "silence 3" },
+        ])
+    );
+    let (status, body) = list("limit=many").await;
+    assert_eq!(status, 400, "{body}");
+}
+
 async fn kv_put(server: &Server, token: &str, key: &str, value: &str) -> reqwest::StatusCode {
     server
         .client

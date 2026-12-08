@@ -36,7 +36,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.6 Nix invocation flexibility | Done | `NixOptions` timeouts + `--option` passthrough + module options |
 | P2.7 fleet.nix module system | **Partial** | Typed module exists and is CI-checked; the CLI still evaluates raw `#fleet` |
 | P2.8 CLI context file | **Partial** | Contexts + `--namespace` done; no `context use/set`; nix stderr still untrimmed |
-| P2.9 REST TLS + pagination | **Partial** | HTTPS by default (operator cert or SVID), module options, offset/limit; no filtering |
+| P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
 | P3 polish | Done | See list |
 
@@ -304,7 +304,7 @@ There are unit tests in `nix.rs`.
 - Per-subcommand `--server` defaults still shadow the context unless left at the
   default value. This is a workaround in `connect_server`.
 
-### P2.9 REST/HTTP TLS and pagination — **Partial**
+### ~~P2.9 REST/HTTP TLS and pagination~~ (Done)
 
 **Exists**:
 - HTTPS by default (`src/server/http_tls.rs`). The API presents an operator
@@ -315,17 +315,15 @@ There are unit tests in `nix.rs`.
 - NixOS module options `services.ekafleet.server.httpTls.{enable,certFile,keyFile}`,
   documented in the book (`architecture/communication.md`, Prometheus scraping in
   `operations/observability.md`).
-- Shared `PageQuery` offset/limit pagination, capped at 1000
-  (`src/server/rest.rs`), on the services, capacity, cloud-instance, and
-  silence lists, plus `offset` on events and deployment history.
 - Tests: unit tests in `http_tls.rs` and `rest.rs`; `tests/workflow_state.rs`
   (SVID, plain HTTP, operator certificate, pagination through the binary); the
   `rest-api` VM test (plain HTTP refused, SVID name check, operator certificate
   renewed without a restart). The VM tests reach the API over verified HTTPS.
-
-**Remaining**:
-- There is no field filtering on list endpoints beyond events' category and
-  service filters.
+- Shared `ListQuery` on every list endpoint (`src/server/rest.rs`): field
+  filters (`name=value`, dotted paths, any-of through arrays), `fields=`
+  projection, and offset/limit paging capped at 1000, applied after the
+  filters. Unit tests plus `list_endpoints_filter_page_and_project`
+  (`tests/workflow_state.rs`).
 
 ### ~~P2.10 No intermediate CA~~ (Done)
 

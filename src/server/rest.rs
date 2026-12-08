@@ -415,10 +415,9 @@ async fn rest_status(
 /// GET /v1/services — Service placement listing (JSON).
 async fn rest_services(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<PageQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
     let (_, services, _) = state.fleet_state.fleet_status().await;
-    let services = query.slice(&services);
     let data: Vec<serde_json::Value> = services
         .iter()
         .map(|s| {
@@ -435,38 +434,135 @@ async fn rest_services(
             })
         })
         .collect();
-    axum::Json(serde_json::json!(data))
+    axum::Json(serde_json::json!(query.apply(data, MAX_PAGE)))
 }
 
-/// Shared offset/limit pagination for list endpoints. `limit` is capped at
-/// 1000; both parameters are optional and default to returning up to the first
-/// 1000 items.
-#[derive(serde::Deserialize)]
-struct PageQuery {
-    #[serde(default)]
-    offset: Option<usize>,
-    #[serde(default)]
+/// Query parameters every list endpoint takes:
+///
+/// - `offset`, `limit`: the window to return (`limit` capped at 1000);
+/// - `fields=a,b`: return only these fields of each item;
+/// - any other `name=value`: keep items whose field `name` equals `value`.
+///   Dotted names reach into objects (`labels.alertname`), and through
+///   arrays an item matches when any element does
+///   (`instances.node_id=web-1`). Several filters must all match.
+///
+/// Filters apply before the window, so `offset`/`limit` page through the
+/// matching items.
+#[derive(Debug, Default)]
+struct ListQuery {
+    offset: usize,
     limit: Option<usize>,
+    fields: Option<Vec<String>>,
+    filters: Vec<(String, String)>,
 }
 
-impl PageQuery {
-    /// Return the requested window of `items` honoring `offset` and a
-    /// 1000-capped `limit`.
-    fn slice<'a, T>(&self, items: &'a [T]) -> &'a [T] {
-        let offset = self.offset.unwrap_or(0).min(items.len());
-        let limit = self.limit.unwrap_or(1000).min(1000);
-        let end = offset.saturating_add(limit).min(items.len());
-        &items[offset..end]
+/// The most items a list endpoint returns at once.
+const MAX_PAGE: usize = 1000;
+
+impl ListQuery {
+    fn parse(params: Vec<(String, String)>) -> Result<Self, String> {
+        let mut query = Self::default();
+        for (name, value) in params {
+            let number = || {
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("{name} must be a non-negative integer, not '{value}'"))
+            };
+            match name.as_str() {
+                "offset" => query.offset = number()?,
+                "limit" => query.limit = Some(number()?),
+                "fields" => {
+                    query.fields = Some(
+                        value
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|f| !f.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    )
+                }
+                _ => query.filters.push((name, value)),
+            }
+        }
+        Ok(query)
+    }
+
+    /// Filter `items`, take the window (`default_limit` without `limit`),
+    /// then project `fields`.
+    fn apply(&self, items: Vec<serde_json::Value>, default_limit: usize) -> Vec<serde_json::Value> {
+        let limit = self.limit.unwrap_or(default_limit).min(MAX_PAGE);
+        items
+            .into_iter()
+            .filter(|item| {
+                self.filters
+                    .iter()
+                    .all(|(name, value)| field_matches(item, name.split('.'), value))
+            })
+            .skip(self.offset)
+            .take(limit)
+            .map(|item| self.project(item))
+            .collect()
+    }
+
+    fn project(&self, item: serde_json::Value) -> serde_json::Value {
+        match (&self.fields, item) {
+            (Some(fields), serde_json::Value::Object(mut object)) => fields
+                .iter()
+                .filter_map(|f| object.remove_entry(f.as_str()))
+                .collect::<serde_json::Map<_, _>>()
+                .into(),
+            (_, item) => item,
+        }
+    }
+}
+
+/// Whether `value` at `path` equals `want`: strings as themselves, numbers
+/// and booleans as written, through arrays when any element matches.
+fn field_matches<'a>(
+    value: &serde_json::Value,
+    mut path: impl Iterator<Item = &'a str> + Clone,
+    want: &str,
+) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| field_matches(item, path.clone(), want)),
+        Value::Object(object) => match path.next() {
+            Some(key) => object
+                .get(key)
+                .is_some_and(|v| field_matches(v, path, want)),
+            None => false,
+        },
+        _ if path.next().is_some() => false,
+        Value::String(s) => s == want,
+        Value::Number(n) => n.to_string() == want,
+        Value::Bool(b) => b.to_string() == want,
+        Value::Null => want == "null",
+    }
+}
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ListQuery {
+    type Rejection = (StatusCode, String);
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let axum::extract::Query(params) =
+            axum::extract::Query::<Vec<(String, String)>>::from_request_parts(parts, state)
+                .await
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.body_text()))?;
+        Self::parse(params).map_err(|e| (StatusCode::BAD_REQUEST, e))
     }
 }
 
 /// GET /v1/capacity — Resource utilization report (JSON).
 async fn rest_capacity(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<PageQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
     let (nodes, _, pools) = state.fleet_state.fleet_status().await;
-    let pools = query.slice(&pools);
     let mut total_cpu = 0u64;
     let mut total_mem = 0u64;
     let mut total_disk = 0u64;
@@ -482,7 +578,7 @@ async fn rest_capacity(
         "available_cpu_millicores": total_cpu,
         "available_memory_mb": total_mem,
         "available_disk_mb": total_disk,
-        "pools": pools.iter().map(|p| {
+        "pools": query.apply(pools.iter().map(|p| {
             let sched = p.total_schedulable.as_ref();
             let alloc = p.total_allocated.as_ref();
             serde_json::json!({
@@ -493,69 +589,55 @@ async fn rest_capacity(
                 "allocated_cpu": alloc.map(|r| r.cpu_millicores).unwrap_or(0),
                 "allocated_memory": alloc.map(|r| r.memory_mb).unwrap_or(0),
             })
-        }).collect::<Vec<_>>(),
+        }).collect(), MAX_PAGE),
     }))
 }
 
-/// GET /v1/events?category=...&service=...&limit=... — Query event timeline (JSON).
+/// GET /v1/events — The event timeline, newest first (50 by default).
 async fn rest_events(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<EventsQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
-    let offset = query.offset.unwrap_or(0);
-    let limit = (query.limit.unwrap_or(50) as usize).min(1000);
-    // Fetch enough to cover the requested window, then skip past the offset.
-    let fetched = offset.saturating_add(limit);
-    let events = state
-        .event_store
-        .query(None, query.service.as_deref(), fetched)
-        .await;
-    let window: Vec<_> = events.into_iter().skip(offset).take(limit).collect();
-    axum::Json(serde_json::json!(window))
+    // Without filters only the requested window is fetched.
+    let fetched = if query.filters.is_empty() {
+        query.offset.saturating_add(MAX_PAGE)
+    } else {
+        usize::MAX
+    };
+    let events = state.event_store.query(None, None, fetched).await;
+    let events = events.iter().map(|e| serde_json::json!(e)).collect();
+    axum::Json(serde_json::json!(query.apply(events, 50)))
 }
 
-#[derive(serde::Deserialize)]
-struct EventsQuery {
-    service: Option<String>,
-    offset: Option<usize>,
-    limit: Option<u32>,
-}
-
-/// GET /v1/deployments — All deployment history (JSON).
+/// GET /v1/deployments — All deployment history, newest first.
 async fn rest_deployments(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<DeploymentsQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
-    let offset = query.offset.unwrap_or(0);
-    let limit = (query.limit.unwrap_or(50) as usize).min(1000);
-    let history = state
-        .event_store
-        .all_deploy_history(offset.saturating_add(limit))
-        .await;
-    let window: Vec<_> = history.into_iter().skip(offset).take(limit).collect();
-    axum::Json(serde_json::json!(window))
+    let fetched = if query.filters.is_empty() {
+        query.offset.saturating_add(MAX_PAGE)
+    } else {
+        usize::MAX
+    };
+    let history = state.event_store.all_deploy_history(fetched).await;
+    let history = history.iter().map(|r| serde_json::json!(r)).collect();
+    axum::Json(serde_json::json!(query.apply(history, 50)))
 }
 
-/// GET /v1/deployments/:service — Per-service deployment history (JSON).
+/// GET /v1/deployments/:service — Per-service deployment history.
 async fn rest_service_deployments(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
     axum::extract::Path(service): axum::extract::Path<String>,
-    query: axum::extract::Query<DeploymentsQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
-    let offset = query.offset.unwrap_or(0);
-    let limit = (query.limit.unwrap_or(50) as usize).min(1000);
-    let history = state
-        .event_store
-        .deploy_history(&service, offset.saturating_add(limit))
-        .await;
-    let window: Vec<_> = history.into_iter().skip(offset).take(limit).collect();
-    axum::Json(serde_json::json!(window))
-}
-
-#[derive(serde::Deserialize)]
-struct DeploymentsQuery {
-    offset: Option<usize>,
-    limit: Option<u32>,
+    let fetched = if query.filters.is_empty() {
+        query.offset.saturating_add(MAX_PAGE)
+    } else {
+        usize::MAX
+    };
+    let history = state.event_store.deploy_history(&service, fetched).await;
+    let history = history.iter().map(|r| serde_json::json!(r)).collect();
+    axum::Json(serde_json::json!(query.apply(history, 50)))
 }
 
 /// GET /v1/watch — Server-Sent Events stream of fleet events.
@@ -808,7 +890,7 @@ async fn rest_audit(
 /// GET /v1/alerts — Alerts firing now, one per breaching series.
 async fn rest_alerts(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<PageQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
     let alerts: Vec<serde_json::Value> = state
         .alert_evaluator
@@ -825,17 +907,17 @@ async fn rest_alerts(
             })
         })
         .collect();
-    axum::Json(serde_json::json!(query.slice(&alerts)))
+    axum::Json(serde_json::json!(query.apply(alerts, MAX_PAGE)))
 }
 
 /// GET /v1/alerts/silences — List all active silences.
 async fn rest_list_silences(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<PageQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
     let silences = state.alert_evaluator.list_silences().await;
-    let window = query.slice(&silences);
-    axum::Json(serde_json::json!(window))
+    let silences = silences.iter().map(|s| serde_json::json!(s)).collect();
+    axum::Json(serde_json::json!(query.apply(silences, MAX_PAGE)))
 }
 
 /// POST /v1/alerts/silences — Create a silence (JSON body).
@@ -979,14 +1061,12 @@ async fn rest_service_metrics(
 /// GET /v1/cloud/instances — List all tracked cloud-provisioned machine instances.
 async fn rest_cloud_instances(
     axum::extract::State(state): axum::extract::State<HttpApiState>,
-    query: axum::extract::Query<PageQuery>,
+    query: ListQuery,
 ) -> axum::Json<serde_json::Value> {
     let instances = if let Some(tracker) = &state.instance_tracker {
         let all = tracker.all().await;
-        let values: Vec<_> = all.values().cloned().collect();
-        query
-            .slice(&values)
-            .iter()
+        let instances = all
+            .values()
             .map(|i| {
                 serde_json::json!({
                     "instance_id": i.cloud_instance_id,
@@ -998,7 +1078,8 @@ async fn rest_cloud_instances(
                     "joined_at": i.joined_at,
                 })
             })
-            .collect::<Vec<_>>()
+            .collect();
+        query.apply(instances, MAX_PAGE)
     } else {
         vec![]
     };
@@ -1010,33 +1091,100 @@ async fn rest_cloud_instances(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::PageQuery;
+mod list_query_tests {
+    use super::*;
+    use serde_json::json;
 
-    fn page(offset: Option<usize>, limit: Option<usize>) -> PageQuery {
-        PageQuery { offset, limit }
+    fn query(params: &[(&str, &str)]) -> ListQuery {
+        ListQuery::parse(
+            params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    fn services() -> Vec<serde_json::Value> {
+        vec![
+            json!({"name": "web", "healthy_count": 2, "instances": [
+                {"instance_id": "web-0", "node_id": "n1"},
+                {"instance_id": "web-1", "node_id": "n2"},
+            ]}),
+            json!({"name": "api", "healthy_count": 0, "instances": [
+                {"instance_id": "api-0", "node_id": "n2"},
+            ]}),
+            json!({"name": "db", "healthy_count": 1, "instances": [], "labels": {"tier": "data"}}),
+        ]
+    }
+
+    fn names(items: &[serde_json::Value]) -> Vec<&str> {
+        items.iter().map(|i| i["name"].as_str().unwrap()).collect()
     }
 
     #[test]
-    fn a_page_is_a_window_of_the_list() {
-        let items: Vec<u32> = (0..10).collect();
-        assert_eq!(page(None, None).slice(&items), &items[..]);
-        assert_eq!(page(Some(3), Some(4)).slice(&items), &[3, 4, 5, 6]);
-        assert_eq!(page(Some(8), Some(4)).slice(&items), &[8, 9]);
-        assert!(page(Some(10), None).slice(&items).is_empty());
-        assert!(
-            page(Some(usize::MAX), Some(usize::MAX))
-                .slice(&items)
-                .is_empty()
+    fn filters_match_strings_numbers_nested_fields_and_arrays() {
+        let all = services();
+        assert_eq!(
+            names(&query(&[("name", "api")]).apply(all.clone(), 10)),
+            ["api"]
         );
-        assert!(page(None, Some(0)).slice(&items).is_empty());
+        assert_eq!(
+            names(&query(&[("healthy_count", "0")]).apply(all.clone(), 10)),
+            ["api"]
+        );
+        assert_eq!(
+            names(&query(&[("instances.node_id", "n2")]).apply(all.clone(), 10)),
+            ["web", "api"]
+        );
+        assert_eq!(
+            names(&query(&[("labels.tier", "data")]).apply(all.clone(), 10)),
+            ["db"]
+        );
+        // Every filter must match; unknown fields match nothing.
+        assert_eq!(
+            names(
+                &query(&[("instances.node_id", "n2"), ("healthy_count", "2")])
+                    .apply(all.clone(), 10)
+            ),
+            ["web"]
+        );
+        assert!(query(&[("nope", "x")]).apply(all.clone(), 10).is_empty());
+        assert!(query(&[("name.inner", "web")]).apply(all, 10).is_empty());
     }
 
     #[test]
-    fn a_page_holds_at_most_a_thousand() {
-        let items: Vec<u32> = (0..1500).collect();
-        assert_eq!(page(None, None).slice(&items).len(), 1000);
-        assert_eq!(page(None, Some(5000)).slice(&items).len(), 1000);
-        assert_eq!(page(Some(1200), None).slice(&items).len(), 300);
+    fn windows_apply_to_the_matching_items() {
+        let all = services();
+        assert_eq!(
+            names(&query(&[("limit", "1"), ("offset", "1")]).apply(all.clone(), 10)),
+            ["api"]
+        );
+        assert_eq!(names(&query(&[]).apply(all.clone(), 2)), ["web", "api"]);
+        assert_eq!(
+            names(&query(&[("instances.node_id", "n2"), ("offset", "1")]).apply(all.clone(), 10)),
+            ["api"]
+        );
+        assert!(query(&[("offset", "9")]).apply(all.clone(), 10).is_empty());
+        // `limit` is capped.
+        let many: Vec<_> = (0..1500)
+            .map(|i| json!({ "name": i.to_string() }))
+            .collect();
+        assert_eq!(query(&[("limit", "5000")]).apply(many, 10).len(), MAX_PAGE);
+    }
+
+    #[test]
+    fn fields_project_each_item() {
+        let projected =
+            query(&[("fields", "name, healthy_count"), ("name", "web")]).apply(services(), 10);
+        assert_eq!(projected, [json!({"name": "web", "healthy_count": 2})]);
+    }
+
+    #[test]
+    fn bad_windows_are_refused() {
+        for (name, value) in [("limit", "-1"), ("offset", "x")] {
+            let err = ListQuery::parse(vec![(name.into(), value.into())]).unwrap_err();
+            assert!(err.contains(name), "{err}");
+        }
     }
 }
