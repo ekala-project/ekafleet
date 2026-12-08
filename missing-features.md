@@ -35,7 +35,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.5 Agent re-adopts units | Done | `adopt_existing_units` at agent startup |
 | P2.6 Nix invocation flexibility | Done | `NixOptions` timeouts + `--option` passthrough + module options |
 | P2.7 fleet.nix module system | **Partial** | Typed module exists and is CI-checked; the CLI still evaluates raw `#fleet` |
-| P2.8 CLI context file | **Partial** | Contexts + `--namespace` done; no `context use/set`; nix stderr still untrimmed |
+| P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
 | P3 polish | Done | See list |
@@ -283,26 +283,25 @@ There are unit tests in `nix.rs`.
 - The book (`docs-src/reference/fleet-config.md`) does not document `evalFleet`.
 - There is no generated options reference.
 
-### P2.8 No CLI context/config file — **Partial**
+### ~~P2.8 No CLI context/config file~~ (Done)
 
-**Exists** (commit 8dbafa0):
-- `src/client_config.rs` adds a kubeconfig-style JSON file of named contexts
-  (`server`, `token`, `caCert`, `namespace`) with `currentContext`.
-- The file is found via `EKAFLEET_CONFIG`, `$XDG_CONFIG_HOME/ekafleet/config.json`,
-  or `~/.config/ekafleet/config.json`.
+- `src/client_config.rs` keeps a kubeconfig-style JSON file of named contexts
+  (`server`, `token`, `caCert`, `namespace`) with `currentContext`. It is found
+  via `EKAFLEET_CONFIG`, `$XDG_CONFIG_HOME/ekafleet/config.json`, or
+  `~/.config/ekafleet/config.json`, and written atomically with mode `0600`.
 - Precedence, lowest to highest: built-in defaults, then the file, then
   `EKAFLEET_*` env vars, then the global flags `--context` / `--server` / `--token`
   / `--namespace` / `--ca-cert` (`src/main.rs`).
-- `connect_server` (`src/commands.rs:51`) builds TLS from the context and injects
-  the bearer token and `x-ekafleet-namespace` metadata.
-- `ekafleet context show|list`. There are unit tests in `client_config.rs`.
+- `ekafleet context show|list|set|use|delete`. `set` merges only the fields
+  given, takes `--token-file`, stores the CA path absolute, and `--use` makes the
+  context current.
+- `--server` is a single global flag. The per-subcommand `--server` defaults that
+  used to shadow the context are gone.
+- `nix eval` / `build` / `copy` failures report `nix_stderr` (`src/server/nix.rs`):
+  from the first `error:` line, with long traces cut in the middle.
 
-**Remaining**:
-- There is no `context use` / `set` / `delete`. The file must be hand-edited.
-- Raw `nix eval` / `build` / `copy` stderr is still returned untrimmed in
-  `NixError` (`src/server/nix.rs`, `EvalFailed(stderr.to_string())`).
-- Per-subcommand `--server` defaults still shadow the context unless left at the
-  default value. This is a workaround in `connect_server`.
+Tests: unit tests in `client_config.rs` and `server/nix.rs`; `tests/cli.rs`
+(`contexts_are_set_used_and_deleted`, `context_set_takes_a_token_or_a_token_file`).
 
 ### ~~P2.9 REST/HTTP TLS and pagination~~ (Done)
 
@@ -378,4 +377,4 @@ Follow-ups:
 3. ~~**P1.1** configurable dead-node eviction~~: done. Flake watching remains.
 4. **P1.3**: hardware/instance attestation (TPM, cloud instance identity).
 5. Remaining Partial P1/P2 items (P2.2 true blue-green, P2.7
-   default to `evalFleet`, P2.8/P2.9 UX), then tests for each.
+   default to `evalFleet`, P2.9 UX), then tests for each.

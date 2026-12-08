@@ -316,10 +316,6 @@ enum Command {
         /// Flake reference evaluated by the server (attribute defaults to `fleet`)
         #[arg(long, visible_alias = "config", default_value = ".")]
         flake: String,
-
-        /// Server address to query
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Execute deployment plan
@@ -337,32 +333,16 @@ enum Command {
         /// Keep streaming the server's later reconciles (alias: --watch)
         #[arg(long, visible_alias = "watch")]
         follow: bool,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Fleet health overview
-    Status {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Status {},
 
     /// Detect state divergence
-    Drift {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Drift {},
 
     /// List applied configuration revisions
-    History {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    History {},
 
     /// Re-apply an earlier configuration revision
     Rollback {
@@ -370,25 +350,13 @@ enum Command {
         /// see `ekafleet history`)
         #[arg(long)]
         to: Option<u64>,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Resource utilization report
-    Capacity {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Capacity {},
 
     /// Service placement listing
-    Services {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Services {},
 
     /// Service introspection (systemd unit, cgroup accounting)
     Service {
@@ -404,10 +372,6 @@ enum Command {
         /// Deadline in seconds (0 = no deadline)
         #[arg(long, default_value = "0")]
         deadline: u64,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Manual replica scaling
@@ -417,10 +381,6 @@ enum Command {
 
         /// Desired replica count
         count: u32,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Move stateful instances back to the nodes the scheduler prefers
@@ -437,10 +397,6 @@ enum Command {
         /// Only these services (repeatable)
         #[arg(long = "service")]
         services: Vec<String>,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Generate join token
@@ -465,20 +421,12 @@ enum Command {
         /// Target a specific node
         #[arg(long)]
         node: Option<String>,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// SSH into a fleet machine
     Ssh {
         /// Machine to connect to
         machine: String,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Dispatch a parameterized batch job
@@ -489,10 +437,6 @@ enum Command {
         /// Parameters as KEY=VALUE pairs
         #[arg(trailing_var_arg = true)]
         params: Vec<String>,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Validate fleet configuration without connecting to a server
@@ -523,10 +467,6 @@ enum Command {
         /// Stream new events continuously (alias: --watch)
         #[arg(long, short, visible_alias = "watch")]
         follow: bool,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Query the audit log, newest first (Admin only)
@@ -550,10 +490,6 @@ enum Command {
         /// Print JSON lines instead of a table
         #[arg(long)]
         json: bool,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Node management
@@ -626,10 +562,6 @@ enum Command {
         /// Execution timeout in seconds
         #[arg(long, default_value = "30")]
         timeout: u32,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Nix store closure analysis
@@ -671,30 +603,18 @@ enum Command {
         /// Path to save the snapshot
         #[arg(long, default_value = "ekafleet-snapshot.bin")]
         output: std::path::PathBuf,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Restore Raft state from a snapshot
     Restore {
         /// Path to the snapshot file
         input: std::path::PathBuf,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Orchestrate a rolling upgrade of the ekafleet binary across the fleet
     Upgrade {
         /// Nix store path of the new ekafleet binary
         store_path: String,
-
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 
     /// Managed cloud image operations
@@ -710,6 +630,32 @@ enum ContextAction {
     Show,
     /// List the contexts defined in the config file.
     List,
+    /// Make a context the current one.
+    Use {
+        /// The context's name
+        name: String,
+    },
+    /// Create a context, or update one. Takes the global `--server`,
+    /// `--ca-cert`, `--namespace` and `--token` as the values to store;
+    /// fields not given are kept. Environment variables are not read.
+    Set {
+        /// The context's name
+        name: String,
+
+        /// Read the bearer token from this file instead of `--token`
+        /// (argv is readable by every local user)
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<PathBuf>,
+
+        /// Also make it the current context
+        #[arg(long = "use")]
+        make_current: bool,
+    },
+    /// Remove a context.
+    Delete {
+        /// The context's name
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -729,61 +675,36 @@ enum TokenAction {
         /// Join token lifetime, e.g. 30m, 1h, 7d (default 1h, max 7d)
         #[arg(long)]
         ttl: Option<String>,
-
-        /// Server address (`--type agent`)
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
 #[derive(Subcommand)]
 enum NodeAction {
     /// List all nodes
-    List {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    List {},
     /// Show detailed node information
     Status {
         /// Node ID
         node: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Mark a node as unschedulable
     Cordon {
         /// Node ID
         node: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Mark a node as schedulable
     Uncordon {
         /// Node ID
         node: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
 #[derive(Subcommand)]
 enum TopMode {
     /// Resource usage per node
-    Nodes {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Nodes {},
     /// Resource usage per service
-    Services {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Services {},
 }
 
 #[derive(Subcommand)]
@@ -796,33 +717,21 @@ enum DeploymentAction {
         /// Maximum number of deployments
         #[arg(long, default_value = "20")]
         limit: u32,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Show deployment history for a service
     Status {
         /// Service name
         service: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Promote a canary deployment
     Promote {
         /// Service name
         service: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Fail a stuck deployment (triggers rollback)
     Fail {
         /// Service name
         service: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -837,17 +746,11 @@ enum SecretAction {
         /// Read the value from this file instead of stdin
         #[arg(long)]
         file: Option<std::path::PathBuf>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// List secret names and versions (never values)
     List {
         /// Only this service's secrets
         service: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Delete a secret's value, with its earlier versions
     Delete {
@@ -855,9 +758,6 @@ enum SecretAction {
         service: String,
         /// Secret name
         name: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// List a secret's current and kept earlier versions
     Versions {
@@ -865,17 +765,11 @@ enum SecretAction {
         service: String,
         /// Secret name
         name: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// List dynamic secrets' database users, and users still to drop
     Leases {
         /// Only this service's leases
         service: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Drop a dynamic secret's database user now and issue a new one
     Revoke {
@@ -883,9 +777,6 @@ enum SecretAction {
         service: String,
         /// Secret name
         name: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Make an earlier version current again (stored as a new version)
     Rollback {
@@ -895,9 +786,6 @@ enum SecretAction {
         name: String,
         /// Version to restore
         version: u64,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -921,9 +809,6 @@ enum TransitAction {
         /// Private key for --cert
         #[arg(long = "key-file", id = "key_file", requires = "cert")]
         key_file: Option<std::path::PathBuf>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Decrypt a value from stdin (or --file); writes the plaintext to stdout
     Decrypt {
@@ -938,9 +823,6 @@ enum TransitAction {
         /// Private key for --cert
         #[arg(long = "key-file", id = "key_file", requires = "cert")]
         key_file: Option<std::path::PathBuf>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -990,11 +872,7 @@ enum KeysAction {
 #[derive(Subcommand)]
 enum RaftAction {
     /// Show the servers, the leader and replication progress
-    Status {
-        /// Server address (any server answers)
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    Status {},
     /// Add a server: it catches up as a learner, then votes. Start it
     /// first with `--node-id <id>`
     Add {
@@ -1002,17 +880,11 @@ enum RaftAction {
         id: u64,
         /// Its gRPC address as the other servers reach it (`host:port`)
         addr: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Remove a server from the cluster
     Remove {
         /// The server's node id
         id: u64,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1023,24 +895,14 @@ enum TransitKeyAction {
         /// Key name; it belongs to `--namespace` (default: the token's
         /// namespace, or "default")
         name: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Add a version; new values use it, old ones still decrypt
     Rotate {
         /// Key name
         name: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// List keys and their latest versions
-    List {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    List {},
     /// Delete a key; values encrypted with it can no longer be decrypted
     Delete {
         /// Key name
@@ -1048,9 +910,6 @@ enum TransitKeyAction {
         /// Confirm the deletion
         #[arg(long)]
         yes: bool,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1072,9 +931,6 @@ enum VolumeSnapshotAction {
         /// Node holding the volume (needed when the service runs on several)
         #[arg(long)]
         node: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// List snapshots of a service's volumes on every node running it
     List {
@@ -1084,9 +940,6 @@ enum VolumeSnapshotAction {
         /// Only this node
         #[arg(long)]
         node: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Replace a volume's data with a snapshot (stops and restarts the service)
     Restore {
@@ -1096,9 +949,6 @@ enum VolumeSnapshotAction {
         /// Node holding the volume (needed when the service runs on several)
         #[arg(long)]
         node: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Delete a snapshot
     Delete {
@@ -1108,9 +958,6 @@ enum VolumeSnapshotAction {
         /// Node holding the volume (needed when the service runs on several)
         #[arg(long)]
         node: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1136,24 +983,14 @@ enum AclTokenAction {
         /// Namespace binding (empty for fleet-wide access)
         #[arg(long, default_value = "")]
         namespace: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Revoke an ACL token
     Revoke {
         /// Token to revoke
         token: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// List all ACL tokens
-    List {
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
-    },
+    List {},
 }
 
 #[derive(Subcommand)]
@@ -1165,9 +1002,6 @@ enum ServiceAction {
         /// Target a specific node
         #[arg(long)]
         node: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1201,9 +1035,6 @@ enum GenerationAction {
     List {
         /// Machine to query
         machine: String,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Activate a generation and set as boot default
     Switch {
@@ -1211,9 +1042,6 @@ enum GenerationAction {
         machine: String,
         /// Generation number
         generation: u64,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Set a generation as boot default only (next reboot)
     Boot {
@@ -1221,9 +1049,6 @@ enum GenerationAction {
         machine: String,
         /// Generation number
         generation: u64,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Activate a generation in current session only (reverts on reboot)
     Test {
@@ -1231,9 +1056,6 @@ enum GenerationAction {
         machine: String,
         /// Generation number
         generation: u64,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Diff two generations on a machine
     Diff {
@@ -1243,9 +1065,6 @@ enum GenerationAction {
         gen_a: u64,
         /// Second generation number
         gen_b: u64,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1256,9 +1075,6 @@ enum SystemAction {
         /// Show what would be collected without actually collecting
         #[arg(long)]
         dry_run: bool,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Coordinated rolling reboot of fleet machines
     Reboot {
@@ -1268,9 +1084,6 @@ enum SystemAction {
         /// Maximum concurrent reboots
         #[arg(long, default_value = "1")]
         max_parallel: u32,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Trigger NixOS rebuild on a machine
     Rebuild {
@@ -1279,9 +1092,6 @@ enum SystemAction {
         /// Rebuild all machines
         #[arg(long)]
         all: bool,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1292,9 +1102,6 @@ enum ImagesAction {
         /// Filter by pool name
         #[arg(long)]
         pool: Option<String>,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Build and register a cloud image for a pool
     Build {
@@ -1303,9 +1110,6 @@ enum ImagesAction {
         /// Path to fleet.nix configuration
         #[arg(long, default_value = "fleet.nix")]
         config: PathBuf,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
     /// Garbage collect stale cloud images
     Gc {
@@ -1315,9 +1119,6 @@ enum ImagesAction {
         /// Path to fleet.nix configuration
         #[arg(long, default_value = "fleet.nix")]
         config: PathBuf,
-        /// Server address
-        #[arg(long, default_value = "127.0.0.1:7400")]
-        server: String,
     },
 }
 
@@ -1349,6 +1150,10 @@ async fn main() -> anyhow::Result<()> {
         &client_cfg,
         &overrides,
     ));
+
+    // Every command reaches the server the context resolved: global
+    // `--server`, then `EKAFLEET_SERVER`, then the config file.
+    let server = client_config::context().server.clone();
 
     match cli.command {
         Command::Proxy {
@@ -1498,62 +1303,46 @@ async fn main() -> anyhow::Result<()> {
             .await?
         }
 
-        Command::Plan { flake, server } => commands::cmd_plan(flake, server).await?,
+        Command::Plan { flake } => commands::cmd_plan(flake, server).await?,
 
         Command::Apply {
             flake,
             auto_approve,
             follow,
-            server,
         } => commands::cmd_apply(flake, auto_approve, follow, server).await?,
 
-        Command::History { server } => commands::cmd_history(server, &cli.output).await?,
+        Command::History {} => commands::cmd_history(server, &cli.output).await?,
 
-        Command::Status { server } => commands::cmd_status(server, &cli.output).await?,
+        Command::Status {} => commands::cmd_status(server, &cli.output).await?,
 
-        Command::Drift { server } => commands::cmd_drift(server).await?,
+        Command::Drift {} => commands::cmd_drift(server).await?,
 
-        Command::Rollback { to, server } => commands::cmd_rollback(to, server).await?,
+        Command::Rollback { to } => commands::cmd_rollback(to, server).await?,
 
-        Command::Capacity { server } => commands::cmd_capacity(server).await?,
+        Command::Capacity {} => commands::cmd_capacity(server).await?,
 
-        Command::Services { server } => commands::cmd_services(server).await?,
+        Command::Services {} => commands::cmd_services(server).await?,
 
         Command::Service { action } => match action {
-            ServiceAction::Inspect {
-                service,
-                node,
-                server,
-            } => commands::cmd_service_inspect(service, node, server).await?,
+            ServiceAction::Inspect { service, node } => {
+                commands::cmd_service_inspect(service, node, server).await?
+            }
         },
 
-        Command::Drain {
-            machine,
-            deadline,
-            server,
-        } => commands::cmd_drain(machine, server, deadline).await?,
+        Command::Drain { machine, deadline } => {
+            commands::cmd_drain(machine, server, deadline).await?
+        }
 
-        Command::Scale {
-            service,
-            count,
-            server,
-        } => commands::cmd_scale(service, count, server).await?,
+        Command::Scale { service, count } => commands::cmd_scale(service, count, server).await?,
 
         Command::Rebalance {
             apply,
             max_moves,
             services,
-            server,
         } => commands::cmd_rebalance(apply, max_moves, services, server).await?,
 
         Command::Token {
-            action:
-                TokenAction::Create {
-                    r#type,
-                    node,
-                    ttl,
-                    server,
-                },
+            action: TokenAction::Create { r#type, node, ttl },
         } => commands::cmd_token_create(r#type, node, ttl, server).await?,
 
         Command::Logs {
@@ -1561,16 +1350,13 @@ async fn main() -> anyhow::Result<()> {
             follow,
             tail,
             node,
-            server,
         } => commands::cmd_logs(service, follow, tail, node, server).await?,
 
-        Command::Ssh { machine, server } => commands::cmd_ssh(machine, server).await?,
+        Command::Ssh { machine } => commands::cmd_ssh(machine, server).await?,
 
-        Command::Dispatch {
-            service,
-            params,
-            server,
-        } => commands::cmd_dispatch(service, params, server).await?,
+        Command::Dispatch { service, params } => {
+            commands::cmd_dispatch(service, params, server).await?
+        }
 
         Command::Completions { shell } => commands::cmd_completions(shell),
 
@@ -1579,15 +1365,32 @@ async fn main() -> anyhow::Result<()> {
         Command::Context { action } => match action {
             ContextAction::Show => commands::cmd_context_show(&cli.output),
             ContextAction::List => commands::cmd_context_list(&client_cfg, &cli.output),
+            ContextAction::Use { name } => commands::cmd_context_use(client_cfg, &name).await?,
+            ContextAction::Set {
+                name,
+                token_file,
+                make_current,
+            } => {
+                let token = commands::secret_arg(cli.token.clone(), token_file)?;
+                let ca_cert = cli.ca_cert.clone().map(std::path::absolute).transpose()?;
+                let update = client_config::Context {
+                    server: cli.server.clone(),
+                    token: token.map(|t| t.to_string()),
+                    ca_cert,
+                    namespace: cli.namespace.clone(),
+                };
+                commands::cmd_context_set(client_cfg, &name, update, make_current).await?
+            }
+            ContextAction::Delete { name } => {
+                commands::cmd_context_delete(client_cfg, &name).await?
+            }
         },
 
-        Command::Snapshot { output, server } => commands::cmd_snapshot(output, server).await?,
+        Command::Snapshot { output } => commands::cmd_snapshot(output, server).await?,
 
-        Command::Restore { input, server } => commands::cmd_restore(input, server).await?,
+        Command::Restore { input } => commands::cmd_restore(input, server).await?,
 
-        Command::Upgrade { store_path, server } => {
-            commands::cmd_upgrade(store_path, server).await?
-        }
+        Command::Upgrade { store_path } => commands::cmd_upgrade(store_path, server).await?,
 
         Command::Validate { config } => commands::cmd_validate(config).await?,
 
@@ -1597,7 +1400,6 @@ async fn main() -> anyhow::Result<()> {
             node,
             limit,
             follow,
-            server,
         } => commands::cmd_events(category, service, node, limit, follow, server).await?,
 
         Command::Audit {
@@ -1606,36 +1408,31 @@ async fn main() -> anyhow::Result<()> {
             outcome,
             limit,
             json,
-            server,
         } => commands::cmd_audit(actor, action, outcome, limit, json, server).await?,
 
         Command::Node { action } => match action {
-            NodeAction::List { server } => commands::cmd_node_list(server).await?,
-            NodeAction::Status { node, server } => commands::cmd_node_status(node, server).await?,
-            NodeAction::Cordon { node, server } => commands::cmd_node_cordon(node, server).await?,
-            NodeAction::Uncordon { node, server } => {
-                commands::cmd_node_uncordon(node, server).await?
-            }
+            NodeAction::List {} => commands::cmd_node_list(server).await?,
+            NodeAction::Status { node } => commands::cmd_node_status(node, server).await?,
+            NodeAction::Cordon { node } => commands::cmd_node_cordon(node, server).await?,
+            NodeAction::Uncordon { node } => commands::cmd_node_uncordon(node, server).await?,
         },
 
         Command::Top { mode } => match mode {
-            TopMode::Nodes { server } => commands::cmd_top_nodes(server).await?,
-            TopMode::Services { server } => commands::cmd_top_services(server).await?,
+            TopMode::Nodes {} => commands::cmd_top_nodes(server).await?,
+            TopMode::Services {} => commands::cmd_top_services(server).await?,
         },
 
         Command::Deployment { action } => match action {
-            DeploymentAction::List {
-                service,
-                limit,
-                server,
-            } => commands::cmd_deployment_list(service, limit, server).await?,
-            DeploymentAction::Status { service, server } => {
+            DeploymentAction::List { service, limit } => {
+                commands::cmd_deployment_list(service, limit, server).await?
+            }
+            DeploymentAction::Status { service } => {
                 commands::cmd_deployment_status(service, server).await?
             }
-            DeploymentAction::Promote { service, server } => {
+            DeploymentAction::Promote { service } => {
                 commands::cmd_deployment_promote(service, server).await?
             }
-            DeploymentAction::Fail { service, server } => {
+            DeploymentAction::Fail { service } => {
                 commands::cmd_deployment_fail(service, server).await?
             }
         },
@@ -1645,35 +1442,25 @@ async fn main() -> anyhow::Result<()> {
                 service,
                 name,
                 file,
-                server,
             } => commands::cmd_secret_set(service, name, file, server).await?,
-            SecretAction::List { service, server } => {
-                commands::cmd_secret_list(service, server).await?
+            SecretAction::List { service } => commands::cmd_secret_list(service, server).await?,
+            SecretAction::Delete { service, name } => {
+                commands::cmd_secret_delete(service, name, server).await?
             }
-            SecretAction::Delete {
-                service,
-                name,
-                server,
-            } => commands::cmd_secret_delete(service, name, server).await?,
-            SecretAction::Versions {
-                service,
-                name,
-                server,
-            } => commands::cmd_secret_versions(service, name, server).await?,
+            SecretAction::Versions { service, name } => {
+                commands::cmd_secret_versions(service, name, server).await?
+            }
             SecretAction::Rollback {
                 service,
                 name,
                 version,
-                server,
             } => commands::cmd_secret_rollback(service, name, version, server).await?,
-            SecretAction::Leases { service, server } => {
+            SecretAction::Leases { service } => {
                 commands::cmd_secret_leases(service, server).await?
             }
-            SecretAction::Revoke {
-                service,
-                name,
-                server,
-            } => commands::cmd_secret_revoke(service, name, server).await?,
+            SecretAction::Revoke { service, name } => {
+                commands::cmd_secret_revoke(service, name, server).await?
+            }
         },
 
         Command::Keys { action } => match action {
@@ -1711,22 +1498,20 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Command::Raft { action } => match action {
-            RaftAction::Status { server } => commands::cmd_raft_status(server).await?,
-            RaftAction::Add { id, addr, server } => {
-                commands::cmd_raft_add(id, addr, server).await?
-            }
-            RaftAction::Remove { id, server } => commands::cmd_raft_remove(id, server).await?,
+            RaftAction::Status {} => commands::cmd_raft_status(server).await?,
+            RaftAction::Add { id, addr } => commands::cmd_raft_add(id, addr, server).await?,
+            RaftAction::Remove { id } => commands::cmd_raft_remove(id, server).await?,
         },
         Command::Transit { action } => match action {
             TransitAction::Key { action } => match action {
-                TransitKeyAction::Create { name, server } => {
+                TransitKeyAction::Create { name } => {
                     commands::cmd_transit_key_create(name, server).await?
                 }
-                TransitKeyAction::Rotate { name, server } => {
+                TransitKeyAction::Rotate { name } => {
                     commands::cmd_transit_key_rotate(name, server).await?
                 }
-                TransitKeyAction::List { server } => commands::cmd_transit_key_list(server).await?,
-                TransitKeyAction::Delete { name, yes, server } => {
+                TransitKeyAction::List {} => commands::cmd_transit_key_list(server).await?,
+                TransitKeyAction::Delete { name, yes } => {
                     commands::cmd_transit_key_delete(name, yes, server).await?
                 }
             },
@@ -1735,7 +1520,6 @@ async fn main() -> anyhow::Result<()> {
                 file,
                 cert,
                 key_file,
-                server,
             } => {
                 let identity = commands::ClientIdentity {
                     cert,
@@ -1748,7 +1532,6 @@ async fn main() -> anyhow::Result<()> {
                 file,
                 cert,
                 key_file,
-                server,
             } => {
                 let identity = commands::ClientIdentity {
                     cert,
@@ -1767,13 +1550,11 @@ async fn main() -> anyhow::Result<()> {
                     service,
                     volume,
                     node,
-                    server,
                 } => (A::VolumeSnapshotCreate, service, volume, None, node, server),
                 VolumeSnapshotAction::List {
                     service,
                     volume,
                     node,
-                    server,
                 } => (
                     A::VolumeSnapshotList,
                     service,
@@ -1787,7 +1568,6 @@ async fn main() -> anyhow::Result<()> {
                     volume,
                     snapshot,
                     node,
-                    server,
                 } => (
                     A::VolumeSnapshotRestore,
                     service,
@@ -1801,7 +1581,6 @@ async fn main() -> anyhow::Result<()> {
                     volume,
                     snapshot,
                     node,
-                    server,
                 } => (
                     A::VolumeSnapshotDelete,
                     service,
@@ -1826,12 +1605,11 @@ async fn main() -> anyhow::Result<()> {
                     role,
                     description,
                     namespace,
-                    server,
                 } => commands::cmd_acl_token_create(role, description, namespace, server).await?,
-                AclTokenAction::Revoke { token, server } => {
+                AclTokenAction::Revoke { token } => {
                     commands::cmd_acl_token_revoke(token, server).await?
                 }
-                AclTokenAction::List { server } => commands::cmd_acl_token_list(server).await?,
+                AclTokenAction::List {} => commands::cmd_acl_token_list(server).await?,
             },
         },
 
@@ -1840,7 +1618,6 @@ async fn main() -> anyhow::Result<()> {
             command,
             node,
             timeout,
-            server,
         } => commands::cmd_exec(service, command, node, timeout, server).await?,
 
         Command::Closure { action } => match action {
@@ -1852,60 +1629,46 @@ async fn main() -> anyhow::Result<()> {
         },
 
         Command::Generation { action } => match action {
-            GenerationAction::List { machine, server } => {
+            GenerationAction::List { machine } => {
                 commands::cmd_generation_list(machine, server).await?
             }
             GenerationAction::Switch {
                 machine,
                 generation,
-                server,
             } => commands::cmd_generation_switch(machine, generation, "switch", server).await?,
             GenerationAction::Boot {
                 machine,
                 generation,
-                server,
             } => commands::cmd_generation_switch(machine, generation, "boot", server).await?,
             GenerationAction::Test {
                 machine,
                 generation,
-                server,
             } => commands::cmd_generation_switch(machine, generation, "test", server).await?,
             GenerationAction::Diff {
                 machine,
                 gen_a,
                 gen_b,
-                server,
             } => commands::cmd_generation_diff(machine, gen_a, gen_b, server).await?,
         },
 
         Command::System { action } => match action {
-            SystemAction::Gc { dry_run, server } => {
-                commands::cmd_system_gc(dry_run, server).await?
+            SystemAction::Gc { dry_run } => commands::cmd_system_gc(dry_run, server).await?,
+            SystemAction::Reboot { pool, max_parallel } => {
+                commands::cmd_system_reboot(pool, max_parallel, server).await?
             }
-            SystemAction::Reboot {
-                pool,
-                max_parallel,
-                server,
-            } => commands::cmd_system_reboot(pool, max_parallel, server).await?,
-            SystemAction::Rebuild {
-                machine,
-                all,
-                server,
-            } => commands::cmd_system_rebuild(machine, all, server).await?,
+            SystemAction::Rebuild { machine, all } => {
+                commands::cmd_system_rebuild(machine, all, server).await?
+            }
         },
 
         Command::Images { action } => match action {
-            ImagesAction::List { pool, server } => commands::cmd_images_list(pool, server).await?,
-            ImagesAction::Build {
-                pool,
-                config,
-                server,
-            } => commands::cmd_images_build(pool, config, server).await?,
-            ImagesAction::Gc {
-                dry_run,
-                config,
-                server,
-            } => commands::cmd_images_gc(dry_run, config, server).await?,
+            ImagesAction::List { pool } => commands::cmd_images_list(pool, server).await?,
+            ImagesAction::Build { pool, config } => {
+                commands::cmd_images_build(pool, config, server).await?
+            }
+            ImagesAction::Gc { dry_run, config } => {
+                commands::cmd_images_gc(dry_run, config, server).await?
+            }
         },
     }
 

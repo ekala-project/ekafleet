@@ -14,15 +14,13 @@
 //! The active context can be selected with `--context` or `EKAFLEET_CONTEXT`,
 //! otherwise the file's `currentContext` is used.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
-/// Default server address used when nothing else specifies one. Matches the
-/// historical per-command `--server` default so existing invocations are
-/// unaffected.
+/// Default server address used when nothing else specifies one.
 pub const DEFAULT_SERVER: &str = "127.0.0.1:7400";
 
 /// Default namespace when none is configured.
@@ -55,7 +53,7 @@ pub struct ClientConfig {
     pub current_context: Option<String>,
     /// Named contexts keyed by name.
     #[serde(default)]
-    pub contexts: HashMap<String, Context>,
+    pub contexts: BTreeMap<String, Context>,
 }
 
 impl ClientConfig {
@@ -75,6 +73,74 @@ impl ClientConfig {
                 path.display()
             )),
         }
+    }
+
+    /// Write the config file atomically, readable by its owner only: a
+    /// context may hold a bearer token.
+    pub async fn save(&self) -> anyhow::Result<PathBuf> {
+        let path = config_path()
+            .ok_or_else(|| anyhow::anyhow!("no config path: set EKAFLEET_CONFIG or HOME"))?;
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|e| anyhow::anyhow!("failed to create {}: {e}", dir.display()))?;
+        }
+        let mut json = serde_json::to_string_pretty(self)?;
+        json.push('\n');
+        ekafleet::fsutil::write_atomic(&path, json.as_bytes(), 0o600)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("failed to write client config {}: {e}", path.display())
+            })?;
+        Ok(path)
+    }
+
+    /// Create the context `name`, or update the fields `update` sets.
+    /// Returns whether it was created.
+    pub fn set_context(&mut self, name: &str, update: Context) -> anyhow::Result<bool> {
+        if name.trim().is_empty() {
+            anyhow::bail!("a context needs a name");
+        }
+        let created = !self.contexts.contains_key(name);
+        let ctx = self.contexts.entry(name.to_string()).or_default();
+        if update.server.is_some() {
+            ctx.server = update.server;
+        }
+        if update.token.is_some() {
+            ctx.token = update.token;
+        }
+        if update.ca_cert.is_some() {
+            ctx.ca_cert = update.ca_cert;
+        }
+        if update.namespace.is_some() {
+            ctx.namespace = update.namespace;
+        }
+        Ok(created)
+    }
+
+    /// Make `name` the current context.
+    pub fn use_context(&mut self, name: &str) -> anyhow::Result<()> {
+        if !self.contexts.contains_key(name) {
+            anyhow::bail!("no context named {name:?} (see `ekafleet context list`)");
+        }
+        self.current_context = Some(name.to_string());
+        Ok(())
+    }
+
+    /// Remove the context `name`; if it was current, none is.
+    pub fn delete_context(&mut self, name: &str) -> anyhow::Result<()> {
+        if self.contexts.remove(name).is_none() {
+            anyhow::bail!("no context named {name:?}");
+        }
+        if self.current_context.as_deref() == Some(name) {
+            self.current_context = None;
+        }
+        Ok(())
     }
 
     /// Resolve the context to use given an optional explicit selection.
@@ -203,7 +269,7 @@ mod tests {
     use super::*;
 
     fn cfg_with(current: &str, ctx: Context) -> ClientConfig {
-        let mut contexts = HashMap::new();
+        let mut contexts = BTreeMap::new();
         contexts.insert(current.to_string(), ctx);
         ClientConfig {
             current_context: Some(current.to_string()),
@@ -263,7 +329,7 @@ mod tests {
 
     #[test]
     fn explicit_context_selects_named_entry() {
-        let mut contexts = HashMap::new();
+        let mut contexts = BTreeMap::new();
         contexts.insert(
             "prod".to_string(),
             Context {
@@ -288,6 +354,54 @@ mod tests {
         };
         let ctx = ClientContext::resolve(&config, &overrides);
         assert_eq!(ctx.server, "staging:7400");
+    }
+
+    #[test]
+    fn set_creates_then_updates_only_the_given_fields() {
+        let mut config = ClientConfig::default();
+        let created = config
+            .set_context(
+                "prod",
+                Context {
+                    server: Some("a:7400".into()),
+                    token: Some("t".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(created);
+        let created = config
+            .set_context(
+                "prod",
+                Context {
+                    namespace: Some("team-a".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!created);
+        let prod = &config.contexts["prod"];
+        assert_eq!(prod.server.as_deref(), Some("a:7400"));
+        assert_eq!(prod.token.as_deref(), Some("t"));
+        assert_eq!(prod.namespace.as_deref(), Some("team-a"));
+        assert!(config.set_context(" ", Context::default()).is_err());
+        // Setting a context does not select it.
+        assert_eq!(config.current_context, None);
+    }
+
+    #[test]
+    fn use_and_delete_need_an_existing_context() {
+        let mut config = cfg_with("prod", Context::default());
+        config.set_context("staging", Context::default()).unwrap();
+        assert!(config.use_context("nope").is_err());
+        config.use_context("staging").unwrap();
+        assert_eq!(config.current_context.as_deref(), Some("staging"));
+
+        config.delete_context("prod").unwrap();
+        assert_eq!(config.current_context.as_deref(), Some("staging"));
+        config.delete_context("staging").unwrap();
+        assert_eq!(config.current_context, None);
+        assert!(config.delete_context("staging").is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # CLI Cheat Sheet
 
-Quick reference for all ekafleet commands. All commands accept `--output json` for machine-readable output. Commands that connect to the server accept `--server <addr>` (default: `127.0.0.1:7400`).
+Quick reference for all ekafleet commands. All commands accept `--output json` for machine-readable output. Commands that connect to the server take the server, token and CA from the current context, overridden by `--server <addr>` (default: `127.0.0.1:7400`), `--token` and `--ca-cert`; see `ekafleet context`.
 
 ## Setup
 

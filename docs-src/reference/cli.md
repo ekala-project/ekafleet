@@ -5,8 +5,37 @@
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--output` / `-o` | `text` | Output format: `text` or `json` for machine-readable output |
+| `--context` | current context | Context from the client config file (env `EKAFLEET_CONTEXT`) |
+| `--server` | `127.0.0.1:7400` | Server gRPC address (env `EKAFLEET_SERVER`) |
+| `--token` | — | Bearer token (env `EKAFLEET_TOKEN`) |
+| `--ca-cert` | — | CA bundle for the server certificate (env `EKAFLEET_CA_CERT`) |
+| `--namespace` | — | Namespace for namespaced commands (env `EKAFLEET_NAMESPACE`) |
 
 Use `--output json` with any command for structured JSON output suitable for scripting and CI/CD pipelines.
+
+Each setting comes from, lowest to highest: the built-in default, the current
+context, the `EKAFLEET_*` environment variable, then the flag.
+
+### `ekafleet context`
+
+Named connection settings, kept in `$EKAFLEET_CONFIG`, else
+`$XDG_CONFIG_HOME/ekafleet/config.json`, else `~/.config/ekafleet/config.json`.
+The file is written with mode `0600` because it may hold tokens.
+
+| Subcommand | Description |
+|------------|-------------|
+| `context show` | The settings in effect, after env vars and flags |
+| `context list` | All contexts; `*` marks the current one |
+| `context set <NAME> [--server X] [--token X \| --token-file F] [--ca-cert F] [--namespace X] [--use]` | Create a context, or update only the fields given. `--use` makes it current |
+| `context use <NAME>` | Make a context current |
+| `context delete <NAME>` | Remove a context |
+
+```bash
+ekafleet context set prod --server fleet.example.com:7400 \
+  --ca-cert ./fleet-ca.pem --token-file ./prod-token --use
+ekafleet status                      # uses prod
+ekafleet --context staging status    # one-off
+```
 
 ## Daemon Modes
 
@@ -119,7 +148,6 @@ ekafleet plan [OPTIONS]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--flake` (alias `--config`) | `.` | Flake reference; the attribute defaults to `fleet`. Local paths are made absolute |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet apply`
 
@@ -134,7 +162,6 @@ ekafleet apply [OPTIONS]
 | `--flake` (alias `--config`) | `.` | Flake reference evaluated by the server |
 | `--auto-approve` | `false` | Skip the plan and confirmation prompt (required when stdin is not a terminal) |
 | `--follow` (alias `--watch`) | `false` | Keep streaming later reconciles that change something or fail |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet history`
 
@@ -151,7 +178,6 @@ ekafleet rollback [OPTIONS]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--to` | previous revision | Revision to re-apply (see `ekafleet history`) |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 To roll back a machine's operating system, use `ekafleet generation switch`.
 
@@ -162,7 +188,7 @@ To roll back a machine's operating system, use `ekafleet generation switch`.
 Fleet health overview. Displays all nodes with health status, pool membership, resources, node pool summaries, and all services with instance details.
 
 ```
-ekafleet status [--server 127.0.0.1:7400]
+ekafleet status
 ```
 
 ### `ekafleet drift`
@@ -170,7 +196,7 @@ ekafleet status [--server 127.0.0.1:7400]
 Detect state divergence. Reports unhealthy nodes and services with unhealthy instances.
 
 ```
-ekafleet drift [--server 127.0.0.1:7400]
+ekafleet drift
 ```
 
 ### `ekafleet capacity`
@@ -178,7 +204,7 @@ ekafleet drift [--server 127.0.0.1:7400]
 Resource utilization report. Shows aggregate available CPU, memory, and disk across all nodes, with per-pool breakdown when node pools are configured.
 
 ```
-ekafleet capacity [--server 127.0.0.1:7400]
+ekafleet capacity
 ```
 
 ### `ekafleet services`
@@ -186,7 +212,7 @@ ekafleet capacity [--server 127.0.0.1:7400]
 Service placement listing. Shows every service instance with its state and health per node.
 
 ```
-ekafleet services [--server 127.0.0.1:7400]
+ekafleet services
 ```
 
 ### `ekafleet drain <machine>`
@@ -200,7 +226,6 @@ ekafleet drain <MACHINE> [OPTIONS]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--deadline` | `0` | Deadline in seconds for drain to complete (0 = no deadline) |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 Output lists the services drained from the node.
 
@@ -209,7 +234,7 @@ Output lists the services drained from the node.
 Scale a service to a desired replica count. Displays previous and new instance counts.
 
 ```
-ekafleet scale <SERVICE> <COUNT> [--server 127.0.0.1:7400]
+ekafleet scale <SERVICE> <COUNT>
 ```
 
 ### `ekafleet rebalance`
@@ -217,7 +242,7 @@ ekafleet scale <SERVICE> <COUNT> [--server 127.0.0.1:7400]
 Show the moves that would put stateful instances back on the nodes the scheduler prefers, or make them with `--apply`. Each move migrates the instance's volumes. Moves respect disruption budgets, and at most `--max-moves` instances move per run. See [Rebalancing](../operations/scaling.md#rebalancing).
 
 ```
-ekafleet rebalance [--apply] [--max-moves 1] [--service <SERVICE>]... [--server 127.0.0.1:7400]
+ekafleet rebalance [--apply] [--max-moves 1] [--service <SERVICE>]...
 ```
 
 ### `ekafleet logs <service>`
@@ -233,7 +258,6 @@ ekafleet logs <SERVICE> [OPTIONS]
 | `--follow` / `-f` | `false` | Stream logs continuously |
 | `--tail` | `100` | Number of lines to show |
 | `--node` | | Target a specific node |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet dispatch`
 
@@ -247,7 +271,6 @@ Parameters are passed as `KEY=VALUE` pairs and injected as `DISPATCH_<KEY>` envi
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet upgrade`
 
@@ -259,14 +282,13 @@ ekafleet upgrade <STORE_PATH> [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet ssh <machine>`
 
 SSH to a fleet machine. Queries fleet status for the machine's address and opens an SSH session.
 
 ```
-ekafleet ssh <MACHINE> [--server 127.0.0.1:7400]
+ekafleet ssh <MACHINE>
 ```
 
 ## Disaster Recovery
@@ -282,7 +304,6 @@ ekafleet snapshot [OPTIONS]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--output` | `ekafleet-snapshot.bin` | Path to save the snapshot |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet restore`
 
@@ -294,7 +315,6 @@ ekafleet restore <INPUT> [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ## High Availability
 
@@ -303,9 +323,9 @@ See [High Availability](../operations/high-availability.md).
 ### `ekafleet raft`
 
 ```
-ekafleet raft status [--server 127.0.0.1:7400]      # any server answers
-ekafleet raft add <ID> <HOST:PORT> [--server ...]   # learner first, then voter
-ekafleet raft remove <ID> [--server ...]
+ekafleet raft status      # any server answers
+ekafleet raft add <ID> <HOST:PORT>   # learner first, then voter
+ekafleet raft remove <ID>
 ```
 
 `add` and `remove` need the `admin` role. Start a new server with `--node-id <ID>` and the cluster's key bundle before adding it.
@@ -345,7 +365,6 @@ ekafleet events [OPTIONS]
 | `--service` | | Filter by service name |
 | `--node` | | Filter by node ID |
 | `--limit` | `50` | Maximum events to show |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet exec`
 
@@ -359,7 +378,6 @@ ekafleet exec <SERVICE> [OPTIONS] -- <COMMAND...>
 |--------|---------|-------------|
 | `--node` | | Target a specific node |
 | `--timeout` | `30` | Execution timeout in seconds |
-| `--server` | `127.0.0.1:7400` | Server address |
 
 ### `ekafleet node`
 
@@ -519,7 +537,6 @@ ekafleet token create [OPTIONS]
 | `--type` | `server` | `server`: a random admin bearer token, generated locally. `agent`: a join token created by the server |
 | `--node` | | Node name the join token is bound to (required with `--type agent`) |
 | `--ttl` | `1h` | Join token lifetime (`30m`, `12h`, `7d`; max `7d`) |
-| `--server` | `127.0.0.1:7400` | Server to create the join token on (uses the CLI's `EKAFLEET_TOKEN`/`EKAFLEET_CA_CERT`) |
 
 Join tokens need the `admin` role, can be used once, and only by an agent
 joining under the bound name. The server stores only their SHA-256 hashes.

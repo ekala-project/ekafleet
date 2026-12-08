@@ -313,4 +313,4 @@ Do not commit with attribution lines (no `Co-Authored-By`).
   `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
   `acl token create/list/revoke`, `secret set/list/delete/versions/rollback/leases/revoke`,
   `transit key create/rotate/list/delete`, `transit encrypt/decrypt`, `generation list/switch/diff`,
-  `system gc/reboot/rebuild`, `token create`, `completions` — all functional.
+  `system gc/reboot/rebuild`, `context show/list/set/use/delete`, `token create`, `completions` — all functional.

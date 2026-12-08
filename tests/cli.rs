@@ -445,3 +445,152 @@ fn transit_cert_needs_its_key() {
         .failure()
         .stderr(predicate::str::contains("--key-file"));
 }
+
+// ─── Client contexts ────────────────────────────────────────────────
+
+/// `ekafleet` with its config file at `config` and no connection settings
+/// from the environment.
+fn with_config(config: &std::path::Path) -> Command {
+    let mut cmd = ekafleet();
+    cmd.env("EKAFLEET_CONFIG", config);
+    for var in [
+        "EKAFLEET_CONTEXT",
+        "EKAFLEET_SERVER",
+        "EKAFLEET_TOKEN",
+        "EKAFLEET_CA_CERT",
+        "EKAFLEET_NAMESPACE",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+fn show(config: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let out = with_config(config)
+        .args(args)
+        .args(["context", "show", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn contexts_are_set_used_and_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("ekafleet/config.json");
+    let token_file = dir.path().join("token");
+    std::fs::write(&token_file, "prod-token\n").unwrap();
+
+    with_config(&config)
+        .current_dir(dir.path())
+        .args(["context", "set", "prod", "--server", "prod:7400"])
+        .args([
+            "--ca-cert",
+            "ca.pem",
+            "--namespace",
+            "team-a",
+            "--token-file",
+        ])
+        .arg(&token_file)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created context prod"));
+    // It may hold a token: the owner's only.
+    let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(file["contexts"]["prod"]["token"], "prod-token");
+    // The CA path is stored absolute, to work from any directory.
+    assert_eq!(
+        file["contexts"]["prod"]["caCert"],
+        dir.path().join("ca.pem").display().to_string()
+    );
+
+    // Set does not select it; use does.
+    assert_eq!(show(&config, &[])["server"], "127.0.0.1:7400");
+    with_config(&config)
+        .args(["context", "use", "prod"])
+        .assert()
+        .success();
+    let shown = show(&config, &[]);
+    assert_eq!(shown["server"], "prod:7400");
+    assert_eq!(shown["namespace"], "team-a");
+    assert_eq!(shown["tokenConfigured"], true);
+
+    // Updating keeps the fields not given.
+    with_config(&config)
+        .args(["context", "set", "prod", "--server", "prod2:7400"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Updated context prod"));
+    assert_eq!(show(&config, &[])["namespace"], "team-a");
+
+    // An explicit --server wins, even when it is the built-in default.
+    assert_eq!(
+        show(&config, &["--server", "127.0.0.1:7400"])["server"],
+        "127.0.0.1:7400"
+    );
+
+    with_config(&config)
+        .args(["context", "use", "staging"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no context named \"staging\""));
+    with_config(&config)
+        .args([
+            "context",
+            "set",
+            "staging",
+            "--server",
+            "staging:7400",
+            "--use",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("now current"));
+    with_config(&config)
+        .args(["context", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  prod\n* staging\n"));
+    with_config(&config)
+        .args(["context", "delete", "staging"])
+        .assert()
+        .success();
+    assert_eq!(show(&config, &[])["server"], "127.0.0.1:7400");
+}
+
+#[test]
+fn context_set_takes_a_token_or_a_token_file() {
+    let dir = tempfile::tempdir().unwrap();
+    with_config(&dir.path().join("config.json"))
+        .args([
+            "context",
+            "set",
+            "prod",
+            "--token",
+            "t",
+            "--token-file",
+            "f",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn subcommands_take_the_global_server_flag() {
+    // After the subcommand, as before: `--server` is a global flag.
+    ekafleet()
+        .args(["status", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--server"));
+}

@@ -44,10 +44,9 @@ impl tonic::service::Interceptor for AuthInterceptor {
     }
 }
 
-/// Connect to the control plane at `server`, applying the resolved client
-/// context (TLS CA and bearer token). The `server` argument still takes
-/// precedence for the address so per-command `--server` flags keep working;
-/// TLS and auth come from the global context resolved in `main`.
+/// Connect to the control plane at `server` (as resolved in `main`: global
+/// `--server`, `EKAFLEET_SERVER`, then the context), with the context's TLS
+/// CA and bearer token.
 pub async fn connect_server(server: &str) -> anyhow::Result<FleetClient> {
     connect_server_as(server, None).await
 }
@@ -60,14 +59,7 @@ pub async fn connect_server_as(
 ) -> anyhow::Result<FleetClient> {
     let ctx = client_config::context();
 
-    // Per-command `--server` flags default to the historical address. Treat a
-    // non-default value as an explicit override; otherwise defer to the
-    // context resolved from the config file / env / global `--server`.
-    let servers = if server == client_config::DEFAULT_SERVER {
-        ctx.server.as_str()
-    } else {
-        server
-    };
+    let servers = server;
 
     // `--server` may list several servers: the first that answers is asked
     // who leads, and the client connects there.
@@ -1020,6 +1012,46 @@ pub fn cmd_context_show(output: &OutputFormat) {
             }
         }
     }
+}
+
+/// `ekafleet context use`.
+pub async fn cmd_context_use(
+    mut config: client_config::ClientConfig,
+    name: &str,
+) -> anyhow::Result<()> {
+    config.use_context(name)?;
+    config.save().await?;
+    println!("Switched to context {name}");
+    Ok(())
+}
+
+/// `ekafleet context set`.
+pub async fn cmd_context_set(
+    mut config: client_config::ClientConfig,
+    name: &str,
+    update: client_config::Context,
+    make_current: bool,
+) -> anyhow::Result<()> {
+    let created = config.set_context(name, update)?;
+    if make_current {
+        config.use_context(name)?;
+    }
+    let path = config.save().await?;
+    let verb = if created { "Created" } else { "Updated" };
+    let current = if make_current { ", now current" } else { "" };
+    println!("{verb} context {name} in {}{current}", path.display());
+    Ok(())
+}
+
+/// `ekafleet context delete`.
+pub async fn cmd_context_delete(
+    mut config: client_config::ClientConfig,
+    name: &str,
+) -> anyhow::Result<()> {
+    config.delete_context(name)?;
+    config.save().await?;
+    println!("Deleted context {name}");
+    Ok(())
 }
 
 /// List the contexts defined in the config file and mark the current one.
