@@ -6,7 +6,10 @@ pkgs.testers.nixosTest {
   nodes.machine =
     { ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix { inherit pkgs; })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       environment.etc."ekafleet-admin-token" = {
@@ -53,29 +56,29 @@ pkgs.testers.nixosTest {
     # Status endpoint returns valid JSON with fleet_name
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/status | jq -e '.fleet_name'"
+        "https://ekafleet:7402/v1/status | jq -e '.fleet_name'"
     )
 
     # Capacity endpoint returns valid JSON with node_count
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/capacity | jq -e '.node_count != null'"
+        "https://ekafleet:7402/v1/capacity | jq -e '.node_count != null'"
     )
 
     # Services endpoint returns valid JSON
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/services | jq -e '.'")
+        "https://ekafleet:7402/v1/services | jq -e '.'")
 
     # Events endpoint returns valid JSON array
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/events | jq -e 'type == \"array\"'")
+        "https://ekafleet:7402/v1/events | jq -e 'type == \"array\"'")
 
     # Deployments endpoint returns valid JSON
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/deployments | jq -e '.'"
+        "https://ekafleet:7402/v1/deployments | jq -e '.'"
     )
 
     # --- ACL token lifecycle via CLI ---
@@ -91,19 +94,19 @@ pkgs.testers.nixosTest {
     # Alerts/silences endpoint
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/alerts/silences | jq -e 'type == \"array\"'"
+        "https://ekafleet:7402/v1/alerts/silences | jq -e 'type == \"array\"'"
     )
 
     # Cloud instances endpoint
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/cloud/instances | jq -e '.'"
+        "https://ekafleet:7402/v1/cloud/instances | jq -e '.'"
     )
 
     # Metrics for a specific service
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/metrics/services/test-svc | jq -e '.'"
+        "https://ekafleet:7402/v1/metrics/services/test-svc | jq -e '.'"
     )
   '';
 }

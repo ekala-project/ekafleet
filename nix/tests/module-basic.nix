@@ -6,7 +6,10 @@ pkgs.testers.nixosTest {
   nodes.machine =
     { ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix { inherit pkgs; })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       environment.etc."ekafleet-admin-token" = {
@@ -43,12 +46,12 @@ pkgs.testers.nixosTest {
     machine.succeed("pgrep -x ekafleet")
 
     # Verify /health returns "ok" (unauthenticated)
-    result = machine.succeed("curl -sf http://localhost:7402/health")
+    result = machine.succeed("curl -sf https://ekafleet:7402/health")
     assert result.strip() == "ok", f"Expected 'ok', got '{result.strip()}'"
 
     # The JWT bundle comes from the CA signer and is public.
     import json
-    jwks = json.loads(machine.succeed("curl -sf http://localhost:7402/.well-known/jwks.json"))
+    jwks = json.loads(machine.succeed("curl -sf https://ekafleet:7402/.well-known/jwks.json"))
     key = jwks["keys"][0]
     assert key["kty"] == "EC" and key["alg"] == "ES256" and key["use"] == "jwt-svid", key
     assert "d" not in key, "private key material in the JWKS"
@@ -56,7 +59,7 @@ pkgs.testers.nixosTest {
 
     # Verify /metrics returns 401 without auth
     machine.succeed(
-        "curl -s -o /dev/null -w '%{http_code}' http://localhost:7402/metrics | grep -q '401'"
+        "curl -s -o /dev/null -w '%{http_code}' https://ekafleet:7402/metrics | grep -q '401'"
     )
 
     # Verify /metrics returns 200 with auth and prometheus format
@@ -65,7 +68,7 @@ pkgs.testers.nixosTest {
     machine.succeed(
         f"curl -sf -o /dev/null -w '%{{http_code}}' "
         f"{AUTH} "
-        "http://localhost:7402/metrics | grep -q '200'"
+        "https://ekafleet:7402/metrics | grep -q '200'"
     )
 
     # Verify gRPC port is listening
@@ -90,12 +93,12 @@ pkgs.testers.nixosTest {
     # Verify the REST API status returns valid data
     machine.succeed(
         f"curl -sf {AUTH} "
-        "http://localhost:7402/v1/status | grep -q 'ekafleet'"
+        "https://ekafleet:7402/v1/status | grep -q 'ekafleet'"
     )
 
     # Verify events endpoint works
     machine.succeed(
-        f"curl -sf {AUTH} http://localhost:7402/v1/events"
+        f"curl -sf {AUTH} https://ekafleet:7402/v1/events"
     )
 
     # Both services restart cleanly and the CA survives (sealed keys reload).
@@ -103,7 +106,7 @@ pkgs.testers.nixosTest {
     machine.succeed("systemctl restart ekafleet-ca-signer.service")
     machine.succeed("systemctl restart ekafleet-server.service")
     machine.wait_for_open_port(7402)
-    result = machine.succeed("curl -sf http://localhost:7402/health")
+    result = machine.succeed("curl -sf https://ekafleet:7402/health")
     assert result.strip() == "ok", f"Expected 'ok' after restart, got '{result.strip()}'"
     ca_after = machine.succeed("sha256sum /var/lib/ekafleet-ca/ca-cert.pem")
     assert ca_before == ca_after, "CA root changed across a restart"

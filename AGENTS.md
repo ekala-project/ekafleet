@@ -76,6 +76,7 @@ src/
 │   ├── api.rs           # gRPC service (tonic), TLS, SPIFFE ID extraction, RBAC interceptor
 │   ├── api_system.rs    # System-level RPC handlers (gc, reboot, rebuild, inspect, generations)
 │   ├── rest.rs          # HTTP/REST API (axum) + embedded dashboard
+│   ├── http_tls.rs      # REST API TLS: operator cert (reloaded) or server SVID
 │   ├── rbac.rs          # Roles, permissions, namespace-scoped tokens, require_permission()
 │   ├── seal.rs          # PBKDF2+AES-256-GCM envelope encryption for key material at rest
 │   ├── state.rs         # FleetState: in-memory agent registry, heartbeats, mesh IPs, command relay

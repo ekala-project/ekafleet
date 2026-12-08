@@ -1,4 +1,3 @@
-use super::identity::ServerIdentity;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -181,7 +180,9 @@ pub struct HttpApiState {
 
 /// The REST API's HTTPS configuration: the server SVID, resolved on every
 /// handshake so renewals apply without a restart.
-fn build_rustls_config(identity: &ServerIdentity) -> anyhow::Result<rustls::ServerConfig> {
+fn build_rustls_config(
+    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> anyhow::Result<rustls::ServerConfig> {
     // Pin the ring crypto provider to match the gRPC server. When multiple
     // providers are compiled in, rustls cannot pick a process-level default
     // automatically, so we specify it explicitly.
@@ -190,7 +191,7 @@ fn build_rustls_config(identity: &ServerIdentity) -> anyhow::Result<rustls::Serv
         .with_safe_default_protocol_versions()
         .map_err(|e| anyhow::anyhow!("failed to configure TLS protocol versions: {e}"))?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(identity.clone()));
+        .with_cert_resolver(resolver);
     Ok(config)
 }
 
@@ -207,7 +208,7 @@ pub async fn serve_http(
     instance_tracker: Option<super::cloud::instance_tracker::InstanceTracker>,
     raft_state: crate::raft::state::FleetStateMachine,
     jwt_bundle: String,
-    tls: Option<ServerIdentity>,
+    tls: Option<Arc<dyn rustls::server::ResolvesServerCert>>,
     audit_log: super::audit::AuditLog,
     leadership: Option<super::leadership::Leadership>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -295,7 +296,7 @@ pub async fn serve_http(
     };
 
     tracing::info!(%addr, "HTTPS server listening");
-    let rustls_config = build_rustls_config(&tls)?;
+    let rustls_config = build_rustls_config(tls)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_config));
 
     // Manual accept loop: terminate TLS per-connection, then hand the stream to
@@ -1006,4 +1007,36 @@ async fn rest_cloud_instances(
         "cloud_instances": instances,
         "count": instances.len(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageQuery;
+
+    fn page(offset: Option<usize>, limit: Option<usize>) -> PageQuery {
+        PageQuery { offset, limit }
+    }
+
+    #[test]
+    fn a_page_is_a_window_of_the_list() {
+        let items: Vec<u32> = (0..10).collect();
+        assert_eq!(page(None, None).slice(&items), &items[..]);
+        assert_eq!(page(Some(3), Some(4)).slice(&items), &[3, 4, 5, 6]);
+        assert_eq!(page(Some(8), Some(4)).slice(&items), &[8, 9]);
+        assert!(page(Some(10), None).slice(&items).is_empty());
+        assert!(
+            page(Some(usize::MAX), Some(usize::MAX))
+                .slice(&items)
+                .is_empty()
+        );
+        assert!(page(None, Some(0)).slice(&items).is_empty());
+    }
+
+    #[test]
+    fn a_page_holds_at_most_a_thousand() {
+        let items: Vec<u32> = (0..1500).collect();
+        assert_eq!(page(None, None).slice(&items).len(), 1000);
+        assert_eq!(page(None, Some(5000)).slice(&items).len(), 1000);
+        assert_eq!(page(Some(1200), None).slice(&items).len(), 300);
+    }
 }

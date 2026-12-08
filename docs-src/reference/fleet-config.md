@@ -711,13 +711,13 @@ Silence alerts during maintenance windows via the REST API:
 curl -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"matchers":[["service","api-server"]],"starts_at":1720000000,"ends_at":1720003600,"comment":"maintenance"}' \
-  http://server:7402/v1/alerts/silences
+  https://server:7402/v1/alerts/silences
 
 # List silences
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/alerts/silences
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/alerts/silences
 
 # Remove a silence
-curl -X DELETE -H "Authorization: Bearer $TOKEN" http://server:7402/v1/alerts/silences/0
+curl -X DELETE -H "Authorization: Bearer $TOKEN" https://server:7402/v1/alerts/silences/0
 ```
 
 ## IngressRouteConfig

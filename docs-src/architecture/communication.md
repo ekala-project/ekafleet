@@ -131,7 +131,22 @@ service SpiffeWorkloadAPI {
 
 ## HTTP API
 
-Port 7402. Public endpoints:
+Port 7402, over HTTPS by default. Requests carry bearer tokens, so serve plain HTTP (`--http-tls false`, module `httpTls.enable = false`) only behind a TLS-terminating proxy on the same host.
+
+The API presents one of two certificates:
+
+- **An operator certificate** (`--http-tls-cert`/`--http-tls-key`, module `httpTls.certFile`/`keyFile`), e.g. from ACME. Browsers and Prometheus verify it by hostname. It is reloaded when its files change, so renewals need no restart; if a changed certificate cannot be loaded (say, the key no longer matches), the server logs a warning and keeps the current one.
+- **The server SVID**, otherwise. It chains to the fleet CA (`/var/lib/ekafleet-ca/ca-cert.pem`) and is named `ekafleet`, not after the host, so a client has to trust the fleet CA and ask for that name:
+
+  ```bash
+  curl --cacert ca-cert.pem --connect-to ekafleet:7402:<server>:7402 https://ekafleet:7402/health
+  ```
+
+  In Prometheus, set `tls_config: { ca_file: ca-cert.pem, server_name: ekafleet }`.
+
+`ekafleet dev` serves plain HTTP.
+
+Public endpoints:
 
 - `GET /health` — Server health check (unauthenticated)
 - `GET /.well-known/jwks.json` — JWT-SVID bundle (JWKS) for external relying parties (unauthenticated)

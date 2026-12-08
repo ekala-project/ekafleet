@@ -41,6 +41,9 @@ Enable `services.ekafleet.server` to deploy the control plane. This creates two 
 | `grpcListen` | string | `0.0.0.0:7400` | gRPC listen address |
 | `httpListen` | string | `0.0.0.0:7402` | HTTP API listen address |
 | `federationListen` | null or string | `null` | Federation listener for peer clusters, e.g. `0.0.0.0:7404` |
+| `httpTls.enable` | bool | `true` | Serve the HTTP API over HTTPS |
+| `httpTls.certFile` | path or null | `null` | Certificate chain (PEM) for the HTTP API instead of the server SVID; read in place, reloaded when it changes, readable by `ekafleet` |
+| `httpTls.keyFile` | path or null | `null` | Private key (PEM) of `httpTls.certFile` |
 | `nodeEvictionTimeout` | int (30–86400) | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caSocketPath` | string | `/run/ekafleet-ca/ca.sock` | Unix socket for CA signer (group `ekafleet-ca`, mode 0660) |

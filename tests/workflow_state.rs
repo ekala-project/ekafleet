@@ -1,7 +1,7 @@
 //! Fleet state durability against the real `ekafleet server` binary:
 //! acknowledged writes survive a crash (SIGKILL) and a fleet-key rotation,
 //! unreadable state stops the server instead of starting it empty, and the
-//! REST API enforces write permissions.
+//! REST API enforces write permissions and is served over TLS.
 
 mod common;
 
@@ -26,11 +26,14 @@ struct Server {
     child: Child,
     grpc: SocketAddr,
     http: SocketAddr,
+    /// Verifies the REST API's server SVID against the fleet CA.
+    client: reqwest::Client,
 }
 
 impl Server {
     fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.http)
+        // The SVID's name, resolved to the server's address.
+        format!("https://ekafleet:{}{path}", self.http.port())
     }
 
     /// Simulate a crash: no graceful shutdown, no final snapshot.
@@ -71,16 +74,28 @@ async fn start(dir: &Path) -> Server {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let server = Server { child, grpc, http };
-    let client = reqwest::Client::new();
+    let mut server = Server {
+        child,
+        grpc,
+        http,
+        client: reqwest::Client::new(),
+    };
     for _ in 0..300 {
-        if let Ok(resp) = client.get(server.url("/health")).send().await
-            && resp.status().is_success()
-            && tokio::net::TcpStream::connect(grpc).await.is_ok()
+        if let Ok(ca_pem) = std::fs::read_to_string(dir.join("data/ca-cert.pem"))
+            && let Ok(ca) = reqwest::Certificate::from_pem(ca_pem.as_bytes())
         {
-            let ca_pem = std::fs::read_to_string(dir.join("data/ca-cert.pem")).unwrap();
-            common::wait_for_leader(grpc, &ca_pem, ADMIN_TOKEN).await;
-            return server;
+            server.client = reqwest::Client::builder()
+                .add_root_certificate(ca)
+                .resolve("ekafleet", http)
+                .build()
+                .unwrap();
+            if let Ok(resp) = server.client.get(server.url("/health")).send().await
+                && resp.status().is_success()
+                && tokio::net::TcpStream::connect(grpc).await.is_ok()
+            {
+                common::wait_for_leader(grpc, &ca_pem, ADMIN_TOKEN).await;
+                return server;
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -88,7 +103,8 @@ async fn start(dir: &Path) -> Server {
 }
 
 async fn kv_put(server: &Server, token: &str, key: &str, value: &str) -> reqwest::StatusCode {
-    reqwest::Client::new()
+    server
+        .client
         .put(server.url(&format!("/v1/kv/{key}")))
         .bearer_auth(token)
         .body(value.to_string())
@@ -99,7 +115,8 @@ async fn kv_put(server: &Server, token: &str, key: &str, value: &str) -> reqwest
 }
 
 async fn kv_get(server: &Server, key: &str) -> Option<String> {
-    let resp = reqwest::Client::new()
+    let resp = server
+        .client
         .get(server.url(&format!("/v1/kv/{key}")))
         .bearer_auth(ADMIN_TOKEN)
         .send()
@@ -162,7 +179,8 @@ async fn kv_writes_survive_a_crash() {
     assert_eq!(kv_get(&server, "app/config").await.as_deref(), Some("v1"));
 
     // Only user keys are listed, never internal state.
-    let body = reqwest::Client::new()
+    let body = server
+        .client
         .get(server.url("/v1/kv?prefix=app/"))
         .bearer_auth(ADMIN_TOKEN)
         .send()
@@ -229,7 +247,8 @@ async fn viewers_cannot_write() {
         kv_put(&server, &viewer, "k", "v").await,
         reqwest::StatusCode::FORBIDDEN
     );
-    let status = reqwest::Client::new()
+    let status = server
+        .client
         .post(server.url("/v1/alerts/silences"))
         .bearer_auth(&viewer)
         .header("content-type", "application/json")
@@ -241,7 +260,8 @@ async fn viewers_cannot_write() {
     assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
 
     // Viewers still read.
-    let status = reqwest::Client::new()
+    let status = server
+        .client
         .get(server.url("/v1/kv?prefix="))
         .bearer_auth(&viewer)
         .send()
@@ -277,4 +297,155 @@ async fn unreadable_state_refuses_to_start() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Refusing to start"), "{stderr}");
+}
+
+/// Wait for `/health` to answer through `client`.
+async fn wait_healthy(client: &reqwest::Client, url: &str) {
+    for _ in 0..300 {
+        if let Ok(resp) = client.get(url).send().await
+            && resp.status().is_success()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{url} did not answer");
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn the_rest_api_is_https_unless_turned_off() {
+    // By default: the server SVID, verified against the fleet CA.
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let plain = reqwest::Client::new()
+        .get(format!("http://{}/health", server.http))
+        .send()
+        .await;
+    assert!(
+        plain.is_err() || !plain.unwrap().status().is_success(),
+        "plain HTTP answered on a TLS listener"
+    );
+    drop(server);
+
+    // Turned off: plain HTTP.
+    let dir = tempfile::tempdir().unwrap();
+    let http = free_addr();
+    let _off = Running(
+        server_command(dir.path(), free_addr(), http)
+            .args(["--http-tls", "false"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    wait_healthy(&reqwest::Client::new(), &format!("http://{http}/health")).await;
+}
+
+#[tokio::test]
+async fn the_rest_api_presents_an_operator_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["rest.example.org".to_string()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let (cert_path, key_path) = (dir.path().join("rest.pem"), dir.path().join("rest.key"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+
+    let http = free_addr();
+    let _server = Running(
+        server_command(dir.path(), free_addr(), http)
+            .arg("--http-tls-cert")
+            .arg(&cert_path)
+            .arg("--http-tls-key")
+            .arg(&key_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    // Verified by its own name, with no fleet CA involved.
+    let client = reqwest::Client::builder()
+        .add_root_certificate(reqwest::Certificate::from_pem(cert.pem().as_bytes()).unwrap())
+        .resolve("rest.example.org", http)
+        .build()
+        .unwrap();
+    wait_healthy(
+        &client,
+        &format!("https://rest.example.org:{}/health", http.port()),
+    )
+    .await;
+
+    // A certificate without its key is refused at start.
+    let output = server_command(dir.path(), free_addr(), free_addr())
+        .arg("--http-tls-cert")
+        .arg(&cert_path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[tokio::test]
+async fn rest_lists_are_paginated() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path()).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for i in 0..5 {
+        let status = server
+            .client
+            .post(server.url("/v1/alerts/silences"))
+            .bearer_auth(ADMIN_TOKEN)
+            .header("content-type", "application/json")
+            .body(
+                serde_json::json!({
+                    "starts_at": now,
+                    "ends_at": now + 3600,
+                    "comment": format!("s{i}"),
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert!(status.is_success(), "{status}");
+    }
+    let comments = |query: &'static str| {
+        let server = &server;
+        async move {
+            let text = server
+                .client
+                .get(server.url(&format!("/v1/alerts/silences{query}")))
+                .bearer_auth(ADMIN_TOKEN)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["comment"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(comments("").await.len(), 5);
+    assert_eq!(comments("?offset=1&limit=2").await, ["s1", "s2"]);
+    assert_eq!(comments("?offset=3").await, ["s3", "s4"]);
+    assert!(comments("?offset=9").await.is_empty());
 }

@@ -5,7 +5,7 @@
 | Port | Protocol | Used By | Purpose |
 |------|----------|---------|---------|
 | 7400 | TCP (gRPC) | Server + Agent | Server API, agent ↔ server communication, node join (`FleetBootstrap`) |
-| 7402 | TCP (HTTP) | Server | HTTP API (health, metrics) |
+| 7402 | TCP (HTTPS) | Server | HTTP API (health, metrics); plain HTTP with `--http-tls false` |
 | 7404 | TCP (HTTPS, mutual TLS) | Server | Federation listener (`--federation-listen`, off by default) |
 | 53 | UDP/TCP | Server + Agent | DNS (authority on server, resolver on agent) |
 | 51820 | UDP | Server + Agent | WireGuard mesh |

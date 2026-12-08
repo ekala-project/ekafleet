@@ -106,10 +106,10 @@ ekafleet tracks per-service deployment history including start time, completion 
 
 ```bash
 # All deployments
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/deployments
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/deployments
 
 # Per-service history
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/deployments/api-server
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/deployments/api-server
 ```
 
 ## Dependency Ordering

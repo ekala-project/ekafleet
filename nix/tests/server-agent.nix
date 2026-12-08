@@ -41,7 +41,14 @@ pkgs.testers.nixosTest {
   nodes.client =
     { nodes, ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix {
+          inherit pkgs;
+          serverIp = nodes.server.networking.primaryIPAddress;
+          caCert = "/etc/ekafleet/ca.pem";
+        })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       # Provisioned by the test script below; until then the agent exits
@@ -78,18 +85,24 @@ pkgs.testers.nixosTest {
       server.wait_for_open_port(7400)
       server.wait_for_open_port(7402)
 
+      # The client verifies the server against the fleet CA, over HTTPS and
+      # gRPC alike.
+      ca_pem = server.succeed("cat /var/lib/ekafleet-ca/ca-cert.pem")
+      client.succeed("mkdir -p /etc/ekafleet")
+      client.succeed(f"cat > /etc/ekafleet/ca.pem <<'EOF'\n{ca_pem}\nEOF")
+
       with subtest("HTTP API across machines"):
           client.wait_for_unit("multi-user.target")
-          client.succeed("curl -sf http://server:7402/health | grep -q 'ok'")
+          client.succeed("curl -sf https://ekafleet:7402/health | grep -q 'ok'")
           AUTH = "-H 'Authorization: Bearer cluster-token'"
           client.succeed(
-              f"curl -sf {AUTH} http://server:7402/v1/status | "
+              f"curl -sf {AUTH} https://ekafleet:7402/v1/status | "
               "jq -e '.fleet_name == \"ekafleet\"'"
           )
-          client.succeed(f"curl -sf -X PUT {AUTH} -d 'remote-value' http://server:7402/v1/kv/remote-key")
-          client.succeed(f"curl -sf {AUTH} http://server:7402/v1/kv/remote-key | grep -q 'remote-value'")
-          client.succeed(f"curl -sf {AUTH} http://server:7402/v1/events | jq -e 'type == \"array\"'")
-          client.succeed(f"curl -sf {AUTH} -o /dev/null -w '%{{http_code}}' http://server:7402/metrics | grep -q '200'")
+          client.succeed(f"curl -sf -X PUT {AUTH} -d 'remote-value' https://ekafleet:7402/v1/kv/remote-key")
+          client.succeed(f"curl -sf {AUTH} https://ekafleet:7402/v1/kv/remote-key | grep -q 'remote-value'")
+          client.succeed(f"curl -sf {AUTH} https://ekafleet:7402/v1/events | jq -e 'type == \"array\"'")
+          client.succeed(f"curl -sf {AUTH} -o /dev/null -w '%{{http_code}}' https://ekafleet:7402/metrics | grep -q '200'")
 
       with subtest("CLI talks gRPC with a bearer token and no client certificate"):
           server.succeed(f"{CLI} status")
@@ -97,9 +110,6 @@ pkgs.testers.nixosTest {
           # Join tokens are created by the server and need a node name.
           server.fail(f"{CLI} token create --type agent")
 
-      ca_pem = server.succeed("cat /var/lib/ekafleet-ca/ca-cert.pem")
-      client.succeed("mkdir -p /etc/ekafleet")
-      client.succeed(f"cat > /etc/ekafleet/ca.pem <<'EOF'\n{ca_pem}\nEOF")
 
       with subtest("a token bound to another name cannot join"):
           other = server.succeed(f"{CLI} token create --type agent --node other").strip()

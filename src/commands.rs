@@ -229,6 +229,8 @@ pub async fn cmd_dev(
         embedded_agent,
         federation_listen: None,
         node_eviction_timeout: server::DEFAULT_NODE_EVICTION_TIMEOUT,
+        // A local playground: plain HTTP on the dev token.
+        http_tls: server::http_tls::HttpTls::Off,
     };
 
     server::run(config).await?;

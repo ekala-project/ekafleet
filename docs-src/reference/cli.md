@@ -45,6 +45,9 @@ ekafleet server [OPTIONS]
 | `--listen` | `0.0.0.0:7400` | gRPC listen address |
 | `--http-listen` | `0.0.0.0:7402` | HTTP API listen address |
 | `--federation-listen` | | Federation listener for peer clusters (`EKAFLEET_FEDERATION_LISTEN`); off unless set |
+| `--http-tls` | `true` | Serve the HTTP API over HTTPS (`EKAFLEET_HTTP_TLS`). `false` serves plain HTTP, with bearer tokens in the clear |
+| `--http-tls-cert` | — | Certificate chain (PEM) for the HTTP API instead of the server SVID, reloaded when it changes (`EKAFLEET_HTTP_TLS_CERT`); needs `--http-tls-key` |
+| `--http-tls-key` | — | Private key (PEM) of `--http-tls-cert` (`EKAFLEET_HTTP_TLS_KEY`) |
 | `--node-eviction-timeout` | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled (`EKAFLEET_NODE_EVICTION_TIMEOUT`); at least 30, same value on every server |
 | `--token` | | Initial admin bearer token (`EKAFLEET_TOKEN`); prefer `--token-file` |
 | `--token-file` | | File holding the admin token (`EKAFLEET_TOKEN_FILE`); one of `--token`/`--token-file` is required |
@@ -526,7 +529,7 @@ joining under the bound name. The server stores only their SHA-256 hashes.
 All `/v1/` REST endpoints require a bearer token:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/status
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/status
 ```
 
 The token is validated against the RBAC token store. `GET` requests need the `Read` permission (viewer, operator, admin); every other method (KV writes and deletes, alert silences) needs `Deploy` (operator, admin) and otherwise returns `403`.

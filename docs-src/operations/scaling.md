@@ -186,7 +186,7 @@ Authentication is handled by the CLI's native credential chain (environment vari
 List all tracked cloud instances:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/cloud/instances
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/cloud/instances
 ```
 
 Scale-up and scale-down actions emit events visible in `/v1/events` with the `scaling` category.
@@ -216,11 +216,11 @@ To prevent new workloads from being placed on a node without draining existing s
 ```bash
 # Mark node as ineligible for scheduling
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  http://server:7402/v1/nodes/app-1/schedulable?enabled=false
+  https://server:7402/v1/nodes/app-1/schedulable?enabled=false
 
 # Re-enable scheduling
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  http://server:7402/v1/nodes/app-1/schedulable?enabled=true
+  https://server:7402/v1/nodes/app-1/schedulable?enabled=true
 ```
 
 An ineligible node continues running its existing services but does not receive new placements. This is less disruptive than a full drain — existing workloads are undisturbed until the maintenance window begins.

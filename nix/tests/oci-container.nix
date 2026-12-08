@@ -12,7 +12,10 @@ pkgs.testers.nixosTest {
   nodes.machine =
     { pkgs, ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix { inherit pkgs; })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       environment.etc."ekafleet-admin-token" = {
@@ -75,7 +78,7 @@ pkgs.testers.nixosTest {
 
       # ── Step 1: Verify ekafleet is running ──
 
-      machine.succeed("curl -sf http://localhost:7402/health | grep -q 'ok'")
+      machine.succeed("curl -sf https://ekafleet:7402/health | grep -q 'ok'")
 
       # ── Step 2: Unpack Docker-archive image into rootfs ──
 
@@ -222,6 +225,6 @@ pkgs.testers.nixosTest {
 
       # ── Step 9: Verify ekafleet server survived all operations ──
 
-      machine.succeed("curl -sf http://localhost:7402/health | grep -q 'ok'")
+      machine.succeed("curl -sf https://ekafleet:7402/health | grep -q 'ok'")
     '';
 }

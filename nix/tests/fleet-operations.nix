@@ -204,7 +204,10 @@ pkgs.testers.nixosTest {
   nodes.server =
     { ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix { inherit pkgs; })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       environment.etc."ekafleet-admin-token" = {
@@ -259,7 +262,7 @@ pkgs.testers.nixosTest {
       ca_pem = None
 
       def rest(path):
-          return json.loads(server.succeed(f"curl -sf {AUTH} http://localhost:7402{path}"))
+          return json.loads(server.succeed(f"curl -sf {AUTH} https://ekafleet:7402{path}"))
 
       def join(name):
           machine = AGENTS[name]
@@ -409,7 +412,7 @@ pkgs.testers.nixosTest {
           body, headers = wait_event("service.scaled", lambda e: e["service"] == "worker")
           assert_signed(body, headers)
           server.wait_until_succeeds(
-              f"curl -sf {AUTH} http://localhost:7402/v1/services "
+              f"curl -sf {AUTH} https://ekafleet:7402/v1/services "
               "| jq -e '.[] | select(.name == \"worker\") | .instances | length == 2'",
               timeout=120,
           )
@@ -421,7 +424,7 @@ pkgs.testers.nixosTest {
           for machine in AGENTS.values():
               machine.succeed("printf 'queue_depth 1\\n' > /srv/worker/metrics")
           server.wait_until_succeeds(
-              f"curl -sf {AUTH} http://localhost:7402/v1/services "
+              f"curl -sf {AUTH} https://ekafleet:7402/v1/services "
               "| jq -e '.[] | select(.name == \"worker\") | .instances | length == 1'",
               timeout=180,
           )

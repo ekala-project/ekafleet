@@ -36,7 +36,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.6 Nix invocation flexibility | Done | `NixOptions` timeouts + `--option` passthrough + module options |
 | P2.7 fleet.nix module system | **Partial** | Typed module exists and is CI-checked; the CLI still evaluates raw `#fleet` |
 | P2.8 CLI context file | **Partial** | Contexts + `--namespace` done; no `context use/set`; nix stderr still untrimmed |
-| P2.9 REST TLS + pagination | **Partial** | Opt-in TLS + offset/limit; TLS not enforced or exposed in the module; no filtering |
+| P2.9 REST TLS + pagination | **Partial** | HTTPS by default (operator cert or SVID), module options, offset/limit; no filtering |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
 | P3 polish | Done | See list |
 
@@ -306,30 +306,36 @@ There are unit tests in `nix.rs`.
 
 ### P2.9 REST/HTTP TLS and pagination — **Partial**
 
-**Exists** (commit f4f7e97):
-- Opt-in HTTPS reusing the server SVID when `EKAFLEET_HTTP_TLS` is set
-  (`src/server/mod.rs:157`).
+**Exists**:
+- HTTPS by default (`src/server/http_tls.rs`). The API presents an operator
+  certificate (`--http-tls-cert`/`--http-tls-key`), reloaded when its files
+  change and kept when a changed one fails to load, or else the server SVID,
+  which verifies against the fleet CA under the name `ekafleet`.
+  `--http-tls false` serves plain HTTP with a warning; `ekafleet dev` does so.
+- NixOS module options `services.ekafleet.server.httpTls.{enable,certFile,keyFile}`,
+  documented in the book (`architecture/communication.md`, Prometheus scraping in
+  `operations/observability.md`).
 - Shared `PageQuery` offset/limit pagination, capped at 1000
-  (`src/server/rest.rs:454`), on the services, capacity, cloud-instance, and
+  (`src/server/rest.rs`), on the services, capacity, cloud-instance, and
   silence lists, plus `offset` on events and deployment history.
+- Tests: unit tests in `http_tls.rs` and `rest.rs`; `tests/workflow_state.rs`
+  (SVID, plain HTTP, operator certificate, pagination through the binary); the
+  `rest-api` VM test (plain HTTP refused, SVID name check, operator certificate
+  renewed without a restart). The VM tests reach the API over verified HTTPS.
 
 **Remaining**:
-- TLS is off by default and not enforced.
-- `EKAFLEET_HTTP_TLS` is not exposed as a NixOS module option or documented in the
-  book.
-- There is no field filtering on list endpoints.
-- There are no REST pagination tests.
+- There is no field filtering on list endpoints beyond events' category and
+  service filters.
 
 ### ~~P2.10 No intermediate CA~~ (Done)
 
 `RootCa::initialize_with_intermediate` (`src/ca/root.rs:80`) mints or loads a 90-day,
-path-length-0 intermediate that signs all leaves. It is re-minted at boot when it
-has fewer than 7 days of validity left. Its key is sealed at rest
+path-length-0 intermediate that signs all leaves. It is re-minted when it has
+fewer than 7 days of validity left, at boot and by an hourly check on a running
+server (`spawn_intermediate_renewal`, `src/ca/persist.rs`). Its key is sealed at rest
 (`src/server/mod.rs:77-133`). Tests are in `src/ca/root_tests.rs`.
 
 Follow-ups:
-- `rotate_intermediate` (`root.rs:184`) is only called from tests, so a
-  long-running server does not rotate without a restart.
 - There is no revocation (CRL/OCSP).
 
 ---

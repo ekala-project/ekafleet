@@ -287,10 +287,10 @@ When an agent connects, the server correlates its source IP with tracked cloud i
 
 ```bash
 # List all cloud instances
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/cloud/instances
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/cloud/instances
 
 # View scaling events
-curl -H "Authorization: Bearer $TOKEN" "http://server:7402/v1/events?category=scaling"
+curl -H "Authorization: Bearer $TOKEN" "https://server:7402/v1/events?category=scaling"
 ```
 
 ## Orphan Reconciliation

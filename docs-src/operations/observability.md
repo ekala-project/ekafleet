@@ -32,10 +32,19 @@ The server aggregates metrics from all agents and provides:
 The server exposes a Prometheus-compatible endpoint at:
 
 ```
-http://<server>:7402/metrics
+https://<server>:7402/metrics
 ```
 
-Point Grafana or other monitoring tools at this endpoint for fleet-wide dashboards.
+Point Grafana or other monitoring tools at this endpoint for fleet-wide dashboards. It needs a bearer token. Unless the server has an operator certificate, the scraper verifies the server SVID against the fleet CA under the name `ekafleet` (see [HTTP API](../architecture/communication.md#http-api)):
+
+```yaml
+scrape_configs:
+  - job_name: ekafleet
+    scheme: https
+    authorization: { credentials_file: /run/secrets/ekafleet-token }
+    tls_config: { ca_file: /etc/ekafleet/ca.pem, server_name: ekafleet }
+    static_configs: [{ targets: ["server:7402"] }]
+```
 
 ## Logging
 
@@ -66,10 +75,10 @@ ekafleet records significant fleet events in an in-memory timeline, queryable vi
 
 ```bash
 # All recent events
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/events
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/events
 
 # Filter by service
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/events?service=api-server&limit=20
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/events?service=api-server&limit=20
 ```
 
 Event categories: `deployment`, `scheduling`, `health`, `scaling`, `node_join`, `node_leave`, `drain`, `secret_rotation`, `attestation`.
@@ -112,7 +121,7 @@ All `/v1/` endpoints require a bearer token with at least `viewer` role permissi
 ekafleet includes an embedded web dashboard accessible at:
 
 ```
-http://<server>:7402/ui/
+https://<server>:7402/ui/
 ```
 
 The dashboard provides a real-time view of the fleet with five pages:
@@ -132,16 +141,16 @@ ekafleet provides a general-purpose key-value store (similar to Consul KV). Writ
 ```bash
 # Write a key
 curl -X PUT -H "Authorization: Bearer $TOKEN" \
-  -d 'my-value' http://server:7402/v1/kv/my-key
+  -d 'my-value' https://server:7402/v1/kv/my-key
 
 # Read a key
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/kv/my-key
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/kv/my-key
 
 # List keys by prefix
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/kv?prefix=config/
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/kv?prefix=config/
 
 # Delete a key
-curl -X DELETE -H "Authorization: Bearer $TOKEN" http://server:7402/v1/kv/my-key
+curl -X DELETE -H "Authorization: Bearer $TOKEN" https://server:7402/v1/kv/my-key
 ```
 
 Use the KV store for feature flags and configuration sharing. There is no compare-and-set yet, so it is not suitable for locks or leader election.
@@ -153,11 +162,11 @@ Query current metric values for services and nodes:
 ```bash
 # Service metric
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://server:7402/v1/query?metric=cpu_usage&service=api-server"
+  "https://server:7402/v1/query?metric=cpu_usage&service=api-server"
 
 # Node metric
 curl -H "Authorization: Bearer $TOKEN" \
-  "http://server:7402/v1/query?metric=node_cpu_usage_ratio&node=app-1"
+  "https://server:7402/v1/query?metric=node_cpu_usage_ratio&node=app-1"
 ```
 
 ### HPA Metrics API
@@ -166,7 +175,7 @@ External autoscaling tools can query per-service metrics:
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" \
-  http://server:7402/v1/metrics/services/api-server
+  https://server:7402/v1/metrics/services/api-server
 ```
 
 Returns all metrics for the service with per-node breakdowns in JSON format.
@@ -176,7 +185,7 @@ Returns all metrics for the service with per-node breakdowns in JSON format.
 For real-time event notifications without polling, use the Server-Sent Events endpoint:
 
 ```bash
-curl -N -H "Authorization: Bearer $TOKEN" http://server:7402/v1/watch
+curl -N -H "Authorization: Bearer $TOKEN" https://server:7402/v1/watch
 ```
 
 The stream emits JSON events as they occur (deployments, health transitions, node joins/leaves, scaling actions). Each event is delivered as an SSE `data:` line. A keep-alive is sent every 15 seconds.
@@ -234,13 +243,13 @@ Silence alerts during planned maintenance via the REST API:
 curl -X POST -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"matchers":[["service","api-server"]],"starts_at":1720000000,"ends_at":1720003600,"comment":"maintenance window"}' \
-  http://server:7402/v1/alerts/silences
+  https://server:7402/v1/alerts/silences
 
 # List active silences
-curl -H "Authorization: Bearer $TOKEN" http://server:7402/v1/alerts/silences
+curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/alerts/silences
 
 # Remove a silence
-curl -X DELETE -H "Authorization: Bearer $TOKEN" http://server:7402/v1/alerts/silences/0
+curl -X DELETE -H "Authorization: Bearer $TOKEN" https://server:7402/v1/alerts/silences/0
 ```
 
 Silenced alerts are suppressed during the specified time window. Silencing does not affect metric collection or threshold evaluation — only notification delivery.

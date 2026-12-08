@@ -158,6 +158,41 @@ in
         '';
       };
 
+      httpTls = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Serve the REST API (`httpListen`) over HTTPS. It carries bearer
+            tokens, so turn this off only behind a TLS-terminating proxy on
+            the same host. Without `certFile` the API presents the server
+            SVID, which verifies against the fleet CA under the name
+            `ekafleet` (e.g. `curl --cacert ca.pem --connect-to
+            ekafleet:7402:<host>:7402 https://ekafleet:7402/health`).
+          '';
+        };
+
+        certFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          example = "/var/lib/acme/fleet.example.org/fullchain.pem";
+          description = ''
+            Certificate chain (PEM) for the REST API instead of the server
+            SVID, so browsers and Prometheus verify it by hostname. It is
+            read in place and reloaded when it changes; it and `keyFile`
+            must be readable by the `ekafleet` user (with ACME, set
+            `security.acme.certs.<name>.group = "ekafleet"`).
+          '';
+        };
+
+        keyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          example = "/var/lib/acme/fleet.example.org/key.pem";
+          description = "Private key (PEM) of `httpTls.certFile`.";
+        };
+      };
+
       nodeEvictionTimeout = lib.mkOption {
         type = lib.types.ints.between 30 86400;
         default = 300;
@@ -446,6 +481,14 @@ in
             assertion = (cfg.server.keyBundleFile == null) == (cfg.server.keyBundlePassphraseFile == null);
             message = "services.ekafleet.server.keyBundleFile and keyBundlePassphraseFile must be set together.";
           }
+          {
+            assertion = (cfg.server.httpTls.certFile == null) == (cfg.server.httpTls.keyFile == null);
+            message = "services.ekafleet.server.httpTls.certFile and keyFile must be set together.";
+          }
+          {
+            assertion = cfg.server.httpTls.enable || cfg.server.httpTls.certFile == null;
+            message = "services.ekafleet.server.httpTls.certFile is set but httpTls.enable is false.";
+          }
         ];
 
         users.users.ekafleet-ca = {
@@ -573,6 +616,7 @@ in
             RUST_LOG = "info";
             EKAFLEET_TOKEN_FILE = "%d/admin-token";
             EKAFLEET_NODE_EVICTION_TIMEOUT = toString cfg.server.nodeEvictionTimeout;
+            EKAFLEET_HTTP_TLS = lib.boolToString cfg.server.httpTls.enable;
             EKAFLEET_NIX_EVAL_TIMEOUT = toString cfg.server.nixEvalTimeout;
             EKAFLEET_NIX_BUILD_TIMEOUT = toString cfg.server.nixBuildTimeout;
             EKAFLEET_NIX_COPY_TIMEOUT = toString cfg.server.nixCopyTimeout;
@@ -581,6 +625,10 @@ in
             XDG_CACHE_HOME = "${cfg.server.dataDir}/cache";
           }
           // sealEnv
+          // lib.optionalAttrs (cfg.server.httpTls.certFile != null) {
+            EKAFLEET_HTTP_TLS_CERT = toString cfg.server.httpTls.certFile;
+            EKAFLEET_HTTP_TLS_KEY = toString cfg.server.httpTls.keyFile;
+          }
           // lib.optionalAttrs (cfg.server.nixOptions != { }) {
             EKAFLEET_NIX_OPTIONS = lib.concatStringsSep ";" (
               lib.mapAttrsToList (name: value: "${name}=${value}") cfg.server.nixOptions

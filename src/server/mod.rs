@@ -17,6 +17,7 @@ pub mod events;
 pub mod external;
 pub mod federation;
 pub mod fleetkey;
+pub mod http_tls;
 pub mod identity;
 pub mod images;
 pub mod ingress;
@@ -88,6 +89,8 @@ pub struct ServerConfig {
     /// evicts it and reschedules its services. At least
     /// [`MIN_NODE_EVICTION_TIMEOUT`].
     pub node_eviction_timeout: std::time::Duration,
+    /// How the REST API is served.
+    pub http_tls: http_tls::HttpTls,
 }
 
 /// The in-process agent of `ekafleet server --embedded-agent` and
@@ -288,16 +291,20 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     };
     let client_ca = tls.ca_cert_pem.clone();
 
-    // Optional HTTPS for the REST API. Opt-in via EKAFLEET_HTTP_TLS; when set,
-    // the REST server reuses the server SVID (combined cert-chain + key bundle)
-    // to terminate TLS. Left unset, the REST API is served over plaintext HTTP.
-    let http_tls = if std::env::var("EKAFLEET_HTTP_TLS")
-        .map(|v| !v.is_empty() && v != "0")
-        .unwrap_or(false)
-    {
-        Some(server_identity.clone())
-    } else {
-        None
+    // The REST API carries bearer tokens: HTTPS unless turned off, with
+    // the operator's certificate when given, else the server SVID.
+    let mut http_cert_files = None;
+    let http_tls: Option<Arc<dyn rustls::server::ResolvesServerCert>> = match &config.http_tls {
+        http_tls::HttpTls::Off => {
+            tracing::warn!("REST API served over plain HTTP: bearer tokens are sent in the clear");
+            None
+        }
+        http_tls::HttpTls::Svid => Some(Arc::new(server_identity.clone())),
+        http_tls::HttpTls::Files { cert, key } => {
+            let loaded = http_tls::FileCertificate::load(cert.clone(), key.clone())?;
+            http_cert_files = Some(loaded.clone());
+            Some(Arc::new(loaded))
+        }
     };
 
     let fleet_state = FleetState::new();
@@ -450,6 +457,9 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
 
     // Create a cancellation token for graceful shutdown
     let shutdown = CancellationToken::new();
+    if let Some(files) = &http_cert_files {
+        files.spawn_reload(http_tls::RELOAD_CHECK, shutdown.clone());
+    }
     server_identity.spawn_renewal(ca.clone(), server_id.clone(), shutdown.child_token());
 
     let agent_ca_pem = trust_bundle_pem.clone();

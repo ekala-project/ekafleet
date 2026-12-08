@@ -152,6 +152,28 @@ enum Command {
         #[arg(long, env = "EKAFLEET_FEDERATION_LISTEN")]
         federation_listen: Option<std::net::SocketAddr>,
 
+        /// Serve the REST API over HTTPS. With no --http-tls-cert it
+        /// presents the server SVID, which verifies against the fleet CA
+        /// under the name `ekafleet`. `false` serves plain HTTP, and bearer
+        /// tokens then cross the network in the clear
+        #[arg(
+            long,
+            env = "EKAFLEET_HTTP_TLS",
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        http_tls: bool,
+
+        /// Certificate chain (PEM) for the REST API, instead of the server
+        /// SVID, e.g. from ACME. Reloaded when it changes
+        #[arg(long, env = "EKAFLEET_HTTP_TLS_CERT", requires = "http_tls_key")]
+        http_tls_cert: Option<PathBuf>,
+
+        /// Private key (PEM) of --http-tls-cert
+        #[arg(long, env = "EKAFLEET_HTTP_TLS_KEY", requires = "http_tls_cert")]
+        http_tls_key: Option<PathBuf>,
+
         /// Seconds a node may go without a heartbeat before it is evicted
         /// and its services rescheduled (at least 30). Give every server of
         /// a cluster the same value: whichever leads applies its own
@@ -1386,6 +1408,9 @@ async fn main() -> anyhow::Result<()> {
             listen,
             http_listen,
             federation_listen,
+            http_tls,
+            http_tls_cert,
+            http_tls_key,
             node_eviction_timeout,
             token,
             token_file,
@@ -1431,6 +1456,11 @@ async fn main() -> anyhow::Result<()> {
                 embedded_agent: agent,
                 federation_listen,
                 node_eviction_timeout: std::time::Duration::from_secs(node_eviction_timeout),
+                http_tls: ekafleet::server::http_tls::HttpTls::from_flags(
+                    http_tls,
+                    http_tls_cert,
+                    http_tls_key,
+                )?,
             })
             .await?
         }

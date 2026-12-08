@@ -104,7 +104,10 @@ pkgs.testers.nixosTest {
   nodes.server =
     { ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix { inherit pkgs; })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       environment.etc."ekafleet-admin-token" = {
@@ -165,7 +168,7 @@ pkgs.testers.nixosTest {
       AUTH = "-H 'Authorization: Bearer cluster-token'"
 
       def rest(path):
-          return json.loads(server.succeed(f"curl -sf {AUTH} http://localhost:7402{path}"))
+          return json.loads(server.succeed(f"curl -sf {AUTH} https://ekafleet:7402{path}"))
 
       def hooks():
           out = server.succeed(
@@ -216,7 +219,7 @@ pkgs.testers.nixosTest {
 
       with subtest("node metrics reach the server and node rules fire"):
           server.wait_until_succeeds(
-              f"curl -sf {AUTH} 'http://localhost:7402/v1/query?metric=node_disk_usage_ratio&node=alpha' "
+              f"curl -sf {AUTH} 'https://ekafleet:7402/v1/query?metric=node_disk_usage_ratio&node=alpha' "
               "| jq -e '.value > 0'",
               timeout=60,
           )
@@ -226,7 +229,7 @@ pkgs.testers.nixosTest {
           apply(with_down_rule=True)
           alpha.wait_for_unit("ekafleet-exporter.service")
           server.wait_until_succeeds(
-              f"curl -sf {AUTH} http://localhost:7402/v1/alerts "
+              f"curl -sf {AUTH} https://ekafleet:7402/v1/alerts "
               "| jq -e 'any(.[]; .labels.alertname == \"NodeHasMemory\" and .labels.node == \"alpha\")'",
               timeout=60,
           )
@@ -234,7 +237,7 @@ pkgs.testers.nixosTest {
       with subtest("a scraped service series fires its webhook"):
           # The two labelled series are summed per instance.
           server.wait_until_succeeds(
-              f"curl -sf {AUTH} 'http://localhost:7402/v1/query?metric=queue_depth&service=exporter' "
+              f"curl -sf {AUTH} 'https://ekafleet:7402/v1/query?metric=queue_depth&service=exporter' "
               "| jq -e '.value == 12'",
               timeout=60,
           )

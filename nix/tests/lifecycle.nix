@@ -19,7 +19,10 @@ pkgs.testers.nixosTest {
   nodes.server =
     { ... }:
     {
-      imports = [ ../module.nix ];
+      imports = [
+        ../module.nix
+        (import ./rest-client.nix { inherit pkgs; })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
       environment.etc."ekafleet-admin-token" = {
@@ -44,8 +47,15 @@ pkgs.testers.nixosTest {
     };
 
   nodes.client =
-    { ... }:
+    { nodes, ... }:
     {
+      imports = [
+        (import ./rest-client.nix {
+          inherit pkgs;
+          serverIp = nodes.server.networking.primaryIPAddress;
+          caCert = "/etc/ekafleet/ca.pem";
+        })
+      ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
       environment.systemPackages = [
         pkgs.ekaos-fleet
@@ -56,7 +66,7 @@ pkgs.testers.nixosTest {
   testScript = ''
 
     AUTH = "-H 'Authorization: Bearer lifecycle-token'"
-    BASE = "http://server:7402"
+    BASE = "https://ekafleet:7402"
 
     # ── 1. Server startup ──
 
@@ -64,7 +74,7 @@ pkgs.testers.nixosTest {
     server.wait_for_open_port(7402)
     server.wait_for_open_port(7400)
 
-    result = server.succeed("curl -sf http://localhost:7402/health")
+    result = server.succeed("curl -sf https://ekafleet:7402/health")
     assert result.strip() == "ok", f"health: expected 'ok', got '{result.strip()}'"
 
     # Persistent state files created
@@ -166,6 +176,10 @@ pkgs.testers.nixosTest {
     # ── 6. Cross-machine reachability ──
 
     client.wait_for_unit("multi-user.target")
+    # The client verifies the server's SVID against the fleet CA.
+    ca_pem = server.succeed("cat /var/lib/ekafleet-ca/ca-cert.pem")
+    client.succeed("mkdir -p /etc/ekafleet")
+    client.succeed(f"cat > /etc/ekafleet/ca.pem <<'EOF'\n{ca_pem}\nEOF")
     client.succeed(f"curl -sf {BASE}/health | grep -q 'ok'")
 
     # Authenticated access from remote client
@@ -246,7 +260,7 @@ pkgs.testers.nixosTest {
     server.succeed("systemctl restart ekafleet-server.service")
     server.wait_for_open_port(7402)
 
-    result = server.succeed("curl -sf http://localhost:7402/health")
+    result = server.succeed("curl -sf https://ekafleet:7402/health")
     assert result.strip() == "ok", f"health after restart: expected 'ok', got '{result.strip()}'"
 
     # Persistent CA and fleet key survive restart
