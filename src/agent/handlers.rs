@@ -491,13 +491,15 @@ pub(super) async fn handle_server_message(
                 "Received deploy command"
             );
             // Update the desired state for this service and reconcile
-            if let Some(svc) = local_state
-                .write()
-                .await
-                .desired_services
-                .get_mut(&cmd.service_name)
-            {
-                svc.store_path = cmd.store_path.clone();
+            if !apply_deploy(&mut *local_state.write().await, &cmd) {
+                // Not assigned yet (e.g. just after a restart): converging
+                // now would stop every re-adopted unit. The desired state
+                // that follows carries this service.
+                tracing::info!(
+                    service = %cmd.service_name,
+                    "Deploy for a service not in the desired state yet; waiting for it"
+                );
+                return;
             }
             converge_services(
                 supervisor,
@@ -1559,9 +1561,39 @@ async fn inspect_systemd_service(
     })
 }
 
+/// Point the desired spec of `cmd`'s service at its new store path.
+/// `false` when the service is not in the desired state.
+fn apply_deploy(local: &mut LocalState, cmd: &crate::proto::DeployCommand) -> bool {
+    match local.desired_services.get_mut(&cmd.service_name) {
+        Some(svc) => {
+            svc.store_path = cmd.store_path.clone();
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deploy_before_the_desired_state_changes_nothing() {
+        let mut local = LocalState::default();
+        let cmd = crate::proto::DeployCommand {
+            service_name: "web".into(),
+            store_path: "/nix/store/new".into(),
+            ..Default::default()
+        };
+        assert!(!apply_deploy(&mut local, &cmd));
+        assert!(local.desired_services.is_empty());
+
+        local
+            .desired_services
+            .insert("web".into(), crate::proto::ServiceSpec::default());
+        assert!(apply_deploy(&mut local, &cmd));
+        assert_eq!(local.desired_services["web"].store_path, "/nix/store/new");
+    }
 
     #[tokio::test]
     async fn volumes_of_an_assigned_service_are_not_discarded() {
