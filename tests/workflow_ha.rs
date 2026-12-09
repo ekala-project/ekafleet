@@ -310,7 +310,16 @@ async fn servers_fail_over_with_replicated_state_and_shared_keys() {
         .raft_status(RaftStatusRequest {})
         .await
         .unwrap();
-    let replay = join(new_leader, "web-1", &used).await.unwrap_err();
+    // Raft names the new leader a moment before it confirms its term and
+    // serves leader-only requests such as joins.
+    let mut replay = join(new_leader, "web-1", &used).await.unwrap_err();
+    for _ in 0..100 {
+        if !replay.to_string().contains("not the leader") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        replay = join(new_leader, "web-1", &used).await.unwrap_err();
+    }
     assert!(replay.to_string().contains("already used"), "{replay:#}");
     join(new_leader, "web-2", &unused).await.unwrap();
 
