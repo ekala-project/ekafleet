@@ -174,6 +174,16 @@ fn write_fleet(flake: &Path, command: &str) {
 
 /// Write a flake whose `fleet` output runs `services` on `web-1`.
 fn write_fleet_services(flake: &Path, services: serde_json::Value) {
+    write_fleet_machine(
+        flake,
+        serde_json::json!({ "targetHost": "127.0.0.1", "capacity": { "cpu": 4000, "memory": 4096 } }),
+        services,
+    );
+}
+
+/// Write a flake whose `fleet` output runs `services` on `web-1`,
+/// configured as `machine`.
+fn write_fleet_machine(flake: &Path, machine: serde_json::Value, services: serde_json::Value) {
     std::fs::create_dir_all(flake).unwrap();
     std::fs::write(
         flake.join("flake.nix"),
@@ -183,9 +193,7 @@ fn write_fleet_services(flake: &Path, services: serde_json::Value) {
     let fleet = serde_json::json!({
         "name": "apply-test",
         "domain": "apply.test",
-        "machines": {
-            NODE: { "targetHost": "127.0.0.1", "capacity": { "cpu": 4000, "memory": 4096 } }
-        },
+        "machines": { NODE: machine },
         "services": services,
     });
     std::fs::write(flake.join("fleet.json"), fleet.to_string()).unwrap();
@@ -1411,4 +1419,117 @@ async fn static_secrets_are_set_scoped_and_pushed_to_the_assigned_agent() {
             break;
         }
     }
+}
+
+/// Sidecars reach the agent with their service, and each service asking
+/// for device instances gets its own: listed in its spec, kept from the
+/// others, and shown in `status`. A request no machine can meet is refused
+/// at apply.
+#[tokio::test]
+async fn sidecars_and_device_instances_reach_the_assigned_agent() {
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let flake = dir.path().join("fleet");
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let identity = join_agent(&server, dir.path(), &dir.path().join("agent")).await;
+    let mut agent = connect_agent(&server, dir.path(), identity).await;
+
+    let machine = serde_json::json!({
+        "targetHost": "127.0.0.1",
+        "capacity": { "cpu": 4000, "memory": 4096 },
+        "devices": {
+            "gpu": {
+                "instances": ["/dev/nvidia0", "/dev/nvidia1"],
+                "shared": ["/dev/nvidiactl"]
+            }
+        }
+    });
+    let service = |command: &str, gpus: u64| {
+        serde_json::json!({
+            "command": command,
+            "resources": {
+                "cpu": { "request": 100 },
+                "memory": { "request": 64 },
+                "extended": { "gpu": gpus }
+            },
+            "scheduling": {
+                "replicas": 1,
+                "update": { "minHealthyTime": 0, "healthyDeadline": 30 }
+            }
+        })
+    };
+    let mut web = service("/bin/web", 1);
+    web["sidecars"] = serde_json::json!([{
+        "name": "log-shipper",
+        "command": "/bin/ship --to collector",
+        "environment": { "TARGET": "collector" }
+    }]);
+    write_fleet_machine(
+        &flake,
+        machine.clone(),
+        serde_json::json!({ "web": web, "infer": service("/bin/infer", 1) }),
+    );
+    commit(&flake);
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+
+    let (spec, _) = agent.expect_command("/bin/web").await;
+    assert_eq!(spec.sidecars.len(), 1);
+    assert_eq!(spec.sidecars[0].name, "log-shipper");
+    assert_eq!(spec.sidecars[0].command, "/bin/ship --to collector");
+    assert_eq!(spec.sidecars[0].environment["TARGET"], "collector");
+    assert_eq!(spec.devices.len(), 1);
+    let held = &spec.devices[0];
+    assert_eq!(held.resource, "gpu");
+    assert_eq!(held.instances.len(), 1);
+    assert_eq!(held.shared, ["/dev/nvidiactl"]);
+    // The other instance is infer's, and web is kept from it.
+    let other = if held.instances[0] == "/dev/nvidia0" {
+        "/dev/nvidia1"
+    } else {
+        "/dev/nvidia0"
+    };
+    assert_eq!(spec.withheld_devices, [other]);
+
+    // `status` shows which instance each service holds.
+    let mut devices = std::collections::BTreeMap::new();
+    for _ in 0..100 {
+        let status = admin.status(StatusRequest {}).await.unwrap().into_inner();
+        devices = status
+            .services
+            .iter()
+            .flat_map(|s| {
+                s.instances
+                    .iter()
+                    .map(move |i| (s.name.clone(), i.devices.clone()))
+            })
+            .filter(|(_, d)| !d.is_empty())
+            .map(|(name, d)| (name, d[0].instances.clone()))
+            .collect();
+        if devices.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(devices["web"], held.instances);
+    assert_eq!(devices["infer"], [other]);
+
+    // More instances than any machine declares is refused at apply.
+    write_fleet_machine(
+        &flake,
+        machine,
+        serde_json::json!({ "web": service("/bin/web", 3) }),
+    );
+    commit_again(&flake);
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplyFailed, "{messages:?}");
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("requests 3 'gpu' devices, but no machine declares more than 2")),
+        "{messages:?}"
+    );
 }
