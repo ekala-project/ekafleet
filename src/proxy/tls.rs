@@ -66,6 +66,17 @@ fn certified_key(route: &str, cert: &[u8], key: &[u8]) -> Result<CertifiedKey, I
     Ok(certified)
 }
 
+/// A digest of a certificate chain and key, which changes when either does.
+fn digest(cert: &[u8], key: &[u8]) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(cert);
+    digest.update(key);
+    digest.finish().as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The gid of `name`, if the group exists.
 pub fn group_id(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
@@ -130,13 +141,7 @@ impl CertDir {
         self.prepare_dir().await?;
         let cert_path = self.dir.join(format!("{route}.crt"));
         let key_path = self.dir.join(format!("{route}.key"));
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-        digest.update(cert);
-        digest.update(&key);
-        let digest: String = digest.finish().as_ref()[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let digest = digest(cert, &key);
         if tokio::fs::read(&cert_path).await.is_ok_and(|c| c == cert)
             && tokio::fs::read(&key_path)
                 .await
@@ -153,6 +158,22 @@ impl CertDir {
             .await
             .map_err(Self::io(&cert_path))?;
         Ok(digest)
+    }
+
+    /// The digest of `route`'s installed certificate and key, if both
+    /// are there and still belong together: what a route keeps serving
+    /// while a replacement pair is incomplete.
+    pub async fn installed(&self, route: &str) -> Option<String> {
+        let cert = tokio::fs::read(self.dir.join(format!("{route}.crt")))
+            .await
+            .ok()?;
+        let key = Zeroizing::new(
+            tokio::fs::read(self.dir.join(format!("{route}.key")))
+                .await
+                .ok()?,
+        );
+        certified_key(route, &cert, &key).ok()?;
+        Some(digest(&cert, &key))
     }
 
     /// Delete the files of routes not in `keep`.
@@ -286,5 +307,43 @@ impl IngressTls {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(host: &str) -> (Vec<u8>, Zeroizing<Vec<u8>>) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![host.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (
+            cert.pem().into_bytes(),
+            Zeroizing::new(key.serialize_pem().into_bytes()),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_replacement_leaves_the_installed_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let certs = CertDir::new(dir.path(), None);
+        assert_eq!(certs.installed("site").await, None);
+
+        let (cert, key) = pair("www.example.test");
+        let digest = certs.write("site", &cert, key.clone()).await.unwrap();
+        assert_eq!(certs.installed("site").await.as_deref(), Some(&*digest));
+
+        // The renewed certificate arrives before its key.
+        let (renewed, renewed_key) = pair("www.example.test");
+        let err = certs.write("site", &renewed, key).await.unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(certs.installed("site").await.as_deref(), Some(&*digest));
+
+        let new_digest = certs.write("site", &renewed, renewed_key).await.unwrap();
+        assert_ne!(new_digest, digest);
+        assert_eq!(certs.installed("site").await.as_deref(), Some(&*new_digest));
     }
 }
