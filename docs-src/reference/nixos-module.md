@@ -2,6 +2,10 @@
 
 ekafleet provides a NixOS module at `nix/module.nix` for declarative deployment on EkaOS and NixOS machines.
 
+[NixOS Module Options](generated/nixos-options.md) lists every option with its
+type, default and description, generated from the module itself; the tables
+below cover the common ones.
+
 The module always deploys the **process-isolated topology**: security-sensitive subsystems (CA signer, proxy) run as separate systemd services with maximum hardening. There is no toggle for monolithic mode — the NixOS module is the production deployment path.
 
 ## Server Node

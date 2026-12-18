@@ -43,6 +43,7 @@ in
       package = lib.mkOption {
         type = lib.types.package;
         default = pkgs.ekaos-fleet;
+        defaultText = lib.literalExpression "pkgs.ekaos-fleet";
         description = "The ekafleet package to use.";
       };
 
@@ -284,6 +285,7 @@ in
       package = lib.mkOption {
         type = lib.types.package;
         default = pkgs.ekaos-fleet;
+        defaultText = lib.literalExpression "pkgs.ekaos-fleet";
         description = "The ekafleet package to use.";
       };
 

@@ -2,6 +2,10 @@
 
 Complete reference for the `fleet.nix` configuration schema.
 
+[Fleet Configuration Options](generated/fleet-options.md) lists every option
+of the typed schema (`nix/lib/fleet-module.nix`) with its type and default,
+generated from the module itself.
+
 ## Top Level
 
 ```nix
