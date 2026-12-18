@@ -75,8 +75,9 @@ enum Command {
 
     /// Standalone service mesh proxy daemon (process-isolated, unprivileged)
     Proxy {
-        /// HTTP listen address for proxied traffic
-        #[arg(long, default_value = "0.0.0.0:8080")]
+        /// HTTP listen address for proxied traffic (TCP routes listen on
+        /// its address too). The default `[::]` accepts IPv4 and IPv6.
+        #[arg(long, default_value = "[::]:8080")]
         listen: String,
 
         /// SPIFFE trust domain for mTLS authorization

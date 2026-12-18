@@ -344,6 +344,21 @@ mod tests {
             .mark_unhealthy("site", other.parse().unwrap())
             .await;
         assert_eq!(options.pick(&upstream, client).await.unwrap().1, mine);
+
+        // An IPv4 client seen through a dual-stack socket is the same
+        // client, and one IPv6 /64 is one client.
+        assert_eq!(
+            options
+                .pick(&upstream, ip("::ffff:192.0.2.7"))
+                .await
+                .unwrap()
+                .1,
+            mine
+        );
+        let (_, v6) = options.pick(&upstream, ip("2001:db8::1")).await.unwrap();
+        for host in ["2001:db8::2", "2001:db8::ffff:1"] {
+            assert_eq!(options.pick(&upstream, ip(host)).await.unwrap().1, v6);
+        }
     }
 
     #[tokio::test]

@@ -472,6 +472,49 @@ mod tests {
         shutdown.cancel();
     }
 
+    #[tokio::test]
+    async fn the_wildcard_listener_is_dual_stack() {
+        // A backend that answers with the X-Forwarded-For it saw.
+        let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let ingress = Ingress::default();
+        RoutesFile {
+            routes: vec![http_route("site", "*", "/", vec![backend])],
+            client_ca: String::new(),
+        }
+        .apply(None, &ingress)
+        .await;
+        let listener = crate::proxy::listener::bind("[::]:0".parse().unwrap()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ipv6 = listener.local_addr().unwrap().is_ipv6();
+        let authorizer = SpiffeAuthorizer::new("fleet.test");
+        tokio::spawn(ProxyListener::for_ingress(&ingress, authorizer).serve(listener));
+
+        let client = reqwest::Client::new();
+        let forwarded_for = |url: String| {
+            let client = client.clone();
+            async move { client.get(url).send().await.unwrap().text().await.unwrap() }
+        };
+        // IPv4 clients reach the IPv6 wildcard socket and are seen as IPv4,
+        // not as `::ffff:127.0.0.1`.
+        assert_eq!(
+            forwarded_for(format!("http://127.0.0.1:{port}/")).await,
+            "127.0.0.1"
+        );
+        if ipv6 {
+            assert_eq!(forwarded_for(format!("http://[::1]:{port}/")).await, "::1");
+        }
+    }
+
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()

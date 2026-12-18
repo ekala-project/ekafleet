@@ -133,7 +133,7 @@ ekafleet proxy [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--listen` | `0.0.0.0:8080` | HTTP listen address for proxied traffic |
+| `--listen` | `[::]:8080` | HTTP listen address for proxied traffic; `[::]` accepts IPv4 and IPv6 (IPv4 only on hosts without IPv6) |
 | `--trust-domain` | `fleet.internal` | SPIFFE trust domain for mTLS authorization |
 | `--data-dir` | `/var/lib/ekafleet` | Data directory (for SVID material) |
 | `--routes-file` | `/run/ekafleet/ingress-routes.json` | Ingress routes written by the agent; polled for changes |

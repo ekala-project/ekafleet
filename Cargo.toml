@@ -79,6 +79,7 @@ regex = "1"
 
 # System
 libc = "0.2"
+socket2 = "0.6"
 
 # OCI image layer unpacking
 flate2 = "1"

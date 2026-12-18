@@ -98,7 +98,7 @@ than 24 hours needs a new token.
 | `dataDir` | path | `/var/lib/ekafleet` | Data directory for persistent state |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caCert` | path or null | `null` | CA certificate PEM for TLS verification |
-| `proxyListen` | string | `0.0.0.0:8080` | Ingress proxy listen address |
+| `proxyListen` | string | `[::]:8080` | Ingress proxy listen address (dual-stack) |
 | `proxyOpenFirewall` | bool | `false` | Open the ingress proxy's port in the firewall (for nodes serving `ingress` routes) |
 | `mesh.advertiseAddr` | list of strings (or string) | `[ ]` | Underlay addresses peers reach the mesh port on, in preference order; one per family on dual-stack nodes. Empty: the address on the route to the server |
 | `mesh.trustInterface` | bool | `true` | Trust `wg-fleet` in the firewall, so nodes reach each other's service ports over the mesh |

@@ -102,7 +102,7 @@ backend replica (over the WireGuard mesh)
 
 - **Backends:** a route's backends are the replicas serving its service, in the same sense as DNS (running and not unhealthy). They are addressed by their node's mesh address and the port's number, or, for a service in a namespace other than `default`, by the replica's namespace address (routed to its node over the mesh, see [namespace networks](mesh.md#namespace-networks)). A replica that stops serving leaves the pool within seconds.
 - **Network reachability:** the service has to listen on its node's mesh address, its namespace address, or `0.0.0.0`. The NixOS module trusts the `wg-fleet` interface by default (`services.ekafleet.agent.mesh.trustInterface`), so the proxy can reach it.
-- **Opening the ingress ports:** the proxy listens on `services.ekafleet.agent.proxyListen` (default `0.0.0.0:8080`) and, when set, `proxyTlsListen` (e.g. `0.0.0.0:443`). On ingress nodes, set `services.ekafleet.agent.proxyOpenFirewall = true` to open both.
+- **Opening the ingress ports:** the proxy listens on `services.ekafleet.agent.proxyListen` (default `[::]:8080`) and, when set, `proxyTlsListen` (e.g. `[::]:443`). The `[::]` wildcard is dual-stack: IPv4 and IPv6 clients reach the same listener (HTTP, TLS, and `tcpPort` routes), and IPv4 clients keep their IPv4 address in `X-Forwarded-For`, rate limits, and affinity. On hosts without IPv6 it falls back to `0.0.0.0`. On ingress nodes, set `services.ekafleet.agent.proxyOpenFirewall = true` to open both.
 - **Network policy:** nodes serving a route count as callers of its services (split ones included) for [network policy](network-policy.md).
 - **Missing or invalid file:** a missing routes file means no routes. An invalid one keeps the previous routes.
 

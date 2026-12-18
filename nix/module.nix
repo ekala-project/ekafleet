@@ -328,14 +328,18 @@ in
 
       proxyListen = lib.mkOption {
         type = lib.types.str;
-        default = "0.0.0.0:8080";
-        description = "Listen address of the ingress proxy.";
+        default = "[::]:8080";
+        description = ''
+          Listen address of the ingress proxy (plain HTTP; TCP routes listen
+          on its address too). `[::]` accepts IPv4 and IPv6 clients, falling
+          back to IPv4 on hosts without IPv6.
+        '';
       };
 
       proxyTlsListen = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "0.0.0.0:443";
+        example = "[::]:443";
         description = ''
           HTTPS listen address of the ingress proxy, for routes with `tls`.
           When set, plain-HTTP requests for those routes are redirected
