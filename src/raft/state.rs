@@ -36,6 +36,8 @@ pub struct FleetStateMachine {
     /// The ACL tokens as of the latest write, readable without awaiting
     /// (the gRPC interceptor authenticates synchronously).
     acl: AclView,
+    /// The revocation state as of the latest write, likewise.
+    revocations: super::revocation::RevocationView,
 }
 
 /// ACL token digest → entry; see [`crate::server::rbac::TokenStore`].
@@ -77,6 +79,7 @@ pub struct FlakeWatch {
 pub(super) struct StateWrite<'a> {
     guard: RwLockWriteGuard<'a, StateMachineInner>,
     acl: &'a AclView,
+    revocations: &'a super::revocation::RevocationView,
 }
 
 impl std::ops::Deref for StateWrite<'_> {
@@ -98,23 +101,25 @@ impl Drop for StateWrite<'_> {
         if **view != self.guard.acl_tokens {
             *view = Arc::new(self.guard.acl_tokens.clone());
         }
+        drop(view);
+        super::revocation::refresh(self.revocations, &self.guard);
     }
 }
 
 /// One proposer's exclusive turn: read state, then commit. `commit` takes
 /// `&mut self`, so the borrow checker rejects holding a read guard across
 /// it (applying needs the write lock).
-struct Turn<'a> {
+pub(super) struct Turn<'a> {
     machine: &'a FleetStateMachine,
     _turn: MutexGuard<'a, ()>,
 }
 
 impl Turn<'_> {
-    async fn read(&self) -> RwLockReadGuard<'_, StateMachineInner> {
+    pub(super) async fn read(&self) -> RwLockReadGuard<'_, StateMachineInner> {
         self.machine.inner.read().await
     }
 
-    async fn commit(&mut self, command: Command) -> Result<u64, RaftError> {
+    pub(super) async fn commit(&mut self, command: Command) -> Result<u64, RaftError> {
         self.machine.commit(command).await
     }
 }
@@ -152,7 +157,7 @@ pub(super) struct StateMachineInner {
     kv: HashMap<String, Vec<u8>>,
     /// Cloud-provisioned machine instances tracked across the fleet.
     #[serde(default)]
-    cloud_instances: HashMap<String, TrackedCloudInstance>,
+    pub(super) cloud_instances: HashMap<String, TrackedCloudInstance>,
     /// Per-namespace IP allocations: namespace → (holder → assigned IP),
     /// where the holder is one replica (see [`namespace_ip_holder`]).
     /// Server-assigned so IPs are unique within a namespace across all nodes.
@@ -169,7 +174,7 @@ pub(super) struct StateMachineInner {
     /// Applied fleet configurations, oldest first; the last one is what the
     /// server reconciles toward. At most [`MAX_CONFIG_REVISIONS`].
     #[serde(default)]
-    config_revisions: Vec<ConfigRevision>,
+    pub(super) config_revisions: Vec<ConfigRevision>,
     /// Last applied log index
     pub(super) last_applied: u64,
     /// Consensus position of `last_applied` (absent before consensus).
@@ -183,7 +188,7 @@ pub(super) struct StateMachineInner {
     acl_tokens: AclTokens,
     /// Join tokens, by digest.
     #[serde(default)]
-    join_tokens: BTreeMap<String, JoinTokenRecord>,
+    pub(super) join_tokens: BTreeMap<String, JoinTokenRecord>,
     /// The flake being watched, if any.
     #[serde(default)]
     flake_watch: Option<FlakeWatch>,
@@ -196,6 +201,18 @@ pub(super) struct StateMachineInner {
     /// recorded, one more with each rotation.
     #[serde(default)]
     fleet_key_version: u64,
+    /// Unexpired X.509-SVIDs issued and not revoked, by serial (hex).
+    #[serde(default)]
+    pub(super) issued_svids: BTreeMap<String, super::revocation::IssuedSvid>,
+    /// Revoked X.509-SVIDs until they expire, by serial (hex).
+    #[serde(default)]
+    pub(super) revoked_svids: BTreeMap<String, super::revocation::RevokedSvid>,
+    /// Revoked nodes, until they re-join.
+    #[serde(default)]
+    pub(super) revoked_nodes: BTreeMap<String, super::revocation::RevokedNode>,
+    /// The latest CRL of each unexpired intermediate, by issuer key.
+    #[serde(default)]
+    pub(super) crls: BTreeMap<String, super::revocation::PublishedCrl>,
 }
 
 /// A transit encryption key: its namespace and every version, oldest
@@ -517,6 +534,26 @@ pub enum Command {
     },
     /// Drop join tokens and ACL tokens expired when proposed.
     ExpireTokens,
+    /// Record an issued X.509-SVID. Born revoked when its node is revoked,
+    /// unless it is the node's own SVID issued against the join token with
+    /// digest `rejoin`, which lifts the node's revocation.
+    RecordSvid {
+        record: super::revocation::SvidRecord,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rejoin: Option<String>,
+    },
+    /// Revoke every unexpired SVID issued to or through `node`, refuse it
+    /// any more until it re-joins, and drop its join tokens.
+    RevokeNode {
+        node: String,
+        reason: String,
+        revoked_by: String,
+    },
+    /// CRLs signed by `server_id`'s intermediates.
+    PublishCrls {
+        server_id: String,
+        crls: Vec<crate::ca::crl::SignedCrl>,
+    },
 }
 
 /// The WireGuard mesh network, `10.100.0.0/16`.
@@ -550,6 +587,7 @@ impl FleetStateMachine {
             raft: Default::default(),
             propose: Default::default(),
             acl: Default::default(),
+            revocations: super::revocation::new_view(),
         }
     }
 
@@ -562,6 +600,7 @@ impl FleetStateMachine {
             raft: Default::default(),
             propose: Default::default(),
             acl: Default::default(),
+            revocations: super::revocation::new_view(),
         }
     }
 
@@ -638,6 +677,7 @@ impl FleetStateMachine {
         StateWrite {
             guard: self.inner.write().await,
             acl: &self.acl,
+            revocations: &self.revocations,
         }
     }
 
@@ -646,7 +686,11 @@ impl FleetStateMachine {
         self.acl.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    async fn turn(&self) -> Turn<'_> {
+    pub(super) fn revocation_view(&self) -> &super::revocation::RevocationView {
+        &self.revocations
+    }
+
+    pub(super) async fn turn(&self) -> Turn<'_> {
         Turn {
             machine: self,
             _turn: self.propose.lock().await,
@@ -957,7 +1001,21 @@ impl FleetStateMachine {
                 }
             }
             Command::UntrackCloudInstance { instance_id } => {
-                state.cloud_instances.remove(&instance_id);
+                // A destroyed machine's node must not come back with its
+                // old SVIDs.
+                if let Some(node) = state
+                    .cloud_instances
+                    .remove(&instance_id)
+                    .and_then(|i| i.fleet_node_id)
+                    && !state.revoked_nodes.contains_key(&node)
+                {
+                    state.apply_revoke_node(
+                        &node,
+                        format!("cloud instance {instance_id} was destroyed"),
+                        "system:cloud-actuator".to_string(),
+                        now,
+                    );
+                }
             }
             Command::ApplyConfig {
                 flake_ref,
@@ -971,16 +1029,20 @@ impl FleetStateMachine {
             } => {
                 state.flake_watch = watch;
                 let revision = state.config_revisions.last().map_or(1, |r| r.revision + 1);
+                let previous = state.config_revisions.last().map(|r| r.config_json.clone());
                 state.config_revisions.push(ConfigRevision {
                     revision,
                     flake_ref,
                     config_json,
                     applied_at,
-                    applied_by,
+                    applied_by: applied_by.clone(),
                     rollback_of,
                     closures,
                     images,
                 });
+                if let Some(previous) = previous {
+                    state.revoke_removed_machines(&previous, &applied_by, revision, now);
+                }
                 let excess = state
                     .config_revisions
                     .len()
@@ -1059,6 +1121,20 @@ impl FleetStateMachine {
             Command::ExpireTokens => {
                 state.join_tokens.retain(|_, t| t.expires_at > now);
                 state.acl_tokens.retain(|_, t| !t.expired_at(now));
+                state.prune_revocations(now);
+            }
+            Command::RecordSvid { record, rejoin } => {
+                state.apply_record_svid(record, rejoin, now);
+            }
+            Command::RevokeNode {
+                node,
+                reason,
+                revoked_by,
+            } => {
+                state.apply_revoke_node(&node, reason, revoked_by, now);
+            }
+            Command::PublishCrls { server_id, crls } => {
+                state.apply_publish_crls(server_id, crls, now);
             }
             Command::RestoreState { data } => {
                 match serde_json::from_slice::<StateMachineInner>(&data) {

@@ -1,4 +1,5 @@
 pub mod consensus;
+pub mod revocation;
 pub mod state;
 pub mod storage;
 
