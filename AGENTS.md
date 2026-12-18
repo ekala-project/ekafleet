@@ -59,6 +59,7 @@ validation checks.
 | OCI Signatures | `src/agent/oci/signature.rs` | Cosign/sigstore image signature verification |
 | TLS provider | `src/tls.rs` | X25519MLKEM768 preferred on every link; don't drop it or bypass the shared provider |
 | Token Generation | `src/commands.rs` | 256-bit random via `ring::rand::SystemRandom` |
+| Fleet upgrade | `src/upgrade/`, `src/agent/upgrade.rs`, `src/server/upgrade.rs` | Admin only; hosts switch their profile only to closures signed by the fleet cache key, with the signed NAR hash and the named `bin/ekafleet`; rollback timer armed before the switch |
 
 ## Architecture
 
@@ -122,6 +123,7 @@ src/
 │   ├── raft_rpc.rs      # Raft RPCs between servers over the gRPC mTLS listener
 │   ├── keybundle.rs     # Shared cluster keys, sealed for new servers
 │   ├── fleetkey.rs      # Keeps every server's fleet key current (staged rotation)
+│   ├── upgrade.rs       # `ekafleet upgrade`: plan, per-host gate + rollback, leader handover (Raft KV record)
 │   └── cloud/
 │       ├── mod.rs       # Cloud provider registry
 │       ├── actuator.rs  # Scaling actuator (provision/destroy VMs)
@@ -152,6 +154,7 @@ src/
 │   ├── logs.rs          # Journal log streaming
 │   ├── storage.rs       # Persistent volume provisioning
 │   ├── migrate.rs       # Volume data migration (tar stream over the mesh, node-SVID mTLS)
+│   ├── upgrade.rs       # Fetches an upgrade closure, switches the profile, restarts units, confirms
 │   └── oci/
 │       ├── mod.rs       # OCI container lifecycle (pull, unpack, run via nspawn)
 │       ├── registry.rs  # OCI registry client with TLS + custom CA bundle
@@ -226,6 +229,8 @@ src/
 │   ├── consensus.rs     # openraft consensus over the encrypted storage
 │   ├── state.rs         # FleetStateMachine (deployments, secrets, DNS, KV, cloud instances, namespace IPs)
 │   └── storage.rs       # Encrypted log + snapshot persistence (AES-256-GCM)
+├── upgrade/
+│   └── mod.rs           # Running binary, /nix/var/nix/profiles/ekafleet generations, rollback guard
 └── spiffe/
     ├── mod.rs           # SPIFFE module
     ├── workload_api.rs  # Workload API manager (SVID store, trust bundles)
@@ -257,7 +262,8 @@ tests/
 ├── workflow_apply.rs    # Apply/rollback/closures through the production server
 ├── workflow_join.rs     # Join-token bootstrap, node identity
 ├── workflow_state.rs    # Durable state across restarts
-└── workflow_ha.rs       # 3-server failover
+├── workflow_ha.rs       # 3-server failover
+└── workflow_upgrade.rs  # `ekafleet upgrade` plan, RBAC, gate and halt through the production server
 ```
 
 ## gRPC / Proto
@@ -269,7 +275,7 @@ tests/
 - Auth: `Bearer <token>` in `authorization` header, or mTLS with SPIFFE SVID (SPIFFE ID extracted from peer cert SAN, mapped to role: `/server/*`→Admin, `/agent/*`→Agent, `/service/*`→Workload (transit only))
 - RBAC: every handler calls `require_permission()` — see `Permission` enum in `rbac.rs`
 - Proto module carries `#![allow(clippy::result_large_err)]` in `lib.rs`
-- `ServerMessage` has 26 variants: 13 fire-and-forget + 13 correlated commands
+- `ServerMessage` has 28 variants: 13 fire-and-forget + 15 correlated commands
 - `AgentMessage` has 10 variants: 9 reports/requests + `AgentCommandResponse` (with nested result oneof)
 - Request-response pattern: server sends command with `correlation_id`, agent returns
   `AgentCommandResponse` with the same ID. Correlation managed by `FleetState::send_command()`
@@ -280,11 +286,11 @@ tests/
   policy, config, rbac, secrets, CA, seal, supervisor, attestor, OCI, etc.)
 - Integration tests: `tests/cli.rs` (assert_cmd, 40 tests), `tests/server_agent.rs`
   (gRPC workflows with TLS + RBAC, 26 tests) and `tests/workflow_*.rs` (apply, join, state,
-  HA — these boot the production server path)
+  HA, upgrade — these boot the production server path)
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, fleet-upgrade)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths
@@ -318,7 +324,7 @@ Do not commit with attribution lines (no `Co-Authored-By`).
   Do not remove these unless you've verified all items in the module are used.
 - **CLI commands**: `server`, `agent`, `dev`, `plan`, `apply`, `status`, `drift`,
   `rollback`, `flake-watch show/stop/check`, `capacity`, `services`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
-  `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
+  `restore`, `upgrade` (+ `upgrade status`), `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
   `acl token create/list/revoke`, `secret set/list/delete/versions/rollback/leases/revoke`,
   `transit key create/rotate/list/delete`, `transit encrypt/decrypt`, `generation list/switch/diff`,
   `system gc/reboot/rebuild`, `context show/list/set/use/delete`, `token create`, `completions` — all functional.

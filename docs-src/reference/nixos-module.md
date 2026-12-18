@@ -137,6 +137,22 @@ This creates all five systemd services on the same machine.
 | `ekafleet-agent` | root | `ProtectHome`, `PrivateTmp` (needs root for systemd, WireGuard, nftables) |
 | `ekafleet-proxy` | DynamicUser | `CAP_NET_BIND_SERVICE` only, `ProtectSystem=strict`, `NoNewPrivileges` |
 
+### Upgrades and the ekafleet profile
+
+Every unit starts ekafleet through a launcher that runs
+`/nix/var/nix/profiles/ekafleet/bin/ekafleet` once that profile exists, and
+the configured `package` until then. `ekafleet upgrade` switches the profile
+on each host and restarts the units that run from it (see
+[Upgrading ekafleet](../operations/upgrades.md)), so once a host has been
+upgraded, a new `package` takes effect only after an upgrade to it, or after
+the profile is removed.
+
+The module tells the agent which units to restart (`EKAFLEET_UPGRADE_UNITS`):
+`ekafleet-agent` and `ekafleet-proxy`, plus `ekafleet-ca-signer` and
+`ekafleet-server` on a combined node, where it also reports the server's
+`nodeId` (`EKAFLEET_LOCAL_SERVER_ID`) so the upgrade orders the host with the
+servers.
+
 ## Integration with Flakes
 
 ```nix

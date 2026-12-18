@@ -205,6 +205,7 @@ Event types:
 | `deploy.started`, `deploy.succeeded`, `deploy.failed`, `deploy.rolled_back` | Per-service deployments |
 | `drain.started`, `drain.completed` | A node is drained, and later has no instances left |
 | `node.connected`, `node.left` | Agents connect, or are evicted after missing heartbeats |
+| `upgrade.started`, `upgrade.node_upgraded`, `upgrade.node_failed`, `upgrade.succeeded`, `upgrade.failed` | An `ekafleet upgrade` starts, a host passes or fails, the upgrade ends |
 
 Each body is the event (`id`, `type`, `timestamp`, `fleet`, `level`,
 `category`, `service`, `node`, `message`). Headers include
