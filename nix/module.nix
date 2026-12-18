@@ -7,6 +7,24 @@
 
 let
   cfg = config.services.ekafleet;
+
+  # OTLP trace export, the same for every ekafleet unit. The headers and
+  # CA bundle are credentials so the proxy's dynamic user can read them.
+  otlpEnv = lib.optionalAttrs (cfg.otlp.endpoint != null) (
+    {
+      EKAFLEET_OTLP_ENDPOINT = cfg.otlp.endpoint;
+      EKAFLEET_OTLP_PROTOCOL = cfg.otlp.protocol;
+    }
+    // lib.optionalAttrs (cfg.otlp.headersFile != null) {
+      EKAFLEET_OTLP_HEADERS_FILE = "%d/otlp-headers";
+    }
+    // lib.optionalAttrs (cfg.otlp.caCert != null) {
+      EKAFLEET_OTLP_CA_CERT = "%d/otlp-ca-cert";
+    }
+  );
+  otlpCredentials =
+    lib.optional (cfg.otlp.headersFile != null) "otlp-headers:${cfg.otlp.headersFile}"
+    ++ lib.optional (cfg.otlp.caCert != null) "otlp-ca-cert:${cfg.otlp.caCert}";
 in
 {
   imports = [
@@ -468,9 +486,72 @@ in
         };
       };
     };
+
+    otlp = {
+      endpoint = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "http://otel-collector.internal:4317";
+        description = ''
+          OpenTelemetry collector the server, agent and proxy units on this
+          host export their traces to over OTLP. Each unit reports itself as
+          `service.name` `ekafleet-server`, `ekafleet-agent` or
+          `ekafleet-proxy`. The base URL of the collector: for
+          `http/protobuf`, spans are POSTed to `<endpoint>/v1/traces`. Null
+          exports nothing. It lands in the world-readable store, so it may
+          not carry credentials: put those in `headersFile`.
+        '';
+      };
+
+      protocol = lib.mkOption {
+        type = lib.types.enum [
+          "grpc"
+          "http/protobuf"
+        ];
+        default = "grpc";
+        description = "OTLP transport: gRPC (port 4317 by convention) or protobuf over HTTP (4318).";
+      };
+
+      headersFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/keys/otlp-headers";
+        description = ''
+          File of headers sent with every export, typically the collector's
+          credentials: `name=value` pairs, one per line or comma-separated,
+          with values percent-encoded as in `OTEL_EXPORTER_OTLP_HEADERS`.
+          Passed with systemd `LoadCredential`, so it may be readable by
+          root only.
+        '';
+      };
+
+      caCert = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = ''
+          PEM bundle of CA certificates trusted for an `https://` collector,
+          in addition to the system roots. Passed with systemd
+          `LoadCredential`.
+        '';
+      };
+    };
   };
 
   config = lib.mkMerge [
+    {
+      assertions = [
+        {
+          assertion = cfg.otlp.endpoint != null || (cfg.otlp.headersFile == null && cfg.otlp.caCert == null);
+          message = "services.ekafleet.otlp.headersFile and caCert require services.ekafleet.otlp.endpoint.";
+        }
+        {
+          assertion =
+            cfg.otlp.endpoint == null || builtins.match "[^:/]+://[^/?#]*@.*" cfg.otlp.endpoint == null;
+          message = "services.ekafleet.otlp.endpoint may not contain credentials (it is world-readable); use services.ekafleet.otlp.headersFile.";
+        }
+      ];
+    }
+
     # ── Server-side: ca-signer + server ──────────────────────────────
     #
     # Two static users with disjoint state:
@@ -635,7 +716,8 @@ in
                 cfg.server.flakeWebhookSecretFile != null
               ) "flake-webhook-secret:${cfg.server.flakeWebhookSecretFile}"
               ++ sealCredentials
-              ++ keyBundleCredentials;
+              ++ keyBundleCredentials
+              ++ otlpCredentials;
               ExecStartPre = lib.mkIf hasKeyBundle (importKeys "server" cfg.server.dataDir);
             };
 
@@ -663,7 +745,8 @@ in
             EKAFLEET_NIX_OPTIONS = lib.concatStringsSep ";" (
               lib.mapAttrsToList (name: value: "${name}=${value}") cfg.server.nixOptions
             );
-          };
+          }
+          // otlpEnv;
         };
       }
     ))
@@ -778,6 +861,7 @@ in
             RuntimeDirectoryPreserve = "yes";
             # Nix's caches.
             CacheDirectory = "ekafleet-agent";
+            LoadCredential = otlpCredentials;
           };
 
         environment = {
@@ -787,7 +871,8 @@ in
         }
         // lib.optionalAttrs (cfg.agent.keepGenerationsDays != null) {
           EKAFLEET_KEEP_GENERATIONS_DAYS = toString cfg.agent.keepGenerationsDays;
-        };
+        }
+        // otlpEnv;
       };
 
       systemd.services.ekafleet-proxy = {
@@ -820,9 +905,13 @@ in
           PrivateDevices = true;
           RestrictNamespaces = true;
           RestrictRealtime = true;
+          LoadCredential = otlpCredentials;
         };
 
-        environment.RUST_LOG = "info";
+        environment = {
+          RUST_LOG = "info";
+        }
+        // otlpEnv;
       };
     })
 
