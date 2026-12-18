@@ -33,6 +33,8 @@ pub struct ReconcilePlan {
     pub policy_blocked: Vec<PolicyBlock>,
     /// Blue-green services between versions: their ops place green only.
     pub blue_green: HashMap<String, super::bluegreen::Stage>,
+    /// Instances the scheduler could not place, with why.
+    pub unplaced: Vec<scheduler::BlockedPlacement>,
 }
 
 /// A service that was blocked from deployment by a policy rule.
@@ -497,6 +499,7 @@ pub async fn compute_plan(
         has_changes,
         policy_blocked,
         blue_green,
+        unplaced: placement_plan.blocked,
     }
 }
 
@@ -2837,6 +2840,7 @@ mod tests {
             has_changes: true,
             policy_blocked: vec![],
             blue_green: HashMap::new(),
+            unplaced: vec![],
         }
     }
 
