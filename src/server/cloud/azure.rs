@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::attestation::cloud::CloudBinding;
 use crate::config::CloudProviderConfig;
 use crate::server::scaling::{CloudProvider, CreateMachineRequest, MachineInstance, MachineState};
 
@@ -29,6 +30,34 @@ impl AzureCloudProvider {
             .as_secs()
     }
 
+    /// The `vmId` of VM `vm_name`: what its attested data calls it.
+    async fn vm_id(&self, vm_name: &str) -> Result<String, anyhow::Error> {
+        let output = tokio::process::Command::new("az")
+            .args([
+                "vm",
+                "show",
+                "--resource-group",
+                &self.resource_group,
+                "--name",
+                vm_name,
+                "--query",
+                "vmId",
+                "--output",
+                "tsv",
+            ])
+            .output()
+            .await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!("az vm show failed: {stderr}"));
+        }
+        let vm_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if vm_id.is_empty() {
+            return Err(anyhow::anyhow!("az vm show printed no vmId"));
+        }
+        Ok(vm_id)
+    }
+
     /// Generate a unique VM name from fleet/pool context.
     fn vm_name(fleet_name: &str, pool: &str) -> String {
         let suffix: u32 = rand_u32();
@@ -42,6 +71,13 @@ fn rand_u32() -> u32 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos()
+}
+
+/// The subscription in a `/subscriptions/<id>/resourceGroups/...` id.
+fn subscription_of(resource_id: &str) -> Option<String> {
+    let mut parts = resource_id.split('/');
+    parts.find(|p| p.eq_ignore_ascii_case("subscriptions"))?;
+    parts.next().filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 impl CloudProvider for AzureCloudProvider {
@@ -142,6 +178,22 @@ impl CloudProvider for AzureCloudProvider {
         let instance_id = json["id"].as_str().unwrap_or(&vm_name).to_string();
         let private_ip = json["privateIpAddress"].as_str().map(|s| s.to_string());
         let public_ip = json["publicIpAddress"].as_str().map(|s| s.to_string());
+        // Attested data names the VM by its vmId, which `vm create` does
+        // not print.
+        let identity = match self.vm_id(&vm_name).await {
+            Ok(vm_id) => Some(CloudBinding {
+                provider: crate::attestation::cloud::CloudProvider::Azure,
+                instance_id: Some(vm_id),
+                account: json["id"].as_str().and_then(subscription_of),
+                region: None,
+                zone: None,
+                launched_after: None,
+            }),
+            Err(e) => {
+                tracing::warn!(vm_name = %vm_name, error = %e, "Cannot read the new VM's vmId");
+                None
+            }
+        };
 
         tracing::info!(
             vm_name = %vm_name,
@@ -150,6 +202,7 @@ impl CloudProvider for AzureCloudProvider {
         );
 
         Ok(MachineInstance {
+            identity,
             instance_id,
             provider: "azure".to_string(),
             state: MachineState::Running,
@@ -247,6 +300,7 @@ impl CloudProvider for AzureCloudProvider {
         }
 
         Ok(Some(MachineInstance {
+            identity: None,
             instance_id: json["id"].as_str().unwrap_or(instance_id).to_string(),
             provider: "azure".to_string(),
             state,
@@ -297,6 +351,7 @@ impl CloudProvider for AzureCloudProvider {
                 };
 
                 machines.push(MachineInstance {
+                    identity: None,
                     instance_id: vm["id"].as_str().unwrap_or("").to_string(),
                     provider: "azure".to_string(),
                     state,
@@ -310,5 +365,22 @@ impl CloudProvider for AzureCloudProvider {
         }
 
         Ok(machines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_ids_name_their_subscription() {
+        assert_eq!(
+            subscription_of(
+                "/subscriptions/8d9a-11/resourceGroups/ekafleet/providers/Microsoft.Compute/virtualMachines/vm1"
+            )
+            .as_deref(),
+            Some("8d9a-11")
+        );
+        assert_eq!(subscription_of("vm1"), None);
     }
 }

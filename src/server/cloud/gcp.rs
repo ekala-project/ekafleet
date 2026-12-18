@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::attestation::cloud::CloudBinding;
 use crate::config::CloudProviderConfig;
 use crate::server::scaling::{CloudProvider, CreateMachineRequest, MachineInstance, MachineState};
 
@@ -47,6 +48,26 @@ impl GcpCloudProvider {
             suffix
         )
     }
+}
+
+/// An instance's numeric id (`gcloud` prints it as a string).
+fn instance_numeric_id(instance: &serde_json::Value) -> Option<String> {
+    match &instance["id"] {
+        serde_json::Value::String(id) if !id.is_empty() => Some(id.clone()),
+        serde_json::Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// The project and zone in an instance's
+/// `.../projects/<project>/zones/<zone>/instances/<name>` selfLink.
+fn placement(instance: &serde_json::Value) -> Option<(String, String)> {
+    let link = instance["selfLink"].as_str()?;
+    let mut parts = link.split('/').skip_while(|p| *p != "projects").skip(1);
+    let project = parts.next().filter(|p| !p.is_empty())?;
+    (parts.next()? == "zones").then_some(())?;
+    let zone = parts.next().filter(|z| !z.is_empty())?;
+    Some((project.to_string(), zone.to_string()))
 }
 
 impl CloudProvider for GcpCloudProvider {
@@ -158,6 +179,19 @@ impl CloudProvider for GcpCloudProvider {
             .and_then(|ac| ac["natIP"].as_str())
             .map(|s| s.to_string());
 
+        // The identity token names the numeric id, not the name.
+        // The project and zone as the instance's selfLink names them.
+        let (project, zone) =
+            placement(instance).unwrap_or_else(|| (self.project.clone(), zone.to_string()));
+        let identity = instance_numeric_id(instance).map(|id| CloudBinding {
+            provider: crate::attestation::cloud::CloudProvider::Gcp,
+            instance_id: Some(id),
+            account: Some(project),
+            region: None,
+            zone: Some(zone),
+            launched_after: None,
+        });
+
         tracing::info!(
             instance_name = %instance_name,
             private_ip = ?private_ip,
@@ -165,6 +199,7 @@ impl CloudProvider for GcpCloudProvider {
         );
 
         Ok(MachineInstance {
+            identity,
             instance_id: instance_name,
             provider: "gcp".to_string(),
             state: MachineState::Pending,
@@ -276,6 +311,7 @@ impl CloudProvider for GcpCloudProvider {
             .map(|s| s.to_string());
 
         Ok(Some(MachineInstance {
+            identity: None,
             instance_id: json["name"].as_str().unwrap_or(instance_id).to_string(),
             provider: "gcp".to_string(),
             state,
@@ -340,6 +376,7 @@ impl CloudProvider for GcpCloudProvider {
                     .map(|s| s.to_string());
 
                 machines.push(MachineInstance {
+                    identity: None,
                     instance_id: instance["name"].as_str().unwrap_or("").to_string(),
                     provider: "gcp".to_string(),
                     state: MachineState::Running,
@@ -353,5 +390,32 @@ impl CloudProvider for GcpCloudProvider {
         }
 
         Ok(machines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn created_instances_name_their_id_project_and_zone() {
+        let instance = serde_json::json!({
+            "id": "6432781931234567890",
+            "selfLink": "https://www.googleapis.com/compute/v1/projects/my-project/zones/europe-west1-b/instances/fleet-workers-1"
+        });
+        assert_eq!(
+            instance_numeric_id(&instance).as_deref(),
+            Some("6432781931234567890")
+        );
+        assert_eq!(
+            placement(&instance),
+            Some(("my-project".into(), "europe-west1-b".into()))
+        );
+        assert_eq!(
+            instance_numeric_id(&serde_json::json!({"id": 42})).as_deref(),
+            Some("42")
+        );
+        assert_eq!(instance_numeric_id(&serde_json::json!({})), None);
+        assert_eq!(placement(&serde_json::json!({"selfLink": "x"})), None);
     }
 }
