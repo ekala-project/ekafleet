@@ -1885,73 +1885,51 @@ impl FleetControl for FleetControlService {
         request: Request<PromoteRequest>,
     ) -> Result<Response<PromoteResponse>, Status> {
         require_permission(&request, Permission::Deploy)?;
-        self.require_service_access(&request, &request.get_ref().service_name)
-            .await?;
+        let service = request.get_ref().service_name.clone();
+        self.require_service_access(&request, &service).await?;
+        tracing::info!(service = %service, "Promote deployment requested");
+
+        let result = match self.service_config(&service).await {
+            Some(cfg) => {
+                let events = Some(&self.event_store);
+                match super::bluegreen::promote(
+                    &self.raft_state,
+                    &self.state,
+                    events,
+                    &service,
+                    &cfg,
+                )
+                .await
+                {
+                    Some(result) => result,
+                    None => super::rollout::promote(
+                        &self.raft_state,
+                        &self.state,
+                        events,
+                        &service,
+                        &cfg,
+                    )
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(format!("'{service}' has no deployment awaiting promotion"))
+                    }),
+                }
+            }
+            None => Err(format!("'{service}' is not in the applied configuration")),
+        };
+        let (success, message, outcome) = match result {
+            Ok(message) => (true, message, super::audit::AuditOutcome::Success),
+            Err(message) => (false, message, super::audit::AuditOutcome::Failed),
+        };
         self.audit(
             &request,
             super::audit::AuditAction::Apply,
-            &request.get_ref().service_name,
-            "promote deployment",
-            super::audit::AuditOutcome::Success,
+            &service,
+            &format!("promote deployment: {message}"),
+            outcome,
         )
         .await;
-        let req = request.into_inner();
-        tracing::info!(service = %req.service_name, "Promote deployment requested");
-
-        if let Some(cfg) = self.service_config(&req.service_name).await
-            && let Some(result) = super::bluegreen::promote(
-                &self.raft_state,
-                &self.state,
-                Some(&self.event_store),
-                &req.service_name,
-                &cfg,
-            )
-            .await
-        {
-            let (success, message) = match result {
-                Ok(message) => (true, message),
-                Err(message) => (false, message),
-            };
-            return Ok(Response::new(PromoteResponse { success, message }));
-        }
-
-        let pending = match self.state.pending_canaries().take(&req.service_name).await {
-            Some(p) => p,
-            None => {
-                return Ok(Response::new(PromoteResponse {
-                    success: false,
-                    message: format!(
-                        "No canary deployment awaiting promotion for '{}'",
-                        req.service_name
-                    ),
-                }));
-            }
-        };
-
-        match crate::server::deployer::promote_canary(
-            &self.state,
-            &pending,
-            Some(&self.event_store),
-        )
-        .await
-        {
-            Ok(()) => Ok(Response::new(PromoteResponse {
-                success: true,
-                message: format!(
-                    "Canary deployment for '{}' promoted to full rollout",
-                    req.service_name
-                ),
-            })),
-            Err(e) => {
-                // Re-register the pending canary so the operator can retry or
-                // fail it, rather than silently losing the deployment.
-                self.state.pending_canaries().insert(pending).await;
-                Ok(Response::new(PromoteResponse {
-                    success: false,
-                    message: format!("Promotion of '{}' failed: {e}", req.service_name),
-                }))
-            }
-        }
+        Ok(Response::new(PromoteResponse { success, message }))
     }
 
     async fn fail_deployment(
@@ -1959,56 +1937,36 @@ impl FleetControl for FleetControlService {
         request: Request<FailDeploymentRequest>,
     ) -> Result<Response<FailDeploymentResponse>, Status> {
         require_permission(&request, Permission::Deploy)?;
-        self.require_service_access(&request, &request.get_ref().service_name)
-            .await?;
+        let service = request.get_ref().service_name.clone();
+        self.require_service_access(&request, &service).await?;
+        tracing::info!(service = %service, "Fail deployment requested");
+
+        let events = Some(&self.event_store);
+        let result =
+            match super::bluegreen::fail(&self.raft_state, &self.state, events, &service).await {
+                Some(result) => Some(result),
+                None => match self.service_config(&service).await {
+                    Some(cfg) => {
+                        super::rollout::fail(&self.raft_state, &self.state, events, &service, &cfg)
+                            .await
+                    }
+                    None => None,
+                },
+            }
+            .unwrap_or_else(|| Err(format!("'{service}' has no deployment in progress")));
+        let (success, message, outcome) = match result {
+            Ok(message) => (true, message, super::audit::AuditOutcome::Success),
+            Err(message) => (false, message, super::audit::AuditOutcome::Failed),
+        };
         self.audit(
             &request,
             super::audit::AuditAction::Rollback,
-            &request.get_ref().service_name,
-            "fail deployment",
-            super::audit::AuditOutcome::Success,
+            &service,
+            &format!("fail deployment: {message}"),
+            outcome,
         )
         .await;
-        let req = request.into_inner();
-        tracing::info!(service = %req.service_name, "Fail deployment requested");
-
-        if let Some(result) = super::bluegreen::fail(
-            &self.raft_state,
-            &self.state,
-            Some(&self.event_store),
-            &req.service_name,
-        )
-        .await
-        {
-            let (success, message) = match result {
-                Ok(message) => (true, message),
-                Err(message) => (false, message),
-            };
-            return Ok(Response::new(FailDeploymentResponse { success, message }));
-        }
-
-        let pending = match self.state.pending_canaries().take(&req.service_name).await {
-            Some(p) => p,
-            None => {
-                return Ok(Response::new(FailDeploymentResponse {
-                    success: false,
-                    message: format!(
-                        "No canary deployment awaiting promotion for '{}'",
-                        req.service_name
-                    ),
-                }));
-            }
-        };
-
-        crate::server::deployer::fail_canary(&self.state, &pending, Some(&self.event_store)).await;
-
-        Ok(Response::new(FailDeploymentResponse {
-            success: true,
-            message: format!(
-                "Deployment for '{}' marked as failed — canary rolled back",
-                req.service_name
-            ),
-        }))
+        Ok(Response::new(FailDeploymentResponse { success, message }))
     }
 
     async fn create_acl_token(
@@ -2791,6 +2749,8 @@ pub async fn serve_grpc(
             leader_tasks(term);
         },
         move || {
+            // Rollouts carry on under the next leader, from their records.
+            stop_state.rollouts().halt();
             // Agents reconnect to the new leader.
             let state = stop_state.clone();
             tokio::spawn(async move { state.disconnect_agents().await });

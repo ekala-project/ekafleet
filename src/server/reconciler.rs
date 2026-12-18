@@ -4,8 +4,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use super::cloud::instance_tracker::InstanceTracker;
-use super::deployer::{self, DeploymentPlan};
+use super::deployer::{self, DeploymentPlan, Outcome};
 use super::nix;
+use super::rollout::{self, Decision};
 use super::scheduler::{self, CurrentPlacements, Placement};
 use super::state::FleetState;
 use crate::config::{self, CapacityConfig, FleetConfig, MachineConfig};
@@ -708,6 +709,9 @@ async fn send_desired_state(
     let mut nodes: std::collections::BTreeSet<String> =
         state.connected_nodes().await.into_iter().collect();
     nodes.extend(state.assigned_nodes().await);
+    // Which version each node runs: the one its rollout gives it.
+    let rollouts = rollout::records(raft_state).await;
+    let deployments = raft_state.all_deployments().await;
 
     // Node → (service name → spec). Keyed by name so a service that appears
     // in several ops (e.g. update + reschedule) is listed once per node.
@@ -768,10 +772,14 @@ async fn send_desired_state(
             node_spec.store_path = if versioned {
                 cfg.command.clone().unwrap_or_default()
             } else {
-                state
-                    .assigned_store_path(node, service_name)
-                    .await
-                    .unwrap_or_default()
+                rollout::version_on(
+                    rollouts.get(service_name.as_str()),
+                    &rollout::configured(cfg),
+                    deployments
+                        .get(service_name.as_str())
+                        .map(|d| d.store_path.as_str()),
+                    node,
+                )
             };
             // A native service's version is its command: a node runs the
             // one it was given, not necessarily the configured one.
@@ -1235,6 +1243,7 @@ async fn apply_plan(
     super::bluegreen::publish_hidden(state, raft_state).await;
     send_desired_state(desired, plan, state, raft_state, &keep_previous, &withheld).await?;
     record_undeploys(desired, raft_state).await?;
+    rollout::forget_removed(desired, raft_state).await?;
     super::moves::discard_queued(state, raft_state).await;
 
     // Compute deployment order
@@ -1270,38 +1279,9 @@ async fn apply_plan(
                     Some(cfg) => cfg,
                     None => continue,
                 };
-
-                // Look up previous store_path from Raft state for auto-revert
-                let previous_store_path = raft_state
-                    .get_deployment(service_name)
-                    .await
-                    .map(|d| d.store_path);
-
-                let deploy_plan = DeploymentPlan {
-                    service_name: service_name.clone(),
-                    strategy: service_cfg.scheduling.update.strategy.clone(),
-                    max_parallel: service_cfg.scheduling.update.max_parallel,
-                    placements: op.placements.clone(),
-                    store_path: service_cfg.command.clone().unwrap_or_default(),
-                    auto_revert: service_cfg.scheduling.update.auto_revert,
-                    auto_promote: service_cfg.scheduling.update.auto_promote,
-                    min_healthy_time: Duration::from_secs(
-                        service_cfg.scheduling.update.min_healthy_time_secs,
-                    ),
-                    healthy_deadline: Duration::from_secs(
-                        service_cfg.scheduling.update.healthy_deadline_secs,
-                    ),
-                    progress_deadline: service_cfg
-                        .scheduling
-                        .update
-                        .progress_deadline_secs
-                        .map(Duration::from_secs),
-                    disruption_budget: service_cfg.scheduling.disruption_budget.clone(),
-                    total_replicas: service_cfg.scheduling.replicas,
-                    previous_store_path,
-                    health_checked: health_checked(service_cfg),
-                };
-                let store_path = deploy_plan.store_path.clone();
+                let deploy_plan =
+                    DeploymentPlan::new(service_name, service_cfg, op.placements.clone());
+                let configured = deploy_plan.store_path.clone();
                 // Volumes that moved this cycle: the service must come up
                 // on their destinations, or it moves back.
                 let moves: Vec<(String, String)> = op
@@ -1310,38 +1290,66 @@ async fn apply_plan(
                     .map(|m| (m.source_machine.clone(), m.dest_machine.clone()))
                     .collect();
                 let gate = (!moves.is_empty()).then(|| {
-                    let moved: Vec<Placement> = op
+                    let moved: Vec<String> = op
                         .placements
                         .iter()
                         .filter(|p| moves.iter().any(|(_, dest)| *dest == p.machine_name))
-                        .cloned()
+                        .map(|p| p.machine_name.clone())
                         .collect();
                     let migrate = &service_cfg.scheduling.migrate;
                     (
                         moved,
-                        deploy_plan.health_checked,
                         Duration::from_secs(migrate.min_healthy_time_secs),
                         Duration::from_secs(migrate.healthy_deadline_secs),
                     )
                 });
 
-                let mut result = deployer::execute(state, deploy_plan, events).await;
-                if let (Ok(()), Some((moved, health_checked, min_healthy, deadline))) =
-                    (&result, &gate)
+                // A changed version rolls out under its record; otherwise
+                // the desired state already gave each node its version.
+                let last_good = raft_state
+                    .get_deployment(service_name)
+                    .await
+                    .map(|d| d.store_path);
+                let found = rollout::record(raft_state, service_name).await;
+                if let Some(found) = &found
+                    && rollout::current(Some(found), &configured, last_good.as_deref()).is_none()
                 {
-                    result = deployer::wait_healthy(
+                    rollout::forget(raft_state, service_name, found).await?;
+                }
+                let unchanged = || Ok(last_good.clone().map(|version| (version, None)));
+                // The version to record as the service's deployment, and the
+                // rollout that completed with it.
+                let mut result: Result<
+                    Option<(String, Option<rollout::Record>)>,
+                    deployer::DeployError,
+                > = match rollout::decide(found.as_ref(), &configured, last_good.as_deref()) {
+                    Decision::Converge(version) => Ok(Some((version, None))),
+                    Decision::Start { .. } | Decision::Resume(_) => {
+                        match deployer::roll_out(state, raft_state, events, &deploy_plan).await {
+                            Ok(Outcome::Completed(record)) => {
+                                Ok(Some((record.store_path.clone(), Some(record))))
+                            }
+                            Ok(Outcome::Waiting) => unchanged(),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Decision::Hold(_) => unchanged(),
+                };
+                if let (Ok(_), Some((moved, min_healthy, deadline))) = (&result, &gate)
+                    && let Err(e) = deployer::wait_healthy(
                         state,
                         service_name,
-                        *health_checked,
+                        deploy_plan.health_checked,
                         moved,
+                        None,
                         *min_healthy,
                         *deadline,
                     )
-                    .await;
-                }
-                if let (Err(e), Some(_)) = (&result, &gate)
-                    && !matches!(e, deployer::DeployError::AwaitingPromotion(_))
+                    .await
                 {
+                    result = Err(e);
+                }
+                if let (Err(e), Some(_)) = (&result, &gate) {
                     super::moves::revert(
                         raft_state,
                         events,
@@ -1358,10 +1366,13 @@ async fn apply_plan(
                     continue;
                 }
 
-                match result {
-                    Ok(()) => {
-                        record_deployment(raft_state, service_name, &store_path, &op.placements)
-                            .await?;
+                let recorded = result?;
+                if let Some((version, completed)) = recorded {
+                    record_deployment(raft_state, service_name, &version, &op.placements).await?;
+                    if let Some(completed) = completed {
+                        rollout::finish(raft_state, events, service_name, &completed).await?;
+                    }
+                    if version == configured {
                         super::bluegreen::settle(
                             raft_state,
                             service_name,
@@ -1369,20 +1380,12 @@ async fn apply_plan(
                             &op.placements,
                         )
                         .await?;
-                        if !moves.is_empty() {
-                            let sources: Vec<String> =
-                                moves.iter().map(|(source, _)| source.clone()).collect();
-                            super::moves::release_sources(state, service_name, &sources).await;
-                        }
                     }
-                    Err(deployer::DeployError::AwaitingPromotion(id)) => {
-                        tracing::info!(
-                            service = %service_name,
-                            deployment_id = %id,
-                            "Canary awaiting promotion — skipping remaining services in this tier"
-                        );
-                    }
-                    Err(e) => return Err(e),
+                }
+                if !moves.is_empty() {
+                    let sources: Vec<String> =
+                        moves.iter().map(|(source, _)| source.clone()).collect();
+                    super::moves::release_sources(state, service_name, &sources).await;
                 }
             }
         }
@@ -2559,7 +2562,7 @@ mod tests {
                                         vec![crate::proto::ServiceInstance {
                                             service_name: "db".into(),
                                             instance_id: "db-0".into(),
-                                            store_path: String::new(),
+                                            store_path: "/bin/svc".into(),
                                             state: crate::proto::ServiceState::ServiceRunning
                                                 as i32,
                                         }],
@@ -2605,9 +2608,10 @@ mod tests {
         ];
         config.services.insert("db".into(), db);
         let raft = FleetStateMachine::new();
+        // Deployed at the configured version: only its volumes move.
         raft.apply_next(crate::raft::state::Command::Deploy {
             service_name: "db".into(),
-            store_path: String::new(),
+            store_path: "/bin/svc".into(),
             placements: vec![crate::raft::state::PlacementRecord {
                 instance_id: "db-0".into(),
                 machine_name: "alpha".into(),

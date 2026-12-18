@@ -1,71 +1,23 @@
+//! Rolling and canary rollouts of a new service version.
+//!
+//! [`roll_out`] carries a service's rollout forward under its Raft record
+//! (see [`super::rollout`]): it updates the nodes in batches, each written
+//! to the record before it is sent the version and checked by the health
+//! gate before the next, and stops a canary rollout after its canary nodes
+//! until it is promoted. A rollout an operator fails, or one this server
+//! stops leading for, stops where it is; its record says what runs where.
+
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::RwLock;
-
-use super::events::{DeployOutcome, EventStore};
+use super::events::{DeployOutcome, EventCategory, EventLevel, EventStore};
+use super::rollout::{self, Decision, Phase, Record, Turn};
 use super::scheduler::Placement;
 use super::state::FleetState;
-use crate::config::{DisruptionBudget, UpdateStrategy};
-use crate::proto::{DeployCommand, DeployStrategy};
-
-/// A canary deployment that has been rolled out to its first instance, is
-/// healthy, and is waiting for an operator to promote (roll out to the rest)
-/// or fail it (roll the canary back). Holds everything needed to complete or
-/// unwind the deployment without re-running the scheduler.
-#[derive(Debug, Clone)]
-pub struct PendingCanary {
-    pub deployment_id: String,
-    pub service_name: String,
-    pub store_path: String,
-    /// The canary instance already deployed (placements[0]).
-    pub canary: Vec<Placement>,
-    /// Instances not yet deployed; rolled out on promote.
-    pub remaining: Vec<Placement>,
-    pub max_parallel: u32,
-    pub auto_revert: bool,
-    pub min_healthy_time: Duration,
-    pub healthy_deadline: Duration,
-    pub progress_deadline: Option<Duration>,
-    pub disruption_budget: Option<DisruptionBudget>,
-    pub total_replicas: u32,
-    /// Previous version for rollback on fail.
-    pub previous_store_path: Option<String>,
-    pub health_checked: bool,
-}
-
-/// Registry of canary deployments awaiting manual promotion, keyed by service
-/// name (one active canary per service at a time). Shared between the reconcile
-/// loop that creates them and the Promote/Fail RPC handlers that resolve them.
-#[derive(Clone, Default)]
-pub struct PendingCanaryStore {
-    inner: Arc<RwLock<HashMap<String, PendingCanary>>>,
-}
-
-impl PendingCanaryStore {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub async fn insert(&self, pending: PendingCanary) {
-        self.inner
-            .write()
-            .await
-            .insert(pending.service_name.clone(), pending);
-    }
-
-    /// Remove and return the pending canary for a service, if any.
-    pub async fn take(&self, service_name: &str) -> Option<PendingCanary> {
-        self.inner.write().await.remove(service_name)
-    }
-
-    pub async fn contains(&self, service_name: &str) -> bool {
-        self.inner.read().await.contains_key(service_name)
-    }
-}
+use crate::config::{DisruptionBudget, ServiceConfig, UpdateStrategy};
+use crate::raft::state::FleetStateMachine;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DeployError {
@@ -73,644 +25,509 @@ pub enum DeployError {
     HealthTimeout,
     #[error("deployment failed on node {node}: {reason}")]
     NodeFailed { node: String, reason: String },
-    #[error("auto-reverted: {0}")]
-    Reverted(String),
     #[error("disruption budget violated: {0}")]
     DisruptionBudgetViolation(String),
-    #[error("canary healthy — awaiting manual promotion (deployment_id: {0})")]
-    AwaitingPromotion(String),
+    #[error("rollout of {service} rolled back: {reason}")]
+    RolledBack { service: String, reason: String },
+    #[error("rollout of {service} failed: {reason}")]
+    Failed { service: String, reason: String },
+    #[error("rollout of {0} stopped before it completed")]
+    Stopped(String),
     #[error("failed to record deployment: {0}")]
     State(#[from] crate::raft::RaftError),
 }
 
-/// A deployment operation for a single service.
-#[derive(Debug)]
+/// A rollout of a service's configured version to its placements.
+#[derive(Debug, Clone)]
 pub struct DeploymentPlan {
     pub service_name: String,
     pub strategy: UpdateStrategy,
     pub max_parallel: u32,
+    /// Nodes a canary rollout updates before it waits for a promotion.
+    pub canaries: u32,
     pub placements: Vec<Placement>,
+    /// The version rolled out.
     pub store_path: String,
     pub auto_revert: bool,
     pub auto_promote: bool,
     pub min_healthy_time: Duration,
     pub healthy_deadline: Duration,
+    /// How long each phase may take, counted from its start (the rollout's,
+    /// or its promotion's).
     pub progress_deadline: Option<Duration>,
     /// Disruption budget limiting how many instances can be down simultaneously.
     pub disruption_budget: Option<DisruptionBudget>,
     /// Total desired replica count (used with disruption budget).
     pub total_replicas: u32,
-    /// Previous store path for auto-revert. When set and auto_revert is true,
-    /// nodes that received the new version will be rolled back to this path
-    /// on deployment failure.
-    pub previous_store_path: Option<String>,
     /// Whether the agent probes this service's health. Without probes a
     /// running replica passes the health gate.
     pub health_checked: bool,
 }
 
-/// Execute a deployment plan against the fleet.
-pub async fn execute(
-    state: &FleetState,
-    plan: DeploymentPlan,
-    events: Option<&EventStore>,
-) -> Result<(), DeployError> {
-    let deployment_id = uuid::Uuid::new_v4().to_string();
-
-    tracing::info!(
-        deployment_id = %deployment_id,
-        service = %plan.service_name,
-        strategy = ?plan.strategy,
-        instances = plan.placements.len(),
-        "Starting deployment"
-    );
-
-    if let Some(es) = events {
-        es.record_deploy_start(
-            &deployment_id,
-            &plan.service_name,
-            &format!("{:?}", plan.strategy),
-            plan.placements.len() as u32,
-            &plan.store_path,
-        )
-        .await;
-    }
-
-    // If a progress deadline is set, wrap the deployment in a timeout
-    let result = if let Some(progress_deadline) = plan.progress_deadline {
-        match tokio::time::timeout(progress_deadline, async {
-            match plan.strategy {
-                UpdateStrategy::Rolling => execute_rolling(state, &deployment_id, &plan).await,
-                UpdateStrategy::Canary => execute_canary(state, &deployment_id, &plan).await,
-                UpdateStrategy::BlueGreen => execute_blue_green(state, &deployment_id, &plan).await,
-            }
-        })
-        .await
-        {
-            Ok(inner) => inner,
-            Err(_) => {
-                tracing::error!(
-                    deployment_id = %deployment_id,
-                    service = %plan.service_name,
-                    "Deployment exceeded progress deadline"
-                );
-                if plan.auto_revert {
-                    Err(DeployError::Reverted(
-                        "progress deadline exceeded".to_string(),
-                    ))
-                } else {
-                    Err(DeployError::HealthTimeout)
-                }
-            }
-        }
-    } else {
-        match plan.strategy {
-            UpdateStrategy::Rolling => execute_rolling(state, &deployment_id, &plan).await,
-            UpdateStrategy::Canary => execute_canary(state, &deployment_id, &plan).await,
-            UpdateStrategy::BlueGreen => execute_blue_green(state, &deployment_id, &plan).await,
-        }
-    };
-
-    match &result {
-        Ok(()) => {
-            tracing::info!(
-                deployment_id = %deployment_id,
-                service = %plan.service_name,
-                "Deployment completed successfully"
-            );
-            if let Some(es) = events {
-                es.record_deploy_complete(
-                    &deployment_id,
-                    DeployOutcome::Succeeded,
-                    "all instances healthy",
-                )
-                .await;
-            }
-        }
-        Err(DeployError::AwaitingPromotion(_)) => {
-            // Canary is healthy but waiting for manual promotion — not a failure.
-            tracing::info!(
-                deployment_id = %deployment_id,
-                service = %plan.service_name,
-                "Canary deployed and healthy — awaiting manual promotion"
-            );
-            // Don't record as completed; it stays InProgress until promoted.
-        }
-        Err(e) => {
-            tracing::error!(
-                deployment_id = %deployment_id,
-                service = %plan.service_name,
-                error = %e,
-                "Deployment failed"
-            );
-
-            // On failure with auto_revert, roll back nodes that already
-            // received the new version to the previous store path.
-            let reverted = if plan.auto_revert {
-                if let Some(ref prev_path) = plan.previous_store_path {
-                    revert_deployed_nodes(
-                        state,
-                        &deployment_id,
-                        &plan.service_name,
-                        prev_path,
-                        &plan.placements,
-                    )
-                    .await;
-                    true
-                } else {
-                    tracing::warn!(
-                        deployment_id = %deployment_id,
-                        service = %plan.service_name,
-                        "auto_revert requested but no previous store path available — \
-                         cannot roll back (first deployment?)"
-                    );
-                    false
-                }
-            } else {
-                false
-            };
-
-            if let Some(es) = events {
-                let outcome = if reverted {
-                    DeployOutcome::RolledBack
-                } else {
-                    DeployOutcome::Failed
-                };
-                es.record_deploy_complete(&deployment_id, outcome, &e.to_string())
-                    .await;
-            }
-        }
-    }
-
-    result
-}
-
-/// Send the previous store path to all nodes that may have received the
-/// new deployment, reverting them to the last known-good version.
-async fn revert_deployed_nodes(
-    state: &FleetState,
-    deployment_id: &str,
-    service_name: &str,
-    previous_store_path: &str,
-    placements: &[Placement],
-) {
-    tracing::info!(
-        deployment_id = %deployment_id,
-        service = %service_name,
-        nodes = placements.len(),
-        previous_store_path = %previous_store_path,
-        "Reverting nodes to previous version"
-    );
-
-    for placement in placements {
-        let cmd = DeployCommand {
-            deployment_id: deployment_id.to_string(),
+impl DeploymentPlan {
+    pub fn new(service_name: &str, cfg: &ServiceConfig, placements: Vec<Placement>) -> Self {
+        let update = &cfg.scheduling.update;
+        Self {
             service_name: service_name.to_string(),
-            store_path: previous_store_path.to_string(),
-            strategy: DeployStrategy::Rolling as i32,
-            container_image: String::new(),
-        };
-
-        if !state
-            .send_deploy_command(&placement.machine_name, cmd)
-            .await
-        {
-            tracing::error!(
-                deployment_id = %deployment_id,
-                node = %placement.machine_name,
-                "Failed to send revert command to node"
-            );
+            strategy: update.strategy.clone(),
+            max_parallel: update.max_parallel,
+            canaries: update.canary,
+            placements,
+            store_path: rollout::configured(cfg),
+            auto_revert: update.auto_revert,
+            auto_promote: update.auto_promote,
+            min_healthy_time: Duration::from_secs(update.min_healthy_time_secs),
+            healthy_deadline: Duration::from_secs(update.healthy_deadline_secs),
+            progress_deadline: update.progress_deadline_secs.map(Duration::from_secs),
+            disruption_budget: cfg.scheduling.disruption_budget.clone(),
+            total_replicas: cfg.scheduling.replicas,
+            health_checked: super::reconciler::health_checked(cfg),
         }
     }
 
-    tracing::info!(
-        deployment_id = %deployment_id,
-        service = %service_name,
-        "Revert commands sent to all placement nodes"
-    );
-}
-
-/// Rolling deployment: update instances in batches of max_parallel.
-/// Respects disruption budgets by limiting batch sizes.
-async fn execute_rolling(
-    state: &FleetState,
-    deployment_id: &str,
-    plan: &DeploymentPlan,
-) -> Result<(), DeployError> {
-    // Compute effective max_parallel respecting disruption budget.
-    let effective_parallel = if let Some(ref budget) = plan.disruption_budget {
-        let allowed = budget.allowed_disruptions(plan.total_replicas);
-        if allowed == 0 {
-            return Err(DeployError::DisruptionBudgetViolation(
-                "disruption budget allows 0 simultaneous disruptions".to_string(),
-            ));
+    /// The nodes the service is placed on, in placement order.
+    fn nodes(&self) -> Vec<String> {
+        let mut nodes: Vec<String> = Vec::new();
+        for p in &self.placements {
+            if !nodes.contains(&p.machine_name) {
+                nodes.push(p.machine_name.clone());
+            }
         }
-        plan.max_parallel.min(allowed)
-    } else {
-        plan.max_parallel
-    };
+        nodes
+    }
 
-    let batches = plan
-        .placements
-        .chunks(effective_parallel as usize)
-        .collect::<Vec<_>>();
-
-    for (batch_idx, batch) in batches.iter().enumerate() {
-        tracing::info!(
-            deployment_id,
-            batch = batch_idx + 1,
-            total_batches = batches.len(),
-            size = batch.len(),
-            "Deploying batch"
-        );
-
-        // Send deploy command to each node in the batch
-        for placement in *batch {
-            let cmd = DeployCommand {
-                deployment_id: deployment_id.to_string(),
-                service_name: plan.service_name.clone(),
-                store_path: plan.store_path.clone(),
-                strategy: DeployStrategy::Rolling as i32,
-                container_image: String::new(),
-            };
-
-            if !state
-                .send_deploy_command(&placement.machine_name, cmd)
-                .await
-            {
-                if plan.auto_revert {
-                    return Err(DeployError::Reverted(format!(
-                        "failed to reach node {}",
-                        placement.machine_name
-                    )));
+    /// Nodes updated at once, within the disruption budget.
+    fn batch_size(&self) -> Result<usize, DeployError> {
+        let parallel = match &self.disruption_budget {
+            Some(budget) => {
+                let allowed = budget.allowed_disruptions(self.total_replicas);
+                if allowed == 0 {
+                    return Err(DeployError::DisruptionBudgetViolation(
+                        "disruption budget allows 0 simultaneous disruptions".to_string(),
+                    ));
                 }
-                return Err(DeployError::NodeFailed {
-                    node: placement.machine_name.clone(),
-                    reason: "unreachable".into(),
-                });
+                self.max_parallel.min(allowed)
             }
-        }
-
-        // Wait for health gate before proceeding to next batch
-        if batch_idx < batches.len() - 1 {
-            wait_healthy(
-                state,
-                &plan.service_name,
-                plan.health_checked,
-                batch,
-                plan.min_healthy_time,
-                plan.healthy_deadline,
-            )
-            .await?;
-        }
+            None => self.max_parallel,
+        };
+        Ok(parallel.max(1) as usize)
     }
-
-    Ok(())
 }
 
-/// Canary deployment: deploy to a subset first, then promote.
-async fn execute_canary(
-    state: &FleetState,
-    deployment_id: &str,
-    plan: &DeploymentPlan,
-) -> Result<(), DeployError> {
-    if plan.placements.is_empty() {
-        return Ok(());
-    }
-
-    // Deploy canary (first instance)
-    let canary = &plan.placements[0..1];
-    tracing::info!(
-        deployment_id,
-        node = %canary[0].machine_name,
-        "Deploying canary"
-    );
-
-    let cmd = DeployCommand {
-        deployment_id: deployment_id.to_string(),
-        service_name: plan.service_name.clone(),
-        store_path: plan.store_path.clone(),
-        strategy: DeployStrategy::Canary as i32,
-        container_image: String::new(),
-    };
-
-    if !state
-        .send_deploy_command(&canary[0].machine_name, cmd)
-        .await
-    {
-        return Err(DeployError::NodeFailed {
-            node: canary[0].machine_name.clone(),
-            reason: "unreachable".into(),
-        });
-    }
-
-    // Wait for canary to be healthy
-    wait_healthy(
-        state,
-        &plan.service_name,
-        plan.health_checked,
-        canary,
-        plan.min_healthy_time,
-        plan.healthy_deadline,
-    )
-    .await?;
-
-    if plan.auto_promote {
-        tracing::info!(
-            deployment_id,
-            "Canary healthy, auto-promoting to remaining instances"
-        );
-    } else {
-        tracing::info!(
-            deployment_id,
-            "Canary healthy — awaiting manual promotion via Promote RPC"
-        );
-        // Persist everything needed to complete or unwind this canary so the
-        // Promote/Fail RPCs can act on it later.
-        let remaining = if plan.placements.len() > 1 {
-            plan.placements[1..].to_vec()
-        } else {
-            Vec::new()
-        };
-        state
-            .pending_canaries()
-            .insert(PendingCanary {
-                deployment_id: deployment_id.to_string(),
-                service_name: plan.service_name.clone(),
-                store_path: plan.store_path.clone(),
-                canary: canary.to_vec(),
-                remaining,
-                max_parallel: plan.max_parallel,
-                auto_revert: plan.auto_revert,
-                min_healthy_time: plan.min_healthy_time,
-                healthy_deadline: plan.healthy_deadline,
-                progress_deadline: plan.progress_deadline,
-                disruption_budget: plan.disruption_budget.clone(),
-                total_replicas: plan.total_replicas,
-                previous_store_path: plan.previous_store_path.clone(),
-                health_checked: plan.health_checked,
-            })
-            .await;
-        return Err(DeployError::AwaitingPromotion(deployment_id.to_string()));
-    }
-
-    // Deploy remaining instances via rolling strategy
-    if plan.placements.len() > 1 {
-        let remaining = &plan.placements[1..];
-        let remaining_plan = DeploymentPlan {
-            service_name: plan.service_name.clone(),
-            strategy: UpdateStrategy::Rolling,
-            max_parallel: plan.max_parallel,
-            placements: remaining.to_vec(),
-            store_path: plan.store_path.clone(),
-            auto_revert: plan.auto_revert,
-            auto_promote: plan.auto_promote,
-            min_healthy_time: plan.min_healthy_time,
-            healthy_deadline: plan.healthy_deadline,
-            progress_deadline: plan.progress_deadline,
-            disruption_budget: plan.disruption_budget.clone(),
-            total_replicas: plan.total_replicas,
-            previous_store_path: plan.previous_store_path.clone(),
-            health_checked: plan.health_checked,
-        };
-        execute_rolling(state, deployment_id, &remaining_plan).await?;
-    }
-
-    Ok(())
+/// Where a rollout left off.
+#[derive(Debug)]
+pub enum Outcome {
+    /// The version runs on every placement.
+    Completed(Record),
+    /// Nothing more to do now: the canary awaits a promotion, or the record
+    /// changed meanwhile and a later cycle picks it up.
+    Waiting,
 }
 
-/// Promote a healthy canary: roll the new version out to the remaining
-/// instances. Returns Ok once all remaining instances are deployed and healthy.
-pub async fn promote_canary(
+/// Start or carry on the rollout of `plan`'s version, as its record says.
+pub async fn roll_out(
     state: &FleetState,
-    pending: &PendingCanary,
+    raft: &FleetStateMachine,
     events: Option<&EventStore>,
-) -> Result<(), DeployError> {
-    tracing::info!(
-        deployment_id = %pending.deployment_id,
-        service = %pending.service_name,
-        remaining = pending.remaining.len(),
-        "Promoting canary to remaining instances"
-    );
+    plan: &DeploymentPlan,
+) -> Result<Outcome, DeployError> {
+    let batch = plan.batch_size()?;
+    let service = plan.service_name.as_str();
+    let turn = state.rollouts().run(service).await;
+    let last_good = raft.get_deployment(service).await.map(|d| d.store_path);
+    let found = rollout::record(raft, service).await;
+    let record = match rollout::decide(found.as_ref(), &plan.store_path, last_good.as_deref()) {
+        Decision::Start { previous } => {
+            match start(raft, events, plan, found.as_ref(), previous).await? {
+                Some(record) => record,
+                None => return Ok(Outcome::Waiting),
+            }
+        }
+        Decision::Resume(record) => {
+            tracing::info!(
+                service = %service,
+                deployment_id = %record.deployment_id,
+                phase = record.phase.as_str(),
+                updated = ?record.deployed,
+                "Resuming rollout"
+            );
+            if let Some(events) = events {
+                events.track_deploy(record.history(service)).await;
+            }
+            record
+        }
+        Decision::Converge(_) | Decision::Hold(_) => return Ok(Outcome::Waiting),
+    };
+    Run {
+        state,
+        raft,
+        events,
+        plan,
+        turn: &turn,
+        record,
+    }
+    .run(batch)
+    .await
+}
 
-    if pending.remaining.is_empty() {
-        if let Some(es) = events {
-            es.record_deploy_complete(
-                &pending.deployment_id,
-                DeployOutcome::Succeeded,
-                "canary promoted (no remaining instances)",
+/// Record a new rollout over `previous`, replacing `found` (a left-over
+/// record), unless the record changed meanwhile.
+async fn start(
+    raft: &FleetStateMachine,
+    events: Option<&EventStore>,
+    plan: &DeploymentPlan,
+    found: Option<&Record>,
+    previous: String,
+) -> Result<Option<Record>, DeployError> {
+    let now = rollout::unix_now();
+    let record = Record {
+        deployment_id: uuid::Uuid::new_v4().to_string(),
+        strategy: plan.strategy.clone(),
+        store_path: plan.store_path.clone(),
+        previous_store_path: previous,
+        instances: plan.placements.len() as u32,
+        deployed: Vec::new(),
+        phase: Phase::InProgress,
+        started: now,
+        since: now,
+        reason: String::new(),
+    };
+    let expected = found.cloned();
+    let started = rollout::modify(raft, &plan.service_name, |current| {
+        (current == expected).then(|| Some(record.clone()))
+    })
+    .await?;
+    if !started {
+        return Ok(None);
+    }
+    tracing::info!(
+        service = %plan.service_name,
+        deployment_id = %record.deployment_id,
+        strategy = rollout::strategy_name(&record.strategy),
+        store_path = %record.store_path,
+        previous = %record.previous_store_path,
+        instances = record.instances,
+        "Starting rollout"
+    );
+    if let Some(events) = events {
+        events
+            .record_deploy_start(
+                &record.deployment_id,
+                &plan.service_name,
+                rollout::strategy_name(&record.strategy),
+                record.instances,
+                &record.store_path,
+            )
+            .await;
+    }
+    Ok(Some(record))
+}
+
+/// A rollout being carried on, holding its service's turn.
+struct Run<'a> {
+    state: &'a FleetState,
+    raft: &'a FleetStateMachine,
+    events: Option<&'a EventStore>,
+    plan: &'a DeploymentPlan,
+    turn: &'a Turn,
+    record: Record,
+}
+
+impl Run<'_> {
+    fn service(&self) -> &str {
+        &self.plan.service_name
+    }
+
+    async fn run(mut self, batch: usize) -> Result<Outcome, DeployError> {
+        let nodes = self.plan.nodes();
+        // Nodes updated before (by an earlier leader, before a restart, or
+        // the canaries of a promoted canary) are checked again first.
+        let updated: Vec<String> = nodes
+            .iter()
+            .filter(|n| self.record.deployed.contains(n))
+            .cloned()
+            .collect();
+        if !updated.is_empty() {
+            self.gate(&updated).await?;
+        }
+
+        if self.record.strategy == UpdateStrategy::Canary
+            && self.record.phase == Phase::InProgress
+            && !nodes.is_empty()
+        {
+            let wanted = (self.plan.canaries.max(1) as usize).min(nodes.len());
+            let mut canaries = updated.clone();
+            for node in &nodes {
+                if canaries.len() >= wanted {
+                    break;
+                }
+                if !canaries.contains(node) {
+                    canaries.push(node.clone());
+                }
+            }
+            let fresh: Vec<String> = canaries
+                .into_iter()
+                .filter(|n| !self.record.deployed.contains(n))
+                .collect();
+            if !fresh.is_empty() {
+                self.deploy(&fresh).await?;
+                self.gate(&fresh).await?;
+            }
+            if !self.plan.auto_promote {
+                self.enter(Phase::AwaitingPromotion).await?;
+                self.emit(
+                    "deploy.awaiting_promotion",
+                    EventLevel::Info,
+                    &format!(
+                        "Deployment {}: canary healthy on {}; awaiting promotion",
+                        self.record.deployment_id,
+                        self.record.deployed.join(", ")
+                    ),
+                )
+                .await;
+                return Ok(Outcome::Waiting);
+            }
+            self.enter(Phase::Promoting).await?;
+            self.emit(
+                "deploy.promoted",
+                EventLevel::Info,
+                &format!(
+                    "Deployment {} auto-promoted; rolling out to the remaining replicas",
+                    self.record.deployment_id
+                ),
             )
             .await;
         }
-        return Ok(());
-    }
 
-    let remaining_plan = DeploymentPlan {
-        service_name: pending.service_name.clone(),
-        strategy: UpdateStrategy::Rolling,
-        max_parallel: pending.max_parallel,
-        placements: pending.remaining.clone(),
-        store_path: pending.store_path.clone(),
-        auto_revert: pending.auto_revert,
-        auto_promote: true,
-        min_healthy_time: pending.min_healthy_time,
-        healthy_deadline: pending.healthy_deadline,
-        progress_deadline: pending.progress_deadline,
-        disruption_budget: pending.disruption_budget.clone(),
-        total_replicas: pending.total_replicas,
-        previous_store_path: pending.previous_store_path.clone(),
-        health_checked: pending.health_checked,
-    };
-
-    let result = execute_rolling(state, &pending.deployment_id, &remaining_plan).await;
-
-    if let Some(es) = events {
-        match &result {
-            Ok(()) => {
-                es.record_deploy_complete(
-                    &pending.deployment_id,
-                    DeployOutcome::Succeeded,
-                    "canary promoted to full rollout",
-                )
-                .await;
-            }
-            Err(e) => {
-                es.record_deploy_complete(
-                    &pending.deployment_id,
-                    DeployOutcome::Failed,
-                    &format!("promotion failed: {e}"),
-                )
-                .await;
-            }
+        let remaining: Vec<String> = nodes
+            .into_iter()
+            .filter(|n| !self.record.deployed.contains(n))
+            .collect();
+        // A blue-green service without a blue to keep (its strategy just
+        // changed) switches every node at once.
+        let size = if self.record.strategy == UpdateStrategy::BlueGreen {
+            remaining.len().max(1)
+        } else {
+            batch
+        };
+        for nodes in remaining.chunks(size) {
+            self.deploy(nodes).await?;
+            self.gate(nodes).await?;
         }
+        Ok(Outcome::Completed(self.record))
     }
 
-    result
-}
-
-/// Fail a canary: roll the canary instance back to the previous version (if
-/// known) and record the deployment as rolled back / failed.
-pub async fn fail_canary(state: &FleetState, pending: &PendingCanary, events: Option<&EventStore>) {
-    tracing::info!(
-        deployment_id = %pending.deployment_id,
-        service = %pending.service_name,
-        "Failing canary — rolling back canary instance"
-    );
-
-    let rolled_back = if let Some(prev) = &pending.previous_store_path {
-        revert_deployed_nodes(
-            state,
-            &pending.deployment_id,
-            &pending.service_name,
-            prev,
-            &pending.canary,
+    /// Add `nodes` to the record, then send them the version.
+    async fn deploy(&mut self, nodes: &[String]) -> Result<(), DeployError> {
+        if self.turn.stopped().is_cancelled() {
+            return Err(DeployError::Stopped(self.service().to_string()));
+        }
+        let id = self.record.deployment_id.clone();
+        let mut next = None;
+        rollout::modify(self.raft, self.service(), |current| {
+            let mut current = current?;
+            if current.deployment_id != id || !current.phase.runs() {
+                return None;
+            }
+            for node in nodes {
+                if !current.deployed.contains(node) {
+                    current.deployed.push(node.clone());
+                }
+            }
+            next = Some(current.clone());
+            Some(Some(current))
+        })
+        .await?;
+        let Some(next) = next else {
+            return Err(DeployError::Stopped(self.service().to_string()));
+        };
+        self.record = next;
+        tracing::info!(
+            service = %self.service(),
+            deployment_id = %id,
+            nodes = ?nodes,
+            store_path = %self.record.store_path,
+            "Rolling out to nodes"
+        );
+        rollout::send_version(
+            self.state,
+            &id,
+            self.service(),
+            &self.record.store_path,
+            &self.record.strategy,
+            nodes,
         )
         .await;
-        true
-    } else {
-        tracing::warn!(
-            deployment_id = %pending.deployment_id,
-            service = %pending.service_name,
-            "No previous store path — canary instance left in place (first deployment?)"
-        );
-        false
-    };
+        Ok(())
+    }
 
-    if let Some(es) = events {
-        let outcome = if rolled_back {
-            DeployOutcome::RolledBack
-        } else {
-            DeployOutcome::Failed
+    /// Wait for `nodes` to run the version healthily, within the healthy
+    /// deadline and what is left of the progress deadline.
+    async fn gate(&mut self, nodes: &[String]) -> Result<(), DeployError> {
+        let plan = self.plan;
+        let elapsed = Duration::from_secs(rollout::unix_now().saturating_sub(self.record.since));
+        let progress_left = plan.progress_deadline.map(|p| p.saturating_sub(elapsed));
+        let (deadline, by_progress) = match progress_left {
+            Some(left) if left < plan.healthy_deadline => (left, true),
+            _ => (plan.healthy_deadline, false),
         };
-        es.record_deploy_complete(&pending.deployment_id, outcome, "canary manually failed")
-            .await;
-    }
-}
-
-/// Blue-green deployment: stage the new (green) version on every target node
-/// at once, gate on all of them reporting healthy, then cut the whole fleet
-/// over atomically. If any green instance fails to come up healthy the cutover
-/// is aborted and every node that received the green version is rolled back to
-/// the previous (blue) version, so the fleet is never left in a half-green
-/// state.
-///
-/// Note: an agent activates the store path it is sent on receipt, so from the
-/// server's perspective the "cutover" is complete once every green instance is
-/// healthy. The distinguishing property versus a rolling update is all-or-
-/// nothing semantics — either every node runs green, or every node stays blue.
-async fn execute_blue_green(
-    state: &FleetState,
-    deployment_id: &str,
-    plan: &DeploymentPlan,
-) -> Result<(), DeployError> {
-    if plan.placements.is_empty() {
-        return Ok(());
-    }
-
-    tracing::info!(
-        deployment_id,
-        instances = plan.placements.len(),
-        "Deploying green instances"
-    );
-
-    // Stage green on every target node at once. Track which nodes actually
-    // received the green version so we can unwind exactly those on abort.
-    let mut deployed: Vec<&Placement> = Vec::with_capacity(plan.placements.len());
-    for placement in &plan.placements {
-        let cmd = DeployCommand {
-            deployment_id: deployment_id.to_string(),
-            service_name: plan.service_name.clone(),
-            store_path: plan.store_path.clone(),
-            strategy: DeployStrategy::BlueGreen as i32,
-            container_image: String::new(),
-        };
-
-        if !state
-            .send_deploy_command(&placement.machine_name, cmd)
-            .await
-        {
-            // A green node is unreachable: abort the cutover and roll back any
-            // node that already received green so no traffic hits a partial set.
-            abort_blue_green(state, deployment_id, plan, &deployed).await;
-            return Err(DeployError::Reverted(format!(
-                "green node {} unreachable — cutover aborted",
-                placement.machine_name
-            )));
-        }
-        deployed.push(placement);
-    }
-
-    // Gate the cutover on every green instance being healthy.
-    if let Err(e) = wait_healthy(
-        state,
-        &plan.service_name,
-        plan.health_checked,
-        &plan.placements,
-        plan.min_healthy_time,
-        plan.healthy_deadline,
-    )
-    .await
-    {
-        tracing::warn!(
-            deployment_id,
-            error = %e,
-            "Green instances failed health gate — aborting cutover"
+        let gate = wait_healthy(
+            self.state,
+            self.service(),
+            plan.health_checked,
+            nodes,
+            Some(&self.record.store_path),
+            plan.min_healthy_time,
+            deadline,
         );
-        abort_blue_green(state, deployment_id, plan, &deployed).await;
-        return Err(match e {
-            DeployError::HealthTimeout => DeployError::Reverted(
-                "green instances did not become healthy — cutover aborted".into(),
-            ),
+        let passed = tokio::select! {
+            _ = self.turn.stopped().cancelled() => {
+                tracing::warn!(
+                    service = %self.service(),
+                    deployment_id = %self.record.deployment_id,
+                    "Rollout stopped"
+                );
+                return Err(DeployError::Stopped(self.service().to_string()));
+            }
+            passed = gate => passed,
+        };
+        match passed {
+            Err(DeployError::HealthTimeout) => {
+                let reason = match (by_progress, plan.progress_deadline) {
+                    (true, Some(p)) => format!("missed its progress deadline of {}s", p.as_secs()),
+                    _ => format!(
+                        "{} not healthy within {}s",
+                        nodes.join(", "),
+                        plan.healthy_deadline.as_secs()
+                    ),
+                };
+                Err(self.fail(reason).await)
+            }
             other => other,
-        });
+        }
     }
 
-    tracing::info!(deployment_id, "Green instances healthy — cutover complete");
-    Ok(())
-}
-
-/// Roll every node that received the green version back to the previous (blue)
-/// version, aborting a blue-green cutover. If no previous version is known
-/// (first-ever deployment) the green instances are left in place, since there
-/// is nothing to roll back to.
-async fn abort_blue_green(
-    state: &FleetState,
-    deployment_id: &str,
-    plan: &DeploymentPlan,
-    deployed: &[&Placement],
-) {
-    let Some(prev) = plan.previous_store_path.as_deref() else {
-        tracing::warn!(
-            deployment_id,
-            service = %plan.service_name,
-            "blue-green cutover aborted but no previous store path is known — \
-             green instances left in place (first deployment?)"
+    /// The health gate failed: roll back (`autoRevert`) or stop as failed.
+    async fn fail(&mut self, reason: String) -> DeployError {
+        let phase = if self.plan.auto_revert {
+            Phase::RolledBack
+        } else {
+            Phase::Failed
+        };
+        let id = self.record.deployment_id.clone();
+        let now = rollout::unix_now();
+        let mut next = None;
+        let changed = rollout::modify(self.raft, self.service(), |current| {
+            let mut current = current?;
+            if current.deployment_id != id || !current.phase.runs() {
+                return None;
+            }
+            current.phase = phase;
+            current.since = now;
+            current.reason = reason.clone();
+            next = Some(current.clone());
+            Some(Some(current))
+        })
+        .await;
+        if let Err(e) = changed {
+            return e.into();
+        }
+        let Some(record) = next else {
+            return DeployError::Stopped(self.service().to_string());
+        };
+        self.record = record;
+        let service = self.service().to_string();
+        if phase == Phase::RolledBack {
+            rollout::send_version(
+                self.state,
+                &id,
+                &service,
+                &self.record.previous_store_path,
+                &self.record.strategy,
+                &self.record.deployed,
+            )
+            .await;
+        }
+        tracing::error!(
+            service = %service,
+            deployment_id = %id,
+            phase = phase.as_str(),
+            reason = %reason,
+            "Rollout did not pass its health gate"
         );
-        return;
-    };
-
-    if deployed.is_empty() {
-        return;
+        if let Some(events) = self.events {
+            let outcome = if phase == Phase::RolledBack {
+                DeployOutcome::RolledBack
+            } else {
+                DeployOutcome::Failed
+            };
+            events.record_deploy_complete(&id, outcome, &reason).await;
+        }
+        if phase == Phase::RolledBack {
+            DeployError::RolledBack { service, reason }
+        } else {
+            DeployError::Failed { service, reason }
+        }
     }
 
-    let placements: Vec<Placement> = deployed.iter().map(|p| (*p).clone()).collect();
-    revert_deployed_nodes(state, deployment_id, &plan.service_name, prev, &placements).await;
+    /// Move the rollout to `phase`, which its progress deadline counts from.
+    async fn enter(&mut self, phase: Phase) -> Result<(), DeployError> {
+        let id = self.record.deployment_id.clone();
+        let now = rollout::unix_now();
+        let mut next = None;
+        rollout::modify(self.raft, self.service(), |current| {
+            let mut current = current?;
+            if current.deployment_id != id || !current.phase.runs() {
+                return None;
+            }
+            current.phase = phase;
+            current.since = now;
+            next = Some(current.clone());
+            Some(Some(current))
+        })
+        .await?;
+        match next {
+            Some(next) => {
+                self.record = next;
+                Ok(())
+            }
+            None => Err(DeployError::Stopped(self.service().to_string())),
+        }
+    }
+
+    async fn emit(&self, kind: &str, level: EventLevel, message: &str) {
+        tracing::info!(service = %self.service(), kind, "{message}");
+        if let Some(events) = self.events {
+            events
+                .emit_kind(
+                    kind,
+                    level,
+                    EventCategory::Deployment,
+                    Some(self.service()),
+                    None,
+                    message,
+                )
+                .await;
+        }
+    }
 }
 
-/// Wait for instances to report healthy status.
+/// Wait for `service` to run on every node in `nodes`, the given `version`
+/// if any, and pass its probes (or just run, when it has none) for
+/// `min_healthy_time`, within `deadline`.
 pub(super) async fn wait_healthy(
     state: &FleetState,
     service_name: &str,
     health_checked: bool,
-    placements: &[Placement],
+    nodes: &[String],
+    version: Option<&str>,
     min_healthy_time: Duration,
     deadline: Duration,
 ) -> Result<(), DeployError> {
-    let nodes: Vec<&str> = placements.iter().map(|p| p.machine_name.as_str()).collect();
-
     tracing::debug!(
         service = %service_name,
         nodes = ?nodes,
+        version = ?version,
         min_healthy = ?min_healthy_time,
         deadline = ?deadline,
         "Waiting for health gate"
@@ -724,32 +541,22 @@ pub(super) async fn wait_healthy(
             return Err(DeployError::HealthTimeout);
         }
 
-        // Check if all nodes report the service as healthy
-        let (_, services, _) = state.fleet_status().await;
-        let svc_status = services.iter().find(|s| s.name == service_name);
-
-        let all_healthy = if let Some(svc) = svc_status {
-            nodes.iter().all(|node| {
-                svc.instances.iter().any(|i| {
-                    i.node_id == *node
-                        && if health_checked {
-                            i.health == crate::proto::HealthStatus::Healthy as i32
-                        } else {
-                            i.state == crate::proto::ServiceState::ServiceRunning as i32
-                        }
-                })
+        let replicas = state.replicas(service_name).await;
+        let all_healthy = nodes.iter().all(|node| {
+            replicas.get(node).is_some_and(|r| {
+                version.is_none_or(|v| r.store_path == v)
+                    && if health_checked {
+                        r.health == crate::proto::HealthStatus::Healthy
+                    } else {
+                        r.state == crate::proto::ServiceState::ServiceRunning
+                    }
             })
-        } else {
-            false
-        };
+        });
 
         if all_healthy {
             match healthy_since {
                 Some(since) if since.elapsed() >= min_healthy_time => {
-                    tracing::info!(
-                        service = %service_name,
-                        "Health gate passed"
-                    );
+                    tracing::info!(service = %service_name, nodes = ?nodes, "Health gate passed");
                     return Ok(());
                 }
                 None => {
@@ -876,6 +683,9 @@ pub fn compute_deploy_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::server_message::Payload;
+    use crate::raft::state::{Command, PlacementRecord};
+    use std::sync::{Arc, Mutex};
 
     fn placement(service: &str, instance: &str, machine: &str) -> Placement {
         Placement {
@@ -885,161 +695,367 @@ mod tests {
         }
     }
 
-    fn sample_pending(service: &str, remaining: Vec<Placement>) -> PendingCanary {
-        PendingCanary {
-            deployment_id: "dep-1".to_string(),
-            service_name: service.to_string(),
-            store_path: "/nix/store/new".to_string(),
-            canary: vec![placement(service, "i0", "node-0")],
-            remaining,
-            max_parallel: 1,
-            auto_revert: true,
-            min_healthy_time: Duration::from_secs(0),
-            healthy_deadline: Duration::from_secs(1),
-            progress_deadline: None,
-            disruption_budget: None,
-            total_replicas: 3,
-            previous_store_path: Some("/nix/store/old".to_string()),
-            health_checked: true,
+    /// Deploy commands each fake agent received: (node, version).
+    type Received = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// Fake agents on `nodes` running `web` at /v1. A node runs (and
+    /// reports) each version it is sent, except the ones `broken`.
+    async fn fleet(nodes: &[&str], broken: &'static [&'static str]) -> (FleetState, Received) {
+        let state = FleetState::new();
+        let received: Received = Default::default();
+        for &node in nodes {
+            let mut rx = state
+                .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                .await;
+            report(&state, node, "/v1").await;
+            let (state, received, node) = (state.clone(), received.clone(), node.to_string());
+            tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if let Some(Payload::Deploy(cmd)) = msg.payload {
+                        received
+                            .lock()
+                            .unwrap()
+                            .push((node.clone(), cmd.store_path.clone()));
+                        if !broken.contains(&cmd.store_path.as_str()) {
+                            report(&state, &node, &cmd.store_path).await;
+                        }
+                    }
+                }
+            });
         }
+        (state, received)
     }
 
-    #[tokio::test]
-    async fn pending_store_insert_take_is_one_shot() {
-        let store = PendingCanaryStore::new();
-        assert!(!store.contains("web").await);
-
-        store.insert(sample_pending("web", vec![])).await;
-        assert!(store.contains("web").await);
-
-        let taken = store.take("web").await;
-        assert!(taken.is_some());
-        // A second take returns None — the pending canary is consumed.
-        assert!(store.take("web").await.is_none());
-        assert!(!store.contains("web").await);
-    }
-
-    #[tokio::test]
-    async fn promote_with_no_remaining_succeeds() {
-        // A canary that is the only replica has nothing left to roll out;
-        // promotion must succeed without contacting any agent.
-        let state = FleetState::new();
-        let pending = sample_pending("web", vec![]);
-        let result = promote_canary(&state, &pending, None).await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn promote_with_unreachable_remaining_fails() {
-        // Remaining instances target a node that is not connected, so the
-        // rollout must surface a NodeFailed error rather than reporting success.
-        let state = FleetState::new();
-        let pending = sample_pending("web", vec![placement("web", "i1", "missing-node")]);
-        let result = promote_canary(&state, &pending, None).await;
-        // auto_revert is true, so an unreachable node surfaces as Reverted;
-        // either way the promotion must not report success.
-        assert!(matches!(
-            result,
-            Err(DeployError::Reverted(_)) | Err(DeployError::NodeFailed { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn fail_canary_does_not_panic_without_previous_path() {
-        // Failing a first-ever canary (no previous version) must be a no-op
-        // rollback, not a panic.
-        let state = FleetState::new();
-        let mut pending = sample_pending("web", vec![]);
-        pending.previous_store_path = None;
-        fail_canary(&state, &pending, None).await;
-    }
-
-    fn blue_green_plan(placements: Vec<Placement>) -> DeploymentPlan {
-        DeploymentPlan {
-            service_name: "web".to_string(),
-            strategy: UpdateStrategy::BlueGreen,
-            max_parallel: placements.len().max(1) as u32,
-            total_replicas: placements.len() as u32,
-            placements,
-            store_path: "/nix/store/green".to_string(),
-            auto_revert: true,
-            auto_promote: true,
-            min_healthy_time: Duration::from_secs(0),
-            healthy_deadline: Duration::from_millis(50),
-            progress_deadline: None,
-            disruption_budget: None,
-            previous_store_path: Some("/nix/store/blue".to_string()),
-            health_checked: true,
-        }
-    }
-
-    #[tokio::test]
-    async fn running_replicas_pass_the_gate_only_without_probes() {
-        let state = FleetState::new();
-        let (_conn, _rx) = state
-            .register_agent_connection("n1", "10.0.0.1:1".into(), "default".into())
-            .await;
+    async fn report(state: &FleetState, node: &str, version: &str) {
         state
             .update_status(
-                "n1",
+                node,
                 vec![crate::proto::ServiceInstance {
                     service_name: "web".into(),
-                    instance_id: "web-0".into(),
-                    store_path: "/nix/store/web".into(),
+                    instance_id: format!("web@{node}"),
+                    store_path: version.into(),
                     state: crate::proto::ServiceState::ServiceRunning as i32,
                 }],
             )
             .await;
-        let placements = [placement("web", "web-0", "n1")];
-        let gate = |health_checked| {
+    }
+
+    /// `web` deployed at /v1 on `nodes`.
+    async fn deployed(nodes: &[&str]) -> FleetStateMachine {
+        let raft = FleetStateMachine::new();
+        raft.apply_next(Command::Deploy {
+            service_name: "web".into(),
+            store_path: "/v1".into(),
+            placements: nodes
+                .iter()
+                .map(|n| PlacementRecord {
+                    instance_id: format!("web@{n}"),
+                    machine_name: n.to_string(),
+                })
+                .collect(),
+        })
+        .await
+        .unwrap();
+        raft
+    }
+
+    fn plan(strategy: UpdateStrategy, nodes: &[&str]) -> DeploymentPlan {
+        DeploymentPlan {
+            service_name: "web".into(),
+            strategy,
+            max_parallel: 1,
+            canaries: 1,
+            placements: nodes
+                .iter()
+                .map(|n| placement("web", &format!("web@{n}"), n))
+                .collect(),
+            store_path: "/v2".into(),
+            auto_revert: false,
+            auto_promote: false,
+            min_healthy_time: Duration::ZERO,
+            healthy_deadline: Duration::from_secs(10),
+            progress_deadline: None,
+            disruption_budget: None,
+            total_replicas: nodes.len() as u32,
+            health_checked: false,
+        }
+    }
+
+    fn sent(received: &Received) -> Vec<(String, String)> {
+        received.lock().unwrap().clone()
+    }
+
+    /// The deploy commands received once `count` arrived: the fake agents
+    /// take them off their channels in their own tasks.
+    async fn sent_at_least(received: &Received, count: usize) -> Vec<(String, String)> {
+        for _ in 0..500 {
+            if received.lock().unwrap().len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sent(received)
+    }
+
+    fn pair(node: &str, version: &str) -> (String, String) {
+        (node.to_string(), version.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_rolling_rollout_updates_one_batch_at_a_time_through_the_gate() {
+        let nodes = ["a", "b"];
+        let (state, received) = fleet(&nodes, &[]).await;
+        let raft = deployed(&nodes).await;
+        let plan = plan(UpdateStrategy::Rolling, &nodes);
+
+        let Outcome::Completed(record) = roll_out(&state, &raft, None, &plan).await.unwrap() else {
+            panic!("the rollout completes");
+        };
+        assert_eq!(record.deployed, ["a", "b"]);
+        assert_eq!(record.phase, Phase::InProgress);
+        assert_eq!(sent(&received), [pair("a", "/v2"), pair("b", "/v2")]);
+        // Completing is recorded by the reconciler: the record stays until then.
+        assert_eq!(rollout::record(&raft, "web").await, Some(record));
+    }
+
+    #[tokio::test]
+    async fn a_canary_waits_for_promotion_across_a_restart() {
+        let nodes = ["a", "b", "c"];
+        let (state, received) = fleet(&nodes, &[]).await;
+        let raft = deployed(&nodes).await;
+        let plan = plan(UpdateStrategy::Canary, &nodes);
+
+        assert!(matches!(
+            roll_out(&state, &raft, None, &plan).await.unwrap(),
+            Outcome::Waiting
+        ));
+        let record = rollout::record(&raft, "web").await.unwrap();
+        assert_eq!(record.phase, Phase::AwaitingPromotion);
+        assert_eq!(record.deployed, ["a"]);
+        assert_eq!(sent(&received), [pair("a", "/v2")]);
+        // Until promoted, it stays where it is.
+        assert!(matches!(
+            roll_out(&state, &raft, None, &plan).await.unwrap(),
+            Outcome::Waiting
+        ));
+        assert_eq!(sent(&received).len(), 1);
+
+        // A server that starts afresh on the same Raft state promotes it.
+        let (state, received) = fleet(&nodes, &[]).await;
+        report(&state, "a", "/v2").await;
+        let mut cfg: ServiceConfig = serde_json::from_value(serde_json::json!({
+            "command": "/v2",
+            "scheduling": { "update": { "strategy": "canary" } },
+        }))
+        .unwrap();
+        cfg.scheduling.replicas = 3;
+        let promoted = rollout::promote(&raft, &state, None, "web", &cfg)
+            .await
+            .unwrap();
+        assert!(promoted.is_ok(), "{promoted:?}");
+        assert_eq!(
+            rollout::record(&raft, "web").await.unwrap().phase,
+            Phase::Promoting
+        );
+        let Outcome::Completed(record) = roll_out(&state, &raft, None, &plan).await.unwrap() else {
+            panic!("the promoted canary completes");
+        };
+        assert_eq!(record.deployed, ["a", "b", "c"]);
+        assert_eq!(sent(&received), [pair("b", "/v2"), pair("c", "/v2")]);
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_batch_rolls_back_with_auto_revert() {
+        let nodes = ["a", "b"];
+        let (state, received) = fleet(&nodes, &["/v2"]).await;
+        let raft = deployed(&nodes).await;
+        let mut plan = plan(UpdateStrategy::Rolling, &nodes);
+        plan.auto_revert = true;
+        plan.healthy_deadline = Duration::from_secs(1);
+
+        let err = roll_out(&state, &raft, None, &plan).await.unwrap_err();
+        assert!(matches!(err, DeployError::RolledBack { .. }), "{err}");
+        let record = rollout::record(&raft, "web").await.unwrap();
+        assert_eq!(record.phase, Phase::RolledBack);
+        assert!(
+            record.reason.contains("not healthy within 1s"),
+            "{record:?}"
+        );
+        assert_eq!(
+            sent_at_least(&received, 2).await,
+            [pair("a", "/v2"), pair("a", "/v1")]
+        );
+        // The rolled-back version is not tried again.
+        assert!(matches!(
+            roll_out(&state, &raft, None, &plan).await.unwrap(),
+            Outcome::Waiting
+        ));
+        assert_eq!(sent(&received).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unhealthy_batch_is_left_failed_without_auto_revert() {
+        let nodes = ["a", "b"];
+        let (state, received) = fleet(&nodes, &["/v2"]).await;
+        let raft = deployed(&nodes).await;
+        let mut plan = plan(UpdateStrategy::Rolling, &nodes);
+        plan.healthy_deadline = Duration::from_secs(1);
+
+        let err = roll_out(&state, &raft, None, &plan).await.unwrap_err();
+        assert!(matches!(err, DeployError::Failed { .. }), "{err}");
+        let record = rollout::record(&raft, "web").await.unwrap();
+        assert_eq!(record.phase, Phase::Failed);
+        assert_eq!(record.version_on("a"), "/v2");
+        assert_eq!(record.version_on("b"), "/v1");
+        assert_eq!(sent(&received), [pair("a", "/v2")]);
+    }
+
+    #[tokio::test]
+    async fn the_progress_deadline_bounds_the_rollout() {
+        let nodes = ["a"];
+        let (state, _received) = fleet(&nodes, &["/v2"]).await;
+        let raft = deployed(&nodes).await;
+        let mut plan = plan(UpdateStrategy::Rolling, &nodes);
+        plan.progress_deadline = Some(Duration::from_secs(1));
+
+        let started = tokio::time::Instant::now();
+        let err = roll_out(&state, &raft, None, &plan).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(err.to_string().contains("progress deadline of 1s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn failing_a_rollout_stops_it_and_rolls_its_nodes_back() {
+        let nodes = ["a", "b"];
+        let (state, received) = fleet(&nodes, &["/v2"]).await;
+        let raft = deployed(&nodes).await;
+        let mut plan = plan(UpdateStrategy::Rolling, &nodes);
+        plan.healthy_deadline = Duration::from_secs(60);
+        let cfg: ServiceConfig =
+            serde_json::from_value(serde_json::json!({ "command": "/v2" })).unwrap();
+
+        let rolling = {
+            let (state, raft, plan) = (state.clone(), raft.clone(), plan.clone());
+            tokio::spawn(async move { roll_out(&state, &raft, None, &plan).await })
+        };
+        // Stuck in the gate of its first batch.
+        while rollout::record(&raft, "web")
+            .await
+            .is_none_or(|r| r.deployed.is_empty())
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let events = EventStore::new();
+        let failed = rollout::fail(&raft, &state, Some(&events), "web", &cfg)
+            .await
+            .unwrap();
+        assert!(failed.is_ok(), "{failed:?}");
+        let stopped = tokio::time::timeout(Duration::from_secs(5), rolling)
+            .await
+            .expect("the rollout stops at once")
+            .unwrap();
+        assert!(matches!(stopped, Err(DeployError::Stopped(_))));
+
+        let record = rollout::record(&raft, "web").await.unwrap();
+        assert_eq!(record.phase, Phase::RolledBack);
+        assert_eq!(
+            sent_at_least(&received, 2).await,
+            [pair("a", "/v2"), pair("a", "/v1")]
+        );
+        let rolled_back = events.query(None, Some("web"), 10).await;
+        assert!(
+            rolled_back.iter().any(|e| e.kind == "deploy.rolled_back"),
+            "{rolled_back:?}"
+        );
+        // Failing it again is refused.
+        assert!(
+            rollout::fail(&raft, &state, None, "web", &cfg)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_resumed_rollout_checks_its_updated_nodes_first() {
+        let nodes = ["a", "b"];
+        let (state, received) = fleet(&nodes, &[]).await;
+        let raft = deployed(&nodes).await;
+        let plan = plan(UpdateStrategy::Rolling, &nodes);
+        // A previous leader recorded `a` and stopped before it was sent.
+        rollout::modify(&raft, "web", |_| {
+            Some(Some(Record {
+                deployment_id: "d1".into(),
+                strategy: UpdateStrategy::Rolling,
+                store_path: "/v2".into(),
+                previous_store_path: "/v1".into(),
+                instances: 2,
+                deployed: vec!["a".into()],
+                phase: Phase::InProgress,
+                started: rollout::unix_now(),
+                since: rollout::unix_now(),
+                reason: String::new(),
+            }))
+        })
+        .await
+        .unwrap();
+        // `a` comes back with the version from its desired state.
+        let resumed = {
+            let (state, raft, plan) = (state.clone(), raft.clone(), plan.clone());
+            tokio::spawn(async move { roll_out(&state, &raft, None, &plan).await })
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(sent(&received).is_empty(), "b waits for a");
+        report(&state, "a", "/v2").await;
+        let Outcome::Completed(record) = resumed.await.unwrap().unwrap() else {
+            panic!("the resumed rollout completes");
+        };
+        assert_eq!(record.deployment_id, "d1");
+        assert_eq!(sent(&received), [pair("b", "/v2")]);
+    }
+
+    #[tokio::test]
+    async fn a_closed_disruption_budget_starts_nothing() {
+        let nodes = ["a"];
+        let (state, received) = fleet(&nodes, &[]).await;
+        let raft = deployed(&nodes).await;
+        let mut plan = plan(UpdateStrategy::Rolling, &nodes);
+        plan.disruption_budget =
+            Some(serde_json::from_value(serde_json::json!({ "maxUnavailable": 0 })).unwrap());
+        assert!(matches!(
+            roll_out(&state, &raft, None, &plan).await,
+            Err(DeployError::DisruptionBudgetViolation(_))
+        ));
+        assert!(rollout::record(&raft, "web").await.is_none());
+        assert!(sent(&received).is_empty());
+    }
+
+    #[tokio::test]
+    async fn running_replicas_pass_the_gate_only_without_probes() {
+        let (state, _received) = fleet(&["n1"], &[]).await;
+        let nodes = ["n1".to_string()];
+        let gate = |health_checked, version| {
             wait_healthy(
                 &state,
                 "web",
                 health_checked,
-                &placements,
+                &nodes,
+                version,
                 Duration::ZERO,
                 Duration::from_millis(1500),
             )
         };
         // Running and never probed: unknown health only blocks probed services.
-        assert!(gate(false).await.is_ok());
-        assert!(matches!(gate(true).await, Err(DeployError::HealthTimeout)));
-    }
-
-    #[tokio::test]
-    async fn blue_green_empty_plan_is_noop() {
-        // No placements means nothing to cut over — must succeed trivially.
-        let state = FleetState::new();
-        let plan = blue_green_plan(vec![]);
-        assert!(execute_blue_green(&state, "dep-bg", &plan).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn blue_green_unreachable_green_aborts_cutover() {
-        // If a green node cannot be reached the whole cutover must abort with a
-        // Reverted error rather than reporting a partial success.
-        let state = FleetState::new();
-        let plan = blue_green_plan(vec![placement("web", "i0", "missing-node")]);
-        let result = execute_blue_green(&state, "dep-bg", &plan).await;
-        assert!(matches!(result, Err(DeployError::Reverted(_))));
-    }
-
-    #[tokio::test]
-    async fn blue_green_unhealthy_green_aborts_cutover() {
-        // Green never reports healthy (no connected agents), so the health gate
-        // times out and the cutover is aborted as Reverted, not HealthTimeout.
-        let state = FleetState::new();
-        // Two placements to exercise the multi-node abort path; both target
-        // nodes are absent so send_to_agent fails on the first, which is the
-        // unreachable path. To exercise the health-gate abort specifically we
-        // would need a connected agent that never reports healthy, which the
-        // in-memory FleetState cannot simulate here; the unreachable test above
-        // covers the abort-and-revert wiring end to end.
-        let plan = blue_green_plan(vec![
-            placement("web", "i0", "missing-a"),
-            placement("web", "i1", "missing-b"),
-        ]);
-        let result = execute_blue_green(&state, "dep-bg", &plan).await;
-        assert!(matches!(result, Err(DeployError::Reverted(_))));
+        assert!(gate(false, None).await.is_ok());
+        assert!(gate(false, Some("/v1")).await.is_ok());
+        assert!(matches!(
+            gate(true, None).await,
+            Err(DeployError::HealthTimeout)
+        ));
+        // Another version does not count.
+        assert!(matches!(
+            gate(false, Some("/v2")).await,
+            Err(DeployError::HealthTimeout)
+        ));
     }
 }
