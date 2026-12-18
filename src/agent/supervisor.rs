@@ -810,12 +810,44 @@ fn build_netns_directive(spec: &ServiceSpec) -> String {
     }
 }
 
+/// One `Environment=` line, quoted when the value needs it. Names that are
+/// not plain and values with control characters (which would end the
+/// line, adding directives) are left out.
+fn env_line(key: &str, value: &str) -> Option<String> {
+    let plain_key = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
+    if !plain_key || value.chars().any(char::is_control) {
+        tracing::warn!(variable = %key, "Leaving out an environment variable systemd cannot take");
+        return None;
+    }
+    let needs_quotes = value
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '"' | '\\' | '\'' | '%' | '$'));
+    if !needs_quotes {
+        return Some(format!("Environment={key}={value}"));
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    for c in value.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            // Specifiers.
+            '%' => quoted.push_str("%%"),
+            c => quoted.push(c),
+        }
+    }
+    Some(format!("Environment=\"{key}={quoted}\""))
+}
+
 /// Build environment variable lines for a systemd unit file.
 fn build_env_lines(spec: &ServiceSpec) -> String {
-    let mut env_entries: Vec<String> = spec
-        .environment
-        .iter()
-        .map(|(k, v)| format!("Environment={k}={v}"))
+    let mut env: Vec<(&String, &String)> = spec.environment.iter().collect();
+    env.sort();
+    let mut env_entries: Vec<String> = env
+        .into_iter()
+        .filter_map(|(k, v)| env_line(k, v))
         .collect();
 
     // SPIFFE Workload API socket path
@@ -1139,6 +1171,28 @@ mod tests {
             .insert("MY_VAR".to_string(), "my_value".to_string());
         let lines = build_env_lines(&spec);
         assert!(lines.contains("Environment=MY_VAR=my_value"));
+    }
+
+    #[test]
+    fn env_values_are_quoted_for_systemd() {
+        let mut spec = native_spec("etl", "/bin/etl", "/nix/store/x");
+        for (k, v) in [
+            ("DISPATCH_PLAIN", "abc"),
+            ("DISPATCH_SPACED", "two words"),
+            ("DISPATCH_QUOTED", r#"say "hi" \ 100%"#),
+            ("DISPATCH_NEWLINE", "a\nExecStartPre=/bin/evil"),
+            ("BAD KEY", "x"),
+        ] {
+            spec.environment.insert(k.to_string(), v.to_string());
+        }
+        let lines = build_env_lines(&spec);
+        assert!(lines.contains("Environment=DISPATCH_PLAIN=abc\n"));
+        assert!(lines.contains(r#"Environment="DISPATCH_SPACED=two words""#));
+        assert!(lines.contains(r#"Environment="DISPATCH_QUOTED=say \"hi\" \\ 100%%""#));
+        // A value cannot add directives, nor can a name.
+        assert!(!lines.contains("DISPATCH_NEWLINE"));
+        assert!(!lines.contains("ExecStartPre"));
+        assert!(!lines.contains("BAD KEY"));
     }
 
     #[test]
