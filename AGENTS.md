@@ -32,6 +32,8 @@ check.
 - **Async**: tokio throughout. `tokio::spawn` for background tasks.
 - **Logging**: `tracing` macros only (`info!`, `warn!`, `error!`) with structured fields.
   Never `println!` — stdout is reserved for user-facing output (e.g. token generation).
+  With `--otlp-endpoint`, INFO+ spans under `ekafleet::*` (and events in them) are
+  exported (`src/telemetry/`): keep secrets out of span and event fields.
 - **CLI**: `clap` derive with `#[arg(long, env = "...")]` for env var support.
 - **Crypto**: `ring` for cryptographic operations. TLS uses `crate::tls::provider()`
   (aws-lc-rs, hybrid post-quantum key exchange); never `rustls::crypto::ring`. Wrap key material in `zeroize::Zeroizing<T>`.
@@ -211,7 +213,7 @@ src/
 │   ├── mtls.rs          # mTLS + SPIFFE ID extraction from peer certs
 │   ├── listener.rs      # Proxy listener management
 │   ├── standalone.rs    # Standalone proxy process mode
-│   └── tracing_ctx.rs   # Distributed tracing context propagation
+│   └── tracing_ctx.rs   # Proxy request spans; trace context to the upstream
 ├── policy/
 │   ├── mod.rs           # Policy module
 │   └── nftables.rs      # Opt-in `inet ekafleet` tables: allowedCallers + egressRules per network
@@ -226,18 +228,25 @@ src/
 │   ├── consensus.rs     # openraft consensus over the encrypted storage
 │   ├── state.rs         # FleetStateMachine (deployments, secrets, DNS, KV, cloud instances, namespace IPs)
 │   └── storage.rs       # Encrypted log + snapshot persistence (AES-256-GCM)
-└── spiffe/
-    ├── mod.rs           # SPIFFE module
-    ├── workload_api.rs  # Workload API manager (SVID store, trust bundles)
-    ├── workload_server.rs # gRPC Workload API v2 server
-    ├── workload_attestor.rs # Cgroup-based PID→service attestation (no env var fallback)
-    └── socket.rs        # Unix domain socket management
+├── spiffe/
+│   ├── mod.rs           # SPIFFE module
+│   ├── workload_api.rs  # Workload API manager (SVID store, trust bundles)
+│   ├── workload_server.rs # gRPC Workload API v2 server
+│   ├── workload_attestor.rs # Cgroup-based PID→service attestation (no env var fallback)
+│   └── socket.rs        # Unix domain socket management
+└── telemetry/
+    ├── mod.rs           # Opt-in OTLP trace export: flags, resource, subscriber setup
+    ├── export.rs        # OTLP gRPC + HTTP exporters over the shared TLS provider
+    ├── propagation.rs   # W3C trace context in headers, gRPC metadata, ServerMessage
+    ├── grpc.rs          # A span per gRPC request (tower service)
+    └── rest.rs          # A span per REST request (axum middleware)
 
 nix/
 ├── module.nix           # NixOS module (server + agent + ca-signer + workload-api + proxy services)
 ├── package.nix          # Package derivation
 ├── overlay.nix          # Nixpkgs overlay
 ├── dev-shell.nix        # Development shell
+├── options-doc.nix      # Generated option references (docs-src/reference/generated) + staleness check
 ├── lib/
 │   ├── fleet-module.nix # Typed fleet config schema (NixOS-style options)
 │   ├── eval-fleet.nix   # Fleet config evaluation helper
@@ -249,6 +258,7 @@ examples/
 ├── single-cloud/        # AWS with autoscaled worker pool
 ├── multi-cloud/         # Multi-region across AWS + GCP
 ├── standalone-nonnixos/ # Agent on non-NixOS host with Nix
+├── ha-cluster/          # 3 Raft servers + 2 workers via the NixOS module (VM-tested)
 └── custodial-hosting/   # Multi-tenant hosting platform using service catalog
 
 tests/
@@ -257,7 +267,8 @@ tests/
 ├── workflow_apply.rs    # Apply/rollback/closures through the production server
 ├── workflow_join.rs     # Join-token bootstrap, node identity
 ├── workflow_state.rs    # Durable state across restarts
-└── workflow_ha.rs       # 3-server failover
+├── workflow_ha.rs       # 3-server failover
+└── workflow_otlp.rs     # OTLP export + trace propagation against collector stubs
 ```
 
 ## gRPC / Proto
@@ -280,11 +291,11 @@ tests/
   policy, config, rbac, secrets, CA, seal, supervisor, attestor, OCI, etc.)
 - Integration tests: `tests/cli.rs` (assert_cmd, 40 tests), `tests/server_agent.rs`
   (gRPC workflows with TLS + RBAC, 26 tests) and `tests/workflow_*.rs` (apply, join, state,
-  HA — these boot the production server path)
+  HA, OTLP — these boot the production server path)
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, otlp, ha-example), plus the `options-docs` staleness check
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths
@@ -305,6 +316,9 @@ After every edit, before committing:
 1. `nix develop --command cargo build` — fix all warnings
 2. `nix develop --command cargo clippy -- -D warnings` — fix all clippy lints
 3. `nix fmt .` — format Rust and Nix files
+4. Changed options in `nix/module.nix` or `nix/lib/fleet-module.nix`? Run
+   `nix run .#update-options-docs` and commit `docs-src/reference/generated/`
+   (the `options-docs` check fails otherwise)
 
 Do not commit with attribution lines (no `Co-Authored-By`).
 

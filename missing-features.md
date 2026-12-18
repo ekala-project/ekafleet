@@ -316,7 +316,13 @@ Running the module on every `plan`/`apply` was considered and not done: pure
 flake evaluation cannot import a module from outside the flake, so it would need
 the module and nixpkgs `lib` shipped as a locked flake in the package.
 
-Follow-up: there is no generated options reference.
+The options reference is generated from the module
+(`nix/options-doc.nix`, `nixosOptionsDoc`) into
+`docs-src/reference/generated/fleet-options.md`, next to the NixOS module's
+(`nixos-options.md`). The `options-docs` check fails when the committed pages
+are stale; `nix run .#update-options-docs` regenerates them. Follow-up: many
+schema options still have no description and are listed with their type and
+default only.
 
 ### ~~P2.8 No CLI context/config file~~ (Done)
 
@@ -390,6 +396,18 @@ Follow-ups:
 - [x] Constant-time comparison for bearer tokens: the ACL token store is keyed
   by SHA-256 digest, so lookups compare fixed-length digest bytes, and the
   persisted `tokens.json` no longer stores raw secrets.
+- [x] Tracing: opt-in OTLP trace export (gRPC or HTTP/protobuf, headers, CA
+  bundle) from the server, agent and proxy (`src/telemetry/`,
+  `services.ekafleet.otlp`). W3C trace context continues callers' traces into
+  the server's gRPC and REST spans, rides `ServerMessage.trace_context` to the
+  agent, and passes through the proxy to upstreams. Tests:
+  `tests/workflow_otlp.rs` (collector stubs), the `otlp` VM test. Traces only;
+  no OTLP metrics or logs.
+- [x] Docs: option references generated from `nix/module.nix` and
+  `nix/lib/fleet-module.nix`, with a staleness check (see P2.7).
+- [x] Examples: `examples/ha-cluster` (three Raft servers, two workers, web →
+  backend over fleet DNS, a Workload API client), run as written by the
+  `ha-example` VM test.
 
 ---
 
