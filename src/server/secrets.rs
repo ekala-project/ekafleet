@@ -211,8 +211,8 @@ impl SecretPublisher {
                     .ingress
                     .values()
                     .filter(|route| route.served_by(&node.node_id, &node.pool))
-                    .filter_map(|route| route.tls.as_ref())
-                    .flat_map(|tls| [tls.cert_secret.clone(), tls.key_secret.clone()])
+                    .filter_map(|route| route.tls.as_ref()?.secrets(&route.host))
+                    .flat_map(|(cert, key)| [cert, key])
                     .collect();
                 names.sort();
                 names.dedup();
@@ -284,11 +284,14 @@ pub async fn missing_secret_warnings(
             ));
         }
     }
+    // Certificates of `tls.acme` routes are the ACME manager's to store.
     let mut certificates: Vec<(&String, &String)> = config
         .ingress
         .iter()
         .filter_map(|(name, route)| Some((name, route.tls.as_ref()?)))
+        .filter(|(_, tls)| !tls.acme)
         .flat_map(|(name, tls)| [(name, &tls.cert_secret), (name, &tls.key_secret)])
+        .filter_map(|(name, secret)| Some((name, secret.as_ref()?)))
         .collect();
     certificates.sort();
     for (route, secret) in certificates {
@@ -414,9 +417,17 @@ fn check_names(service: &str, secret: &str) -> Result<(), Status> {
 }
 
 impl FleetControlService {
-    /// Refuse to write a secret the applied configuration declares dynamic:
-    /// its value belongs to the lease manager.
-    async fn refuse_dynamic(&self, service: &str, secret: &str) -> Result<(), Status> {
+    /// Refuse to write a secret whose value belongs to the server: one the
+    /// applied configuration declares dynamic (the lease manager's), or
+    /// an ACME account, certificate or key (the ACME manager's).
+    async fn refuse_managed(&self, service: &str, secret: &str) -> Result<(), Status> {
+        if service == crate::secrets::FLEET_SCOPE && secret.starts_with(crate::secrets::ACME_PREFIX)
+        {
+            return Err(Status::failed_precondition(format!(
+                "{service}/{secret} is kept by the ACME manager for `tls.acme` ingress routes \
+                 (see `ekafleet certificates`)"
+            )));
+        }
         let config = self
             .raft_state
             .current_config()
@@ -450,7 +461,7 @@ impl FleetControlService {
         let req = request.get_ref();
         let resource = format!("{}/{}", req.service_name, req.secret_name);
         check_names(&req.service_name, &req.secret_name)?;
-        self.refuse_dynamic(&req.service_name, &req.secret_name)
+        self.refuse_managed(&req.service_name, &req.secret_name)
             .await?;
         if req.value.is_empty() {
             return Err(Status::invalid_argument("secret value is empty"));
@@ -545,7 +556,7 @@ impl FleetControlService {
         require_permission(&request, Permission::ManageSecrets)?;
         let req = request.get_ref();
         check_names(&req.service_name, &req.secret_name)?;
-        self.refuse_dynamic(&req.service_name, &req.secret_name)
+        self.refuse_managed(&req.service_name, &req.secret_name)
             .await?;
         self.require_service_access(&request, &req.service_name)
             .await?;
@@ -607,7 +618,7 @@ impl FleetControlService {
         require_permission(&request, Permission::ManageSecrets)?;
         let req = request.get_ref();
         check_names(&req.service_name, &req.secret_name)?;
-        self.refuse_dynamic(&req.service_name, &req.secret_name)
+        self.refuse_managed(&req.service_name, &req.secret_name)
             .await?;
         self.require_service_access(&request, &req.service_name)
             .await?;

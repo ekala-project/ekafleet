@@ -53,6 +53,10 @@ pub struct FleetConfig {
     /// HTTP routes served by the ingress proxy of selected nodes.
     #[serde(default)]
     pub ingress: HashMap<String, IngressRouteConfig>,
+    /// The ACME account certificates of `tls.acme` routes are ordered
+    /// with.
+    #[serde(default)]
+    pub acme: Option<AcmeConfig>,
 }
 
 /// An HTTP route from the ingress proxy to a fleet service.
@@ -119,14 +123,66 @@ pub enum IngressAffinity {
     ClientIp,
 }
 
-/// Names of static secrets in the `_fleet` scope holding PEM.
+/// A route's certificate: static secrets in the `_fleet` scope holding
+/// PEM, or one the server obtains over ACME (`acme`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct IngressTls {
     /// The certificate chain, leaf first.
-    pub cert_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_secret: Option<String>,
     /// The private key (PKCS#8, PKCS#1 or SEC1).
-    pub key_secret: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_secret: Option<String>,
+    /// Obtain and renew the certificate from the fleet's `acme` directory
+    /// (HTTP-01), instead of the secrets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acme: bool,
+}
+
+impl IngressTls {
+    /// The `_fleet` secrets holding the certificate chain and key of a
+    /// route for `host`: the configured ones, or those the ACME manager
+    /// keeps for the host. `None` for an invalid (unvalidated) setting.
+    pub fn secrets(&self, host: &str) -> Option<(String, String)> {
+        if self.acme {
+            Some((
+                crate::secrets::acme_cert_secret(host),
+                crate::secrets::acme_key_secret(host),
+            ))
+        } else {
+            Some((self.cert_secret.clone()?, self.key_secret.clone()?))
+        }
+    }
+}
+
+/// The ACME account the server orders certificates of `tls.acme` routes
+/// with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AcmeConfig {
+    /// Directory URL of the certificate authority (`https://`).
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// Contact address registered with the account, for expiry and
+    /// policy notices.
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Agreement to the certificate authority's terms of service, which
+    /// it requires to open an account.
+    #[serde(default)]
+    pub terms_of_service_agreed: bool,
+    /// PEM of the CA certificates the directory's HTTPS certificate
+    /// chains to, instead of the system's (a private ACME server).
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+}
+
+/// Let's Encrypt's production directory.
+pub const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+
+fn default_acme_directory() -> String {
+    DEFAULT_ACME_DIRECTORY.to_string()
 }
 
 fn default_ingress_path() -> String {
@@ -1887,10 +1943,27 @@ fn validate_ingress(config: &FleetConfig, errors: &mut Vec<String>) {
             ));
         }
         if let Some(tls) = &route.tls {
-            for secret in [&tls.cert_secret, &tls.key_secret] {
-                if let Err(e) = crate::secrets::validate_name("secret", secret) {
-                    errors.push(format!("{at}: tls: {e}"));
+            match (&tls.cert_secret, &tls.key_secret, tls.acme) {
+                (Some(cert), Some(key), false) => {
+                    for secret in [cert, key] {
+                        if let Err(e) = crate::secrets::validate_name("secret", secret) {
+                            errors.push(format!("{at}: tls: {e}"));
+                        }
+                        if secret.starts_with(crate::secrets::ACME_PREFIX) {
+                            errors.push(format!(
+                                "{at}: tls: secret '{secret}' is in the ACME manager's '{}' names",
+                                crate::secrets::ACME_PREFIX
+                            ));
+                        }
+                    }
                 }
+                (None, None, true) => validate_acme_host(&at, &route.host, config, errors),
+                (_, _, true) => errors.push(format!(
+                    "{at}: tls: acme and certSecret/keySecret are exclusive"
+                )),
+                _ => errors.push(format!(
+                    "{at}: tls needs certSecret and keySecret, or acme = true"
+                )),
             }
             if let Some((other, other_tls)) = certificates.insert(route.host.as_str(), (name, tls))
                 && other_tls != tls
@@ -1918,6 +1991,67 @@ fn validate_ingress(config: &FleetConfig, errors: &mut Vec<String>) {
             if node.is_empty() {
                 errors.push(format!("{at}: node names must not be empty"));
             }
+        }
+    }
+}
+
+/// A `tls.acme` route's host: one name the certificate authority can
+/// reach over HTTP, short enough for its secret names, with an account.
+fn validate_acme_host(at: &str, host: &str, config: &FleetConfig, errors: &mut Vec<String>) {
+    if host == "*" || !host.contains('.') {
+        errors.push(format!(
+            "{at}: tls.acme needs a fully qualified host name, not '{host}'"
+        ));
+    } else if let Err(e) =
+        crate::secrets::validate_name("secret", &crate::secrets::acme_next_key_secret(host))
+    {
+        errors.push(format!("{at}: tls.acme: host '{host}' is too long ({e})"));
+    }
+    if config.acme.is_none() {
+        errors.push(format!("{at}: tls.acme needs the fleet's `acme` settings"));
+    }
+}
+
+/// The fleet's `acme` settings.
+fn validate_acme(config: &FleetConfig, errors: &mut Vec<String>) {
+    let Some(acme) = &config.acme else {
+        return;
+    };
+    let at = "acme";
+    match acme.directory.strip_prefix("https://") {
+        Some(rest)
+            if !rest.is_empty()
+                && !rest.starts_with('/')
+                && !acme.directory.contains(char::is_whitespace) => {}
+        _ => errors.push(format!(
+            "{at}: directory '{}' must be an https:// URL",
+            acme.directory
+        )),
+    }
+    if !acme.terms_of_service_agreed {
+        errors.push(format!(
+            "{at}: termsOfServiceAgreed must be true (the certificate authority requires it)"
+        ));
+    }
+    if let Some(email) = &acme.email {
+        let valid = email.len() <= 254
+            && email.split_once('@').is_some_and(|(user, domain)| {
+                !user.is_empty()
+                    && domain.contains('.')
+                    && is_hostname(&domain.to_ascii_lowercase())
+            })
+            && !email.contains(|c: char| c.is_whitespace() || c.is_control() || c == ',');
+        if !valid {
+            errors.push(format!("{at}: email '{email}' is not an e-mail address"));
+        }
+    }
+    if let Some(pem) = &acme.ca_cert {
+        use rustls_pki_types::pem::PemObject;
+        let certs: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap_or_default();
+        if certs.is_empty() {
+            errors.push(format!("{at}: caCert must hold PEM certificates"));
         }
     }
 }
@@ -1965,6 +2099,7 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
     validate_external_services(config, &mut errors);
     validate_federation(config, &mut errors);
     validate_ingress(config, &mut errors);
+    validate_acme(config, &mut errors);
 
     validate_alerts(config, &mut errors);
     validate_namespaces_and_admission(config, &mut errors);
@@ -2265,6 +2400,16 @@ mod nix_module_tests {
             "admissionWebhooks": [],
             "policies": [],
             "webhooks": [],
+            "acme": {
+                "directory": "https://acme-staging-v02.api.letsencrypt.org/directory",
+                "email": null, "termsOfServiceAgreed": true, "caCert": null
+            },
+            "ingress": {"site": {
+                "host": "www.example.com", "path": "/", "service": "api", "port": "http",
+                "pools": [], "nodes": [], "split": [], "rateLimit": null, "affinity": null,
+                "tcpPort": null, "allowedCallers": [],
+                "tls": {"certSecret": null, "keySecret": null, "acme": true}
+            }},
             "namespaces": {"shop": {"quota": {
                 "cpu": 500, "memory": null, "disk": null, "instances": null, "services": null
             }}},
@@ -2365,6 +2510,7 @@ mod nix_module_tests {
         assert_eq!(svc.scheduling.job_type, JobType::Service);
         assert_eq!(svc.scheduling.update.strategy, UpdateStrategy::Rolling);
         assert_eq!(svc.ports["http"].port, 8080);
+        assert!(config.ingress["site"].tls.as_ref().unwrap().acme);
     }
 
     #[test]
@@ -2556,6 +2702,101 @@ mod nix_module_tests {
         ] {
             assert!(errors.contains(expected), "{expected}: {errors}");
         }
+    }
+
+    #[test]
+    fn acme_routes_are_validated() {
+        let ca = rcgen::generate_simple_self_signed(vec!["ca".into()])
+            .unwrap()
+            .cert
+            .pem();
+        let config = |acme: serde_json::Value, ingress: serde_json::Value| -> FleetConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "domain": "fleet.test",
+                "services": {"web": {"command": "/bin/web", "ports": {"http": {"port": 8080}}}},
+                "acme": acme,
+                "ingress": ingress,
+            }))
+            .unwrap()
+        };
+        let ok = config(
+            serde_json::json!({"email": "ops@example.com", "termsOfServiceAgreed": true, "caCert": ca}),
+            serde_json::json!({
+                "site": {"host": "www.example.com", "service": "web", "port": "http", "tls": {"acme": true}},
+                "api": {"host": "www.example.com", "path": "/api", "service": "web", "port": "http",
+                        "tls": {"acme": true, "certSecret": null, "keySecret": null}},
+            }),
+        );
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        let acme = ok.acme.as_ref().unwrap();
+        assert_eq!(acme.directory, DEFAULT_ACME_DIRECTORY);
+        assert_eq!(
+            ok.ingress["site"]
+                .tls
+                .as_ref()
+                .unwrap()
+                .secrets("www.example.com"),
+            Some((
+                "acme.www.example.com.crt".to_string(),
+                "acme.www.example.com.key".to_string()
+            ))
+        );
+        // No acme settings are needed without acme routes.
+        let plain = config(serde_json::Value::Null, serde_json::json!({}));
+        assert!(validate(&plain).is_ok(), "{:?}", validate(&plain));
+
+        let long = format!("{}.example.com", "a".repeat(60) + "." + &"b".repeat(60));
+        let bad = config(
+            serde_json::json!({"directory": "http://ca.test/dir", "email": "not an address",
+                               "caCert": "junk"}),
+            serde_json::json!({
+                "any": {"host": "*", "service": "web", "port": "http", "tls": {"acme": true}},
+                "both": {"host": "b.example.com", "service": "web", "port": "http",
+                         "tls": {"acme": true, "certSecret": "b-crt", "keySecret": "b-key"}},
+                "neither": {"host": "c.example.com", "service": "web", "port": "http", "tls": {}},
+                "half": {"host": "d.example.com", "service": "web", "port": "http",
+                         "tls": {"certSecret": "d-crt"}},
+                "short": {"host": "localhost", "service": "web", "port": "http", "tls": {"acme": true}},
+                "long": {"host": long, "service": "web", "port": "http", "tls": {"acme": true}},
+                "reserved": {"host": "e.example.com", "service": "web", "port": "http",
+                             "tls": {"certSecret": "acme.e.example.com.crt", "keySecret": "e-key"}},
+                "tcp": {"service": "web", "port": "http", "tcpPort": 5432, "tls": {"acme": true}},
+                "mixed-a": {"host": "f.example.com", "service": "web", "port": "http", "tls": {"acme": true}},
+                "mixed-b": {"host": "f.example.com", "path": "/b", "service": "web", "port": "http",
+                            "tls": {"certSecret": "f-crt", "keySecret": "f-key"}},
+            }),
+        );
+        let errors = validate(&bad).unwrap_err().join("\n");
+        for expected in [
+            "acme: directory 'http://ca.test/dir' must be an https:// URL",
+            "acme: termsOfServiceAgreed must be true",
+            "acme: email 'not an address' is not an e-mail address",
+            "acme: caCert must hold PEM certificates",
+            "'any': tls.acme needs a fully qualified host name, not '*'",
+            "'both': tls: acme and certSecret/keySecret are exclusive",
+            "'neither': tls needs certSecret and keySecret, or acme = true",
+            "'half': tls needs certSecret and keySecret, or acme = true",
+            "'short': tls.acme needs a fully qualified host name, not 'localhost'",
+            "'long': tls.acme: host",
+            "'reserved': tls: secret 'acme.e.example.com.crt' is in the ACME manager's 'acme.' names",
+            "'tcp': tls applies to HTTP routes, not tcpPort",
+            "ingress 'mixed-a' and 'mixed-b' serve host f.example.com with different certificates",
+        ] {
+            assert!(errors.contains(expected), "{expected}: {errors}");
+        }
+
+        // acme routes need the fleet's acme settings.
+        let unset = config(
+            serde_json::Value::Null,
+            serde_json::json!({"site": {"host": "www.example.com", "service": "web", "port": "http",
+                                        "tls": {"acme": true}}}),
+        );
+        let errors = validate(&unset).unwrap_err().join("\n");
+        assert!(
+            errors.contains("'site': tls.acme needs the fleet's `acme` settings"),
+            "{errors}"
+        );
     }
 
     #[test]

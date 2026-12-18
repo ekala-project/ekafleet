@@ -400,6 +400,10 @@ enum Command {
     /// Resource utilization report
     Capacity {},
 
+    /// ACME certificates of `tls.acme` ingress routes: state, expiry,
+    /// renewal time and the last error
+    Certificates {},
+
     /// Service placement listing
     Services {},
 
@@ -1394,6 +1398,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Rollback { to } => commands::cmd_rollback(to, server).await?,
 
         Command::Capacity {} => commands::cmd_capacity(server).await?,
+        Command::Certificates {} => commands::cmd_certificates(server, &cli.output).await?,
 
         Command::Services {} => commands::cmd_services(server).await?,
 

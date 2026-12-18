@@ -19,6 +19,30 @@ pub const MAX_SECRET_SIZE: usize = 64 * 1024;
 /// no agent receives: `ekafleet secret set _fleet <name>`.
 pub const FLEET_SCOPE: &str = "_fleet";
 
+/// Prefix of the `_fleet` secrets the ACME manager keeps (see
+/// `server::acme`): its account and each host's certificate and key.
+/// Users can't set, delete or roll them back.
+pub const ACME_PREFIX: &str = "acme.";
+
+/// `_fleet` secret holding the ACME account's credentials (its key).
+pub const ACME_ACCOUNT_SECRET: &str = "acme.account";
+
+/// `_fleet` secret holding the certificate chain issued for `host`.
+pub fn acme_cert_secret(host: &str) -> String {
+    format!("{ACME_PREFIX}{host}.crt")
+}
+
+/// `_fleet` secret holding the private key of `host`'s certificate.
+pub fn acme_key_secret(host: &str) -> String {
+    format!("{ACME_PREFIX}{host}.key")
+}
+
+/// `_fleet` secret holding the key of the certificate being ordered for
+/// `host`, until it is issued.
+pub fn acme_next_key_secret(host: &str) -> String {
+    format!("{ACME_PREFIX}{host}.next.key")
+}
+
 /// Check a secret or service name used as a file name on agents: 1–128 of
 /// `[A-Za-z0-9._-]`, not starting with a dot.
 pub fn validate_name(kind: &str, name: &str) -> Result<(), String> {

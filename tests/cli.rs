@@ -372,6 +372,26 @@ fn capacity_fails_without_server() {
     ekafleet().args(["capacity"]).assert().failure();
 }
 
+// ─── Certificates subcommand ────────────────────────────────────────
+
+#[test]
+fn certificates_help() {
+    ekafleet()
+        .args(["certificates", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ACME certificates"))
+        .stdout(predicate::str::contains("--output"));
+}
+
+#[test]
+fn certificates_fails_without_server() {
+    ekafleet()
+        .args(["certificates", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure();
+}
+
 // ─── Services subcommand ────────────────────────────────────────────
 
 #[test]

@@ -221,6 +221,16 @@ Resource utilization report. Shows aggregate available CPU, memory, and disk acr
 ekafleet capacity
 ```
 
+### `ekafleet certificates`
+
+ACME certificates of the `tls.acme` ingress routes: each host's state (`pending`, `ordering`, `valid`, `failed`, `expired`), expiry, renewal time, and, after a failure, the failure count, next attempt and last error. `--output json` gives the fields of `GET /v1/certificates` (times in Unix seconds, `null` when unset). Needs `viewer`. See [ACME Certificates](../operations/proxy.md#acme-certificates).
+
+```
+ekafleet certificates
+HOST                             STATE     EXPIRES               RENEWS                NOTE
+shop.example.com                 valid     2027-03-17 10:02:11Z  2027-02-15 10:02:11Z
+```
+
 ### `ekafleet services`
 
 Service placement listing. Shows every service instance with its state and health per node.
@@ -448,7 +458,7 @@ ekafleet secret leases [SERVICE]                    # dynamic secrets' database 
 ekafleet secret revoke <SERVICE> <NAME>             # drop a dynamic user, issue a new one
 ```
 
-Dynamic secrets (database credentials from a secret engine) are issued and renewed by the server; `set`, `delete` and `rollback` refuse them.
+Dynamic secrets (database credentials from a secret engine) are issued and renewed by the server; `set`, `delete` and `rollback` refuse them. So are the `_fleet` secrets named `acme.*`, which hold the certificates of `tls.acme` ingress routes.
 
 Fleet-level secrets (such as event webhook signing keys) use the reserved service name `_fleet`.
 
@@ -580,6 +590,7 @@ All endpoints are served on the HTTP listen address (default `0.0.0.0:7402`). Al
 | `GET /v1/deployments` | Deployment history |
 | `GET /v1/deployments/:service` | Per-service deployment history |
 | `GET /v1/cloud/instances` | Cloud-provisioned VM instances |
+| `GET /v1/certificates` | ACME certificates of `tls.acme` ingress hosts |
 | `GET /v1/watch` | SSE event stream |
 | `GET /v1/query` | Metric query (params: `metric`, `service`, `node`) |
 | `GET /v1/kv/:key` | Read a key from the KV store |

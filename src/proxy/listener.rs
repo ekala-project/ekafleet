@@ -18,6 +18,9 @@ use crate::proxy::router::ProxyRouter;
 use crate::proxy::tls::IngressTls;
 use crate::proxy::upstream::UpstreamPool;
 
+/// Where HTTP-01 challenges are fetched (RFC 8555 §8.3).
+pub const ACME_CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
+
 /// HTTP reverse proxy listener that routes requests to backend services
 /// based on the ProxyRouter configuration. Supports all HTTP methods,
 /// headers, request bodies, circuit breaking, and retries.
@@ -290,6 +293,28 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl In
     let query = req.uri().query().map(|q| q.to_string());
     let method = req.method().clone();
     let conn = req.extensions().get::<ConnInfo>().cloned();
+
+    // HTTP-01 challenges of pending ACME orders, ahead of routing (and of
+    // the redirect of TLS routes to HTTPS).
+    if let Some(token) = path.strip_prefix(ACME_CHALLENGE_PATH)
+        && (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        && !conn.as_ref().is_some_and(|c| c.tls)
+        && let Some(key_authorization) = state
+            .routes
+            .acme_challenge(
+                &super::router::host_without_port(&host).to_ascii_lowercase(),
+                token,
+            )
+            .await
+    {
+        tracing::info!(host = %host, token = %token, "Answered an ACME challenge");
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+            key_authorization,
+        )
+            .into_response();
+    }
+
     let client_ip = conn
         .as_ref()
         .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |c| c.client.ip());

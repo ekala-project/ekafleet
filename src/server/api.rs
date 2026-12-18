@@ -2372,6 +2372,20 @@ impl FleetControl for FleetControlService {
         .await
         .map(Response::new)
     }
+
+    async fn list_certificates(
+        &self,
+        request: Request<crate::proto::ListCertificatesRequest>,
+    ) -> Result<Response<crate::proto::ListCertificatesResponse>, Status> {
+        require_fleet_permission(&request, Permission::Read)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Ok(Response::new(crate::proto::ListCertificatesResponse {
+            certificates: super::acme::certificate_statuses(&self.raft_state, now).await,
+        }))
+    }
 }
 
 impl FleetControlService {
@@ -2690,6 +2704,9 @@ pub async fn serve_grpc(
         .binary_cache
         .is_some()
         .then(|| service.data_dir.join("gcroots"));
+    // Kept across terms: it caches the ACME account's client.
+    let acme_backend: Arc<dyn super::acme::AcmeBackend> =
+        Arc::new(super::acme::InstantAcmeBackend::default());
     leadership.spawn_terms(
         shutdown.clone(),
         move |term| {
@@ -2745,6 +2762,15 @@ pub async fn serve_grpc(
                 secret_store: secret_store.clone(),
                 backend: Arc::new(crate::secrets::dynamic::Databases),
             }
+            .spawn(term.clone());
+            super::acme::AcmeManager::new(
+                raft_state.clone(),
+                state.clone(),
+                events.clone(),
+                fleet_key.clone(),
+                secret_store.clone(),
+                acme_backend.clone(),
+            )
             .spawn(term.clone());
             super::webhook::EventNotifier {
                 events: events.clone(),

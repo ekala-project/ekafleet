@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 use super::l4::TcpRoutes;
 use super::ratelimit::{RateLimitConfig, RateLimiter};
 use super::router::ProxyRouter;
-use super::routes::Route;
+use super::routes::{AcmeChallenge, Route};
 use super::tls::IngressTls;
 use super::upstream::UpstreamPool;
 
@@ -191,6 +191,8 @@ pub struct RouteTable {
 struct Tables {
     options: HashMap<String, Arc<RouteOptions>>,
     tcp: HashMap<u16, String>,
+    /// (host, token) → key authorization of pending ACME challenges.
+    acme: HashMap<(String, String), String>,
 }
 
 impl RouteTable {
@@ -227,6 +229,29 @@ impl RouteTable {
             .iter()
             .filter_map(|r| Some((r.tcp_port?, r.name.clone())))
             .collect();
+    }
+
+    /// Answer exactly these ACME challenges.
+    pub async fn set_acme_challenges(&self, challenges: &[AcmeChallenge]) {
+        self.inner.write().await.acme = challenges
+            .iter()
+            .map(|c| {
+                (
+                    (c.host.clone(), c.token.clone()),
+                    c.key_authorization.clone(),
+                )
+            })
+            .collect();
+    }
+
+    /// The key authorization answering `token` for `host` (lower case).
+    pub async fn acme_challenge(&self, host: &str, token: &str) -> Option<String> {
+        self.inner
+            .read()
+            .await
+            .acme
+            .get(&(host.to_string(), token.to_string()))
+            .cloned()
     }
 
     /// Forget idle clients' rate-limit state on every route.

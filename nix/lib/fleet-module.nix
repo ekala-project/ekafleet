@@ -1287,12 +1287,23 @@ let
     tls = mkOption {
       type = types.nullOr (strictSubmodule {
         certSecret = mkOption {
-          type = types.str;
+          type = types.nullOr types.str;
+          default = null;
           description = "`_fleet` secret holding the PEM certificate chain, leaf first.";
         };
         keySecret = mkOption {
-          type = types.str;
+          type = types.nullOr types.str;
+          default = null;
           description = "`_fleet` secret holding the PEM private key.";
+        };
+        acme = mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Obtain and renew the certificate for `host` from the fleet's
+            `acme` directory (HTTP-01 challenges answered by every ingress
+            proxy), instead of `certSecret`/`keySecret`.
+          '';
         };
       });
       default = null;
@@ -1302,6 +1313,34 @@ let
       type = types.listOf types.str;
       default = [ ];
       description = "Accept only clients presenting the X.509-SVID of one of these services (requires `tls`).";
+    };
+  };
+
+  acmeAccount = strictSubmodule {
+    directory = mkOption {
+      type = types.str;
+      default = "https://acme-v02.api.letsencrypt.org/directory";
+      example = "https://acme-staging-v02.api.letsencrypt.org/directory";
+      description = "Directory URL of the ACME certificate authority (Let's Encrypt production by default).";
+    };
+    email = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "ops@example.com";
+      description = "Contact address registered with the account, for expiry and policy notices.";
+    };
+    termsOfServiceAgreed = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Agree to the certificate authority's terms of service; required to open an account.";
+    };
+    caCert = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        PEM of the CA certificates the directory's HTTPS certificate chains
+        to, instead of the system's (for a private ACME server).
+      '';
     };
   };
 
@@ -1516,6 +1555,14 @@ in
       type = types.attrsOf ingressRoute;
       default = { };
       description = "HTTP and TCP routes served by the ingress proxy of selected nodes, keyed by name.";
+    };
+    acme = mkOption {
+      type = types.nullOr acmeAccount;
+      default = null;
+      description = ''
+        The ACME account the server (its Raft leader) orders the
+        certificates of `tls.acme` ingress routes with.
+      '';
     };
     federation = mkOption {
       type = federation;

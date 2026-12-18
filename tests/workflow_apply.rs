@@ -174,6 +174,11 @@ fn write_fleet(flake: &Path, command: &str) {
 
 /// Write a flake whose `fleet` output runs `services` on `web-1`.
 fn write_fleet_services(flake: &Path, services: serde_json::Value) {
+    write_fleet_config(flake, services, serde_json::json!({}));
+}
+
+/// [`write_fleet_services`], with the fleet settings in `extra` too.
+fn write_fleet_config(flake: &Path, services: serde_json::Value, extra: serde_json::Value) {
     std::fs::create_dir_all(flake).unwrap();
     std::fs::write(
         flake.join("flake.nix"),
@@ -188,7 +193,13 @@ fn write_fleet_services(flake: &Path, services: serde_json::Value) {
         },
         "services": services,
     });
-    std::fs::write(flake.join("fleet.json"), fleet.to_string()).unwrap();
+    let mut fleet = fleet.as_object().unwrap().clone();
+    fleet.extend(extra.as_object().unwrap().clone());
+    std::fs::write(
+        flake.join("fleet.json"),
+        serde_json::Value::Object(fleet).to_string(),
+    )
+    .unwrap();
 }
 
 /// Commit the flake so the server locks it to a git revision.
@@ -1411,4 +1422,153 @@ async fn static_secrets_are_set_scoped_and_pushed_to_the_assigned_agent() {
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn acme_certificates_are_reported_and_their_secrets_reserved() {
+    use ekafleet::proto::{ListCertificatesRequest, SetSecretRequest};
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let flake = dir.path().join("fleet");
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let identity = join_agent(&server, dir.path(), &dir.path().join("agent")).await;
+    let mut agent = connect_agent(&server, dir.path(), identity).await;
+
+    // A certificate authority that is not there: every order fails.
+    let directory = format!("https://127.0.0.1:{}/dir", free_addr().port());
+    write_fleet_config(
+        &flake,
+        serde_json::json!({
+            "web": {
+                "command": "/bin/web",
+                "ports": { "http": { "port": 8080 } },
+                "resources": { "cpu": { "request": 100 }, "memory": { "request": 64 } },
+                "scheduling": {
+                    "replicas": 1,
+                    "update": { "minHealthyTime": 0, "healthyDeadline": 30 }
+                }
+            }
+        }),
+        serde_json::json!({
+            "acme": {
+                "directory": directory,
+                "email": "ops@apply.test",
+                "termsOfServiceAgreed": true
+            },
+            "ingress": {
+                "site": {
+                    "host": "www.apply.test",
+                    "service": "web",
+                    "port": "http",
+                    "tls": { "acme": true }
+                }
+            }
+        }),
+    );
+    commit(&flake);
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    agent.expect_command("/bin/web").await;
+
+    // The leader orders the certificate, and reports why it cannot.
+    let certificate = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let list = admin
+                .list_certificates(ListCertificatesRequest {})
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(list.certificates.len(), 1, "{list:?}");
+            if list.certificates[0].state == "failed" {
+                return list.certificates[0].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the certificate never failed");
+    assert_eq!(certificate.host, "www.apply.test");
+    assert_eq!(certificate.routes, ["site"]);
+    assert_eq!(certificate.failures, 1);
+    assert!(
+        certificate
+            .last_error
+            .contains("cannot reach the certificate authority"),
+        "{}",
+        certificate.last_error
+    );
+    assert!(certificate.next_attempt > 0);
+    assert_eq!(certificate.not_after, 0);
+
+    // As an event, and over REST.
+    let events = admin
+        .events(EventsRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .events;
+    assert!(
+        events.iter().any(|e| e
+            .message
+            .starts_with("certificate for www.apply.test not issued")),
+        "{events:?}"
+    );
+    let https = reqwest::Client::builder()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(ca_pem(dir.path()).as_bytes()).unwrap(),
+        )
+        .resolve("ekafleet", server.http)
+        .build()
+        .unwrap();
+    let rest: serde_json::Value = serde_json::from_str(
+        &https
+            .get(format!(
+                "https://ekafleet:{}/v1/certificates",
+                server.http.port()
+            ))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rest["count"], 1, "{rest}");
+    assert_eq!(rest["certificates"][0]["host"], "www.apply.test");
+    assert_eq!(rest["certificates"][0]["state"], "failed");
+    assert_eq!(
+        rest["certificates"][0]["not_after"],
+        serde_json::Value::Null
+    );
+
+    // Viewers may look; nobody may set the manager's secrets by hand.
+    let viewer_token = admin
+        .create_acl_token(CreateAclTokenRequest {
+            role: "viewer".into(),
+            description: String::new(),
+            namespace: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .token;
+    let mut viewer = client(&server, dir.path(), &viewer_token).await;
+    viewer
+        .list_certificates(ListCertificatesRequest {})
+        .await
+        .unwrap();
+    let refused = admin
+        .set_secret(SetSecretRequest {
+            service_name: "_fleet".into(),
+            secret_name: "acme.www.apply.test.crt".into(),
+            value: b"forged".to_vec(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
 }

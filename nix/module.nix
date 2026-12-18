@@ -332,7 +332,9 @@ in
         description = ''
           Listen address of the ingress proxy (plain HTTP; TCP routes listen
           on its address too). `[::]` accepts IPv4 and IPv6 clients, falling
-          back to IPv4 on hosts without IPv6.
+          back to IPv4 on hosts without IPv6. It also answers the HTTP-01
+          challenges of `tls.acme` routes, which the certificate authority
+          sends to port 80: use `[::]:80` on the nodes their hosts name.
         '';
       };
 

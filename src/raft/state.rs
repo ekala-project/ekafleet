@@ -196,6 +196,15 @@ pub(super) struct StateMachineInner {
     /// recorded, one more with each rotation.
     #[serde(default)]
     fleet_key_version: u64,
+    /// ACME certificate state of each `tls.acme` ingress host. The
+    /// certificates and keys are `_fleet` secrets (see
+    /// [`crate::secrets::acme_cert_secret`]).
+    #[serde(default)]
+    acme_hosts: BTreeMap<String, AcmeHost>,
+    /// The ACME account; its credentials are the `_fleet` secret
+    /// [`crate::secrets::ACME_ACCOUNT_SECRET`].
+    #[serde(default)]
+    acme_account: Option<AcmeAccount>,
 }
 
 /// A transit encryption key: its namespace and every version, oldest
@@ -231,6 +240,74 @@ pub struct RetiredUser {
     pub engine: String,
     pub username: String,
     pub drop_at: u64,
+}
+
+/// The ACME certificate of one ingress host (see `server::acme`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeHost {
+    /// Directory that issued the current certificate; empty: none yet.
+    #[serde(default)]
+    pub directory: String,
+    /// Validity of the current certificate (Unix seconds).
+    #[serde(default)]
+    pub not_before: u64,
+    #[serde(default)]
+    pub not_after: u64,
+    #[serde(default)]
+    pub issued_at: u64,
+    /// The order in progress, if any.
+    #[serde(default)]
+    pub order: Option<AcmeOrder>,
+    /// Orders failed in a row; reset by an issued certificate.
+    #[serde(default)]
+    pub failures: u32,
+    /// No new order before this (Unix seconds), after a failure.
+    #[serde(default)]
+    pub next_attempt: u64,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
+impl AcmeHost {
+    /// When to renew: two thirds of the way through the certificate's
+    /// validity. 0 without a certificate.
+    pub fn renew_at(&self) -> u64 {
+        if self.directory.is_empty() {
+            return 0;
+        }
+        self.not_before + self.not_after.saturating_sub(self.not_before) * 2 / 3
+    }
+}
+
+/// An ACME order: resumed from its URL by whichever server leads.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeOrder {
+    pub url: String,
+    pub directory: String,
+    /// HTTP-01 challenges every ingress proxy answers while the order is
+    /// pending; emptied once it is not.
+    #[serde(default)]
+    pub challenges: Vec<AcmeChallenge>,
+    pub started_at: u64,
+    /// When the certificate authority was told to validate; 0: not yet.
+    #[serde(default)]
+    pub ready_at: u64,
+}
+
+/// An HTTP-01 challenge response (public: the CA fetches it over HTTP).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeChallenge {
+    pub token: String,
+    pub key_authorization: String,
+}
+
+/// The ACME account the stored credentials belong to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmeAccount {
+    pub directory: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    pub created_at: u64,
 }
 
 /// A cloud-provisioned machine instance tracked in Raft state.
@@ -517,6 +594,22 @@ pub enum Command {
     },
     /// Drop join tokens and ACL tokens expired when proposed.
     ExpireTokens,
+    /// Record `host`'s ACME state (`None`: forget the host) and store or
+    /// remove its `_fleet` secrets, all under [`crate::secrets::ACME_PREFIX`]
+    /// and sealed under the fleet key. Values keep no history.
+    PutAcmeHost {
+        host: String,
+        state: Option<AcmeHost>,
+        #[serde(default)]
+        put_secrets: Vec<(String, Vec<u8>)>,
+        #[serde(default)]
+        remove_secrets: Vec<String>,
+    },
+    /// Record a new ACME account and its sealed credentials.
+    PutAcmeAccount {
+        account: AcmeAccount,
+        sealed_credentials: Vec<u8>,
+    },
 }
 
 /// The WireGuard mesh network, `10.100.0.0/16`.
@@ -1060,6 +1153,63 @@ impl FleetStateMachine {
                 state.join_tokens.retain(|_, t| t.expires_at > now);
                 state.acl_tokens.retain(|_, t| !t.expired_at(now));
             }
+            Command::PutAcmeHost {
+                host,
+                state: host_state,
+                put_secrets,
+                remove_secrets,
+            } => {
+                let scope = crate::secrets::FLEET_SCOPE;
+                let ours = |name: &str| name.starts_with(crate::secrets::ACME_PREFIX);
+                for name in remove_secrets.iter().filter(|n| ours(n)) {
+                    if let Some(svc) = state.secrets.get_mut(scope) {
+                        svc.remove(name);
+                    }
+                }
+                for (name, sealed) in put_secrets.into_iter().filter(|(n, _)| ours(n)) {
+                    *state
+                        .secret_versions
+                        .entry(scope.to_string())
+                        .or_default()
+                        .entry(name.clone())
+                        .or_default() += 1;
+                    state
+                        .secrets
+                        .entry(scope.to_string())
+                        .or_default()
+                        .insert(name, sealed);
+                }
+                if state.secrets.get(scope).is_some_and(HashMap::is_empty) {
+                    state.secrets.remove(scope);
+                }
+                match host_state {
+                    Some(host_state) => {
+                        state.acme_hosts.insert(host, host_state);
+                    }
+                    None => {
+                        state.acme_hosts.remove(&host);
+                    }
+                }
+            }
+            Command::PutAcmeAccount {
+                account,
+                sealed_credentials,
+            } => {
+                let scope = crate::secrets::FLEET_SCOPE;
+                let name = crate::secrets::ACME_ACCOUNT_SECRET.to_string();
+                *state
+                    .secret_versions
+                    .entry(scope.to_string())
+                    .or_default()
+                    .entry(name.clone())
+                    .or_default() += 1;
+                state
+                    .secrets
+                    .entry(scope.to_string())
+                    .or_default()
+                    .insert(name, sealed_credentials);
+                state.acme_account = Some(account);
+            }
             Command::RestoreState { data } => {
                 match serde_json::from_slice::<StateMachineInner>(&data) {
                     Ok(mut restored) => {
@@ -1420,6 +1570,69 @@ impl FleetStateMachine {
     /// Database users waiting to be dropped.
     pub async fn retired_users(&self) -> Vec<RetiredUser> {
         self.inner.read().await.retired_users.clone()
+    }
+
+    /// ACME state of every `tls.acme` ingress host.
+    pub async fn acme_hosts(&self) -> BTreeMap<String, AcmeHost> {
+        self.inner.read().await.acme_hosts.clone()
+    }
+
+    /// The ACME account and its sealed credentials.
+    pub async fn acme_account(&self) -> Option<(AcmeAccount, Vec<u8>)> {
+        let state = self.inner.read().await;
+        let account = state.acme_account.clone()?;
+        let sealed = state
+            .secrets
+            .get(crate::secrets::FLEET_SCOPE)?
+            .get(crate::secrets::ACME_ACCOUNT_SECRET)?
+            .clone();
+        Some((account, sealed))
+    }
+
+    /// One `_fleet` secret's sealed value.
+    pub async fn fleet_secret(&self, name: &str) -> Option<Vec<u8>> {
+        self.inner
+            .read()
+            .await
+            .secrets
+            .get(crate::secrets::FLEET_SCOPE)?
+            .get(name)
+            .cloned()
+    }
+
+    /// Record `host`'s ACME state (`None` forgets it), storing and removing
+    /// its sealed `_fleet` secrets with it.
+    pub async fn put_acme_host(
+        &self,
+        host: &str,
+        state: Option<AcmeHost>,
+        put_secrets: Vec<(String, Vec<u8>)>,
+        remove_secrets: Vec<String>,
+    ) -> Result<u64, RaftError> {
+        self.turn()
+            .await
+            .commit(Command::PutAcmeHost {
+                host: host.to_string(),
+                state,
+                put_secrets,
+                remove_secrets,
+            })
+            .await
+    }
+
+    /// Record a new ACME account with its sealed credentials.
+    pub async fn put_acme_account(
+        &self,
+        account: AcmeAccount,
+        sealed_credentials: Vec<u8>,
+    ) -> Result<u64, RaftError> {
+        self.turn()
+            .await
+            .commit(Command::PutAcmeAccount {
+                account,
+                sealed_credentials,
+            })
+            .await
     }
 
     /// Store new credentials for a dynamic secret; returns their version.
@@ -2215,6 +2428,105 @@ mod tests {
 
         sm.delete_secret("web", "key").await.unwrap();
         assert!(sm.secret_history().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn acme_state_and_secrets_change_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = || Arc::new(RaftStorage::new(dir.path(), &[5u8; 32]));
+        let first = storage();
+        first.initialize().await.unwrap();
+        let sm = FleetStateMachine::with_log(first);
+        let host = "www.example.com";
+        let crt = crate::secrets::acme_cert_secret(host);
+        let key = crate::secrets::acme_key_secret(host);
+        let next = crate::secrets::acme_next_key_secret(host);
+
+        sm.put_acme_account(
+            AcmeAccount {
+                directory: "https://ca.test/dir".into(),
+                email: None,
+                created_at: 1,
+            },
+            b"creds".to_vec(),
+        )
+        .await
+        .unwrap();
+        let ordering = AcmeHost {
+            order: Some(AcmeOrder {
+                url: "https://ca.test/order/1".into(),
+                directory: "https://ca.test/dir".into(),
+                challenges: vec![AcmeChallenge {
+                    token: "t".into(),
+                    key_authorization: "t.k".into(),
+                }],
+                started_at: 10,
+                ready_at: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(ordering.renew_at(), 0);
+        sm.put_acme_host(
+            host,
+            Some(ordering),
+            vec![(next.clone(), b"k1".to_vec())],
+            vec![],
+        )
+        .await
+        .unwrap();
+        // Names outside the ACME prefix are never touched.
+        sm.put_secret(crate::secrets::FLEET_SCOPE, "other", b"o".to_vec())
+            .await
+            .unwrap();
+        let issued = AcmeHost {
+            directory: "https://ca.test/dir".into(),
+            not_before: 100,
+            not_after: 400,
+            issued_at: 100,
+            ..Default::default()
+        };
+        assert_eq!(issued.renew_at(), 300);
+        sm.put_acme_host(
+            host,
+            Some(issued.clone()),
+            vec![
+                (crt.clone(), b"chain".to_vec()),
+                (key.clone(), b"k1'".to_vec()),
+                ("other".into(), b"x".to_vec()),
+            ],
+            vec![next.clone(), "other".into()],
+        )
+        .await
+        .unwrap();
+
+        let restarted = FleetStateMachine::with_log(storage());
+        restarted.load().await.unwrap();
+        assert_eq!(restarted.acme_hosts().await[host], issued);
+        let (account, sealed) = restarted.acme_account().await.unwrap();
+        assert_eq!(account.directory, "https://ca.test/dir");
+        assert_eq!(sealed, b"creds");
+        let fleet = &restarted.secrets().await[crate::secrets::FLEET_SCOPE];
+        assert_eq!(fleet[&crt], (b"chain".to_vec(), 1));
+        assert_eq!(fleet[&key], (b"k1'".to_vec(), 1));
+        assert_eq!(fleet["other"], (b"o".to_vec(), 1));
+        assert!(!fleet.contains_key(&next));
+        assert!(restarted.secret_history().await.is_empty());
+
+        // Forgetting the host removes its secrets; the version climbs on.
+        restarted
+            .put_acme_host(host, None, vec![], vec![crt.clone(), key.clone()])
+            .await
+            .unwrap();
+        assert!(restarted.acme_hosts().await.is_empty());
+        assert!(restarted.fleet_secret(&crt).await.is_none());
+        restarted
+            .put_acme_host(host, None, vec![(crt.clone(), b"again".to_vec())], vec![])
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted.secrets().await[crate::secrets::FLEET_SCOPE][&crt].1,
+            2
+        );
     }
 
     #[tokio::test]

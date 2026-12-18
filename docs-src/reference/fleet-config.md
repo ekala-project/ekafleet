@@ -15,6 +15,7 @@ Complete reference for the `fleet.nix` configuration schema.
     externalServices = { ... };# Services outside the fleet, in DNS (optional)
     federation = { ... };      # Peer clusters (optional)
     ingress = { ... };         # HTTP routes of the ingress proxy (optional)
+    acme = { ... };            # ACME account for `tls.acme` routes (optional)
   };
 }
 ```
@@ -768,11 +769,35 @@ ingress.<name> = {
   rateLimit = { requestsPerSecond = 20; burst = 40; }; # per client IP (HTTP only)
   tcpPort = null;            # forward TCP on this port instead (host/path unset)
   tls = { certSecret = "www-crt"; keySecret = "www-key"; };  # `_fleet` secrets (PEM)
+  # tls.acme = true;         # or: a certificate from the `acme` CA, renewed automatically
   allowedCallers = [ "backoffice" ];                   # require these services' SVIDs (needs tls)
 };
 ```
 
+`tls` takes either both `certSecret` and `keySecret`, or `acme = true`.
+A `tls.acme` route needs the top-level `acme` settings and a fully
+qualified `host` (no `*`) of at most 114 characters. Secret names starting
+with `acme.` are reserved for the ACME manager.
+
 See [Ingress Proxy](../operations/proxy.md).
+
+## AcmeConfig
+
+The account the Raft leader orders `tls.acme` certificates with (HTTP-01);
+see [ACME Certificates](../operations/proxy.md#acme-certificates).
+
+```nix
+acme = {
+  directory = "https://acme-v02.api.letsencrypt.org/directory";  # default (Let's Encrypt)
+  email = "ops@example.com";       # account contact (optional)
+  termsOfServiceAgreed = true;     # required: the CA's terms of service
+  caCert = null;                   # PEM the directory's HTTPS chains to (default: system roots)
+};
+```
+
+The configuration is rejected when `directory` is not an `https://` URL,
+`termsOfServiceAgreed` is not `true`, `email` is not an address, or
+`caCert` holds no PEM certificate.
 
 ## FederationConfig
 
