@@ -418,10 +418,13 @@ Deployment management subcommands.
 
 | Subcommand | Description |
 |------------|-------------|
-| `deployment list [--service X]` | List recent deployments |
-| `deployment status <SERVICE>` | Deployment history for a service |
-| `deployment promote <SERVICE>` | Promote a canary deployment to full rollout; for blue-green, switch to a healthy green now or retire a warm blue |
-| `deployment fail <SERVICE>` | Mark deployment as failed (triggers rollback); for blue-green, switch traffic back to blue and stop green |
+| `deployment list [--service X] [--limit N]` | Rollouts and blue-green cutovers in progress or stopped, then deployment history, newest first (status, strategy, nodes updated) |
+| `deployment status <SERVICE>` | A service's rollout in progress and its deployment history, with each version, the version it replaces, and why it stopped |
+| `deployment promote <SERVICE>` | Promote a canary awaiting promotion to the remaining replicas; for blue-green, switch to a healthy green now or retire a warm blue |
+| `deployment fail <SERVICE>` | Stop a rolling or canary rollout in any phase and roll its updated replicas back to the last good version; for blue-green, switch traffic back to blue and stop green |
+
+Rollouts are kept in Raft, so these work across server restarts and on a
+new leader. See [Rollouts in Progress](../operations/deployments.md#rollouts-in-progress).
 
 ### `ekafleet acl`
 

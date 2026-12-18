@@ -353,12 +353,12 @@ Negative weights create anti-affinities. Supports all constraint operators.
 update = {
   strategy         = "rolling";  # "rolling", "canary", or "blue-green" (default: "rolling")
   maxParallel      = 1;          # Instances to update at once (default: 1)
-  canary           = 1;          # Canary count (for canary strategy)
+  canary           = 1;          # canary: instances updated before awaiting promotion (at least 1)
   minHealthyTime   = 10;         # Seconds instance must be healthy (default: 10)
   healthyDeadline  = 300;        # Seconds to wait for health (default: 300)
   autoRevert       = true;       # Rollback on failure (default: false)
   autoPromote      = false;      # Auto-promote canaries when healthy (default: false)
-  progressDeadline = 600;        # Overall deployment timeout in seconds (optional)
+  progressDeadline = 600;        # Seconds each rollout phase may take: to the canaries' promotion, then to the end (optional)
   healthCheck      = "checks";   # "checks", "taskStates", or "manual" (default: "checks")
   keepBlue         = 300;        # blue-green: seconds blue stays warm after the switch (default: 300)
 };

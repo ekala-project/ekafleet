@@ -84,7 +84,8 @@ src/
 │   ├── seal.rs          # PBKDF2+AES-256-GCM envelope encryption for key material at rest
 │   ├── state.rs         # FleetState: in-memory agent registry, heartbeats, mesh IPs, command relay
 │   ├── reconciler.rs    # Desired-vs-actual reconciliation, ServiceConfig→ServiceSpec, namespace topology
-│   ├── deployer.rs      # Rolling / canary / in-place first blue-green deployment orchestration
+│   ├── deployer.rs      # Rolling / canary rollouts: batches, health gate, canary pause, auto-revert
+│   ├── rollout.rs       # Durable rollout records in Raft: per-node versions, promote/fail, resume on a new leader
 │   ├── bluegreen.rs     # Blue-green cutovers: green on other nodes, health gate, traffic switch, warm blue
 │   ├── scheduler/       # Filter + score placement (constraints, affinity, spread, preemption)
 │   ├── scaling.rs       # Service + pool autoscaling logic
@@ -283,7 +284,7 @@ tests/
   HA — these boot the production server path)
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
-  metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
+  metrics-alerts, secrets, volumes, fleet-operations, blue-green, namespace-network, ha-cluster,
   standalone-host)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
