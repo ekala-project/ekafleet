@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use super::storage::{VolumeKind, VolumeRoots};
 use crate::proto::ServiceSpec;
 
 #[derive(Debug, thiserror::Error)]
@@ -29,7 +30,7 @@ pub struct Supervisor {
     /// depends on. See [`Supervisor::add_gc_root`].
     gcroot_dir: PathBuf,
     /// Where service volumes live (see `super::storage`).
-    volumes_dir: PathBuf,
+    volume_roots: VolumeRoots,
     /// The OCI image store (see `super::images`).
     oci_dir: PathBuf,
     managed_units: HashMap<String, UnitState>,
@@ -54,7 +55,7 @@ impl Supervisor {
         Self {
             unit_dir,
             gcroot_dir,
-            volumes_dir: super::storage::volumes_dir(data_dir),
+            volume_roots: VolumeRoots::new(data_dir),
             oci_dir: super::images::oci_dir(data_dir),
             managed_units: HashMap::new(),
         }
@@ -286,7 +287,7 @@ impl Supervisor {
         spec: &ServiceSpec,
     ) -> Result<(), SupervisorError> {
         tokio::fs::create_dir_all(&self.unit_dir).await?;
-        self.install_unit(unit_name, &native_unit_content(spec, &self.volumes_dir))
+        self.install_unit(unit_name, &native_unit_content(spec, &self.volume_roots))
             .await
     }
 
@@ -304,7 +305,7 @@ impl Supervisor {
         tokio::fs::create_dir_all(&self.unit_dir).await?;
         self.install_unit(
             unit_name,
-            &container_unit_content(spec, &self.volumes_dir, &self.oci_dir),
+            &container_unit_content(spec, &self.volume_roots, &self.oci_dir),
         )
         .await
     }
@@ -490,11 +491,11 @@ fn is_container_service(spec: &ServiceSpec) -> bool {
 }
 
 /// The unit file of a native service.
-fn native_unit_content(spec: &ServiceSpec, volumes_dir: &Path) -> String {
+fn native_unit_content(spec: &ServiceSpec, volumes: &VolumeRoots) -> String {
     let env_lines = build_env_lines(spec);
     let extra_lines = build_extra_directives(spec);
     let netns_line = build_netns_directive(spec);
-    let mut binds: String = volume_binds(spec, volumes_dir)
+    let mut binds: String = volume_binds(spec, volumes)
         .into_iter()
         .map(|(source, dest)| format!("BindPaths={source}:{dest}\n"))
         .collect();
@@ -533,7 +534,7 @@ WantedBy=multi-user.target
 }
 
 /// The unit file of a container service.
-fn container_unit_content(spec: &ServiceSpec, volumes_dir: &Path, oci_dir: &Path) -> String {
+fn container_unit_content(spec: &ServiceSpec, volumes: &VolumeRoots, oci_dir: &Path) -> String {
     let machine_name = format!("ekafleet-{}", spec.name);
     // Agents only start containers whose pinned bundle is unpacked.
     let bundle_path = super::images::bundle_path(oci_dir, spec)
@@ -563,7 +564,7 @@ fn container_unit_content(spec: &ServiceSpec, volumes_dir: &Path, oci_dir: &Path
         "--keep-unit".to_string(),
     ];
 
-    for (source, dest) in volume_binds(spec, volumes_dir) {
+    for (source, dest) in volume_binds(spec, volumes) {
         nspawn_args.push(format!("--bind={source}:{dest}"));
     }
     for (source, dest) in secrets_bind(spec).into_iter().chain(template_binds(spec)) {
@@ -644,13 +645,20 @@ fn version_key_for(spec: &ServiceSpec) -> String {
         // config.json and the nspawn command line: a change restarts it.
         key = format!("{key}#container={}", container_options_hash(spec));
     }
-    let volumes = volume_binds(spec, Path::new(""));
+    let volumes = bound_volumes(spec);
     if !volumes.is_empty() {
-        let mounts: Vec<String> = spec
-            .volumes
+        // Local volumes as `name:mount` (as before storage classes); others
+        // name what is mounted, so a change of class or export restarts.
+        let mounts: Vec<String> = volumes
             .iter()
-            .filter(|v| volumes.iter().any(|(_, dest)| *dest == v.mount_path))
-            .map(|v| format!("{}:{}", v.name, v.mount_path))
+            .map(|v| match &v.nfs {
+                Some(nfs) => format!(
+                    "{}@nfs={}:{}:{}",
+                    v.name, nfs.server, nfs.path, v.mount_path
+                ),
+                None if v.storage_class == "zfs" => format!("{}@zfs:{}", v.name, v.mount_path),
+                None => format!("{}:{}", v.name, v.mount_path),
+            })
             .collect();
         key = format!("{key}#volumes={}", mounts.join(","));
     }
@@ -698,34 +706,37 @@ fn container_options_hash(spec: &ServiceSpec) -> String {
         .collect()
 }
 
-/// (host directory, mount path) of each valid volume of `spec`, by mount
-/// path. Names and paths are validated with the fleet config; anything
-/// invalid that still arrives is left out rather than mounted.
-fn volume_binds(spec: &ServiceSpec, volumes_dir: &Path) -> Vec<(String, String)> {
+/// The valid volumes of `spec`, by mount path. Names, paths and classes
+/// are validated with the fleet config; anything invalid that still
+/// arrives is left out rather than mounted.
+fn bound_volumes(spec: &ServiceSpec) -> Vec<&crate::proto::VolumeMount> {
     if crate::secrets::validate_name("service", &spec.name).is_err() {
         return Vec::new();
     }
-    let mut binds: Vec<(String, String)> = spec
+    let mut volumes: Vec<&crate::proto::VolumeMount> = spec
         .volumes
         .iter()
         .filter(|v| {
             crate::secrets::validate_name("volume", &v.name).is_ok()
                 && crate::config::validate_mount_path(&v.mount_path).is_ok()
-        })
-        .map(|v| {
-            (
-                volumes_dir
-                    .join(&spec.name)
-                    .join(&v.name)
-                    .display()
-                    .to_string(),
-                v.mount_path.clone(),
-            )
+                && VolumeKind::of(v).is_ok()
         })
         .collect();
-    binds.sort_by(|a, b| a.1.cmp(&b.1));
-    binds.dedup_by(|a, b| a.1 == b.1);
-    binds
+    volumes.sort_by(|a, b| a.mount_path.cmp(&b.mount_path));
+    volumes.dedup_by(|a, b| a.mount_path == b.mount_path);
+    volumes
+}
+
+/// (host directory, mount path) of each valid volume of `spec`, by mount
+/// path.
+fn volume_binds(spec: &ServiceSpec, roots: &VolumeRoots) -> Vec<(String, String)> {
+    bound_volumes(spec)
+        .into_iter()
+        .filter_map(|v| {
+            let host = roots.host_path(&spec.name, v)?;
+            Some((host.display().to_string(), v.mount_path.clone()))
+        })
+        .collect()
 }
 
 /// (agent directory, `/run/secrets`) for a service declaring static secrets.
@@ -954,6 +965,10 @@ mod tests {
     use super::*;
 
     const VOLS: &str = "/var/lib/ekafleet/volumes";
+
+    fn roots() -> VolumeRoots {
+        VolumeRoots::new(Path::new("/var/lib/ekafleet"))
+    }
     const OCI: &str = "/var/lib/ekafleet/oci";
 
     fn native_spec(name: &str, command: &str, store_path: &str) -> ServiceSpec {
@@ -1240,7 +1255,7 @@ WantedBy=multi-user.target
             ],
             ..Default::default()
         });
-        let content = container_unit_content(&spec, Path::new(VOLS), Path::new(OCI));
+        let content = container_unit_content(&spec, &roots(), Path::new(OCI));
 
         assert!(content.contains("systemd-nspawn"));
         assert!(content.contains(&format!("--oci-bundle={OCI}/bundles/api/{hex}")));
@@ -1311,7 +1326,7 @@ WantedBy=multi-user.target
             format!("{plain_key}#templates=/etc/web.conf")
         );
 
-        let content = native_unit_content(&spec, Path::new(VOLS));
+        let content = native_unit_content(&spec, &roots());
         let unit_path = dir.path().join("ekafleet-web.service");
         std::fs::write(&unit_path, &content).unwrap();
         assert!(content.contains(&format!(
@@ -1328,18 +1343,18 @@ WantedBy=multi-user.target
         );
 
         spec.container_image = "ghcr.io/org/web:1".into();
-        let content = container_unit_content(&spec, Path::new(VOLS), Path::new(OCI));
+        let content = container_unit_content(&spec, &roots(), Path::new(OCI));
         assert!(content.contains(&format!("--bind-ro={}:/etc/web.conf", rendered.display())));
     }
 
     #[test]
     fn declared_secrets_are_bound_at_run_secrets() {
         let mut spec = native_spec("web", "/bin/web", "/nix/store/x");
-        assert!(!native_unit_content(&spec, Path::new(VOLS)).contains("/run/secrets"));
+        assert!(!native_unit_content(&spec, &roots()).contains("/run/secrets"));
         let plain_key = version_key_for(&spec);
         spec.secrets = vec!["api-key".into(), "token".into()];
         assert!(
-            native_unit_content(&spec, Path::new(VOLS))
+            native_unit_content(&spec, &roots())
                 .contains("BindReadOnlyPaths=/run/ekafleet/secrets/web:/run/secrets\n")
         );
         assert_eq!(
@@ -1348,7 +1363,7 @@ WantedBy=multi-user.target
         );
         spec.container_image = "ghcr.io/org/web:1".into();
         assert!(
-            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI))
+            container_unit_content(&spec, &roots(), Path::new(OCI))
                 .contains("--bind-ro=/run/ekafleet/secrets/web:/run/secrets")
         );
     }
@@ -1367,7 +1382,7 @@ WantedBy=multi-user.target
             volume("../escape", "/x"),
             volume("logs", "relative"),
         ];
-        let content = native_unit_content(&spec, Path::new(VOLS));
+        let content = native_unit_content(&spec, &roots());
         assert!(content.contains(&format!("BindPaths={VOLS}/db/data:/var/lib/db\n")));
         assert!(!content.contains("escape") && !content.contains("relative"));
         assert_eq!(
@@ -1376,8 +1391,44 @@ WantedBy=multi-user.target
         );
         spec.container_image = "ghcr.io/org/db:1".into();
         assert!(
-            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI))
+            container_unit_content(&spec, &roots(), Path::new(OCI))
                 .contains(&format!("--bind={VOLS}/db/data:/var/lib/db"))
+        );
+    }
+
+    #[test]
+    fn zfs_and_nfs_volumes_bind_their_mounts() {
+        let mut spec = native_spec("db", "/bin/db", "/nix/store/x");
+        let plain_key = version_key_for(&spec);
+        let volume = |name: &str, mount: &str, class: &str| crate::proto::VolumeMount {
+            name: name.into(),
+            mount_path: mount.into(),
+            storage_class: class.into(),
+            ..Default::default()
+        };
+        let mut shared = volume("shared", "/srv/shared", "files");
+        shared.nfs = Some(crate::proto::NfsVolumeSource {
+            server: "nfs.test".into(),
+            path: "/export".into(),
+            options: vec![],
+        });
+        spec.volumes = vec![
+            volume("data", "/var/lib/db", "zfs"),
+            shared,
+            // A class the agent does not know is not mounted.
+            volume("odd", "/odd", "files"),
+        ];
+        let content = native_unit_content(&spec, &roots());
+        assert!(content.contains("BindPaths=/var/lib/ekafleet/zfs-volumes/db/data:/var/lib/db\n"));
+        assert!(
+            content.contains("BindPaths=/var/lib/ekafleet/nfs-volumes/db/shared:/srv/shared\n")
+        );
+        assert!(!content.contains("/odd"));
+        assert_eq!(
+            version_key_for(&spec),
+            format!(
+                "{plain_key}#volumes=shared@nfs=nfs.test:/export:/srv/shared,data@zfs:/var/lib/db"
+            )
         );
     }
 

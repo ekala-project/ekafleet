@@ -595,6 +595,7 @@ fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::pro
             storage_class: v.storage_class.clone(),
             access_mode: format!("{:?}", v.access_mode),
             reclaim_retain: v.reclaim_retain,
+            nfs: None,
         })
         .collect();
 
@@ -1025,6 +1026,8 @@ async fn migrate_volumes(
                 crate::agent::migrate::VOLUME_TRANSFER_PORT
             ),
             source_spiffe_id: source_id,
+            // Only local volumes so far: they arrive as one tar archive.
+            volumes: Vec::new(),
         }),
         correlation_id,
         Duration::from_secs(u64::from(MIGRATION_EXPORT_TTL_SECS)),

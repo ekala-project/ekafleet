@@ -302,6 +302,7 @@ pub struct AgentArgs {
     pub host_key_file: PathBuf,
     pub mesh: ekafleet::mesh::peers::MeshSettings,
     pub dns: ekafleet::dns::agent::DnsSettings,
+    pub zfs_parent_dataset: Option<String>,
 }
 
 /// Agent DNS settings from `--dns-listen`, `--dns-upstream` (comma-separated
@@ -337,6 +338,9 @@ pub async fn cmd_agent(args: AgentArgs) -> anyhow::Result<()> {
         None => None,
     };
     let node_name = node_name_or_hostname(args.node_name)?;
+    if let Some(parent) = &args.zfs_parent_dataset {
+        agent::storage::zfs::validate_parent_dataset(parent).map_err(anyhow::Error::msg)?;
+    }
 
     let config = agent::AgentConfig {
         server_addr: args.join,
@@ -348,6 +352,7 @@ pub async fn cmd_agent(args: AgentArgs) -> anyhow::Result<()> {
         host_key_file: args.host_key_file,
         mesh: args.mesh,
         dns: args.dns,
+        zfs_parent_dataset: args.zfs_parent_dataset,
     };
 
     agent::run(config).await?;

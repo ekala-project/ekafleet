@@ -185,6 +185,8 @@ pub struct AgentConfig {
     pub host_key_file: PathBuf,
     pub mesh: crate::mesh::peers::MeshSettings,
     pub dns: crate::dns::agent::DnsSettings,
+    /// Parent of the datasets of `zfs` volumes; none: no zfs volumes here.
+    pub zfs_parent_dataset: Option<String>,
 }
 
 /// Tracks local desired state as received from server.
