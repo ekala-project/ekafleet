@@ -467,6 +467,31 @@ in
           '';
         };
       };
+
+      zfs.parentDataset = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "tank/ekafleet";
+        description = ''
+          ZFS dataset under which volumes of storage class `zfs` get their
+          datasets (`<parentDataset>/<service>/<volume>`, with a quota of the
+          volume's `sizeMb`), mounted under `<dataDir>/zfs-volumes`. ZFS
+          must be enabled on the host and the dataset must exist; the agent
+          does not create pools or the parent dataset. Null: this node takes
+          no `zfs` volumes.
+        '';
+      };
+
+      nfs.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Let this node mount volumes of NFS storage classes
+          (`storageClasses.<name>.type = "nfs"`): enables NFS client support
+          and puts `mount.nfs` on the agent's PATH. Nodes without it take no
+          NFS volumes.
+        '';
+      };
     };
   };
 
@@ -710,6 +735,8 @@ in
         lib.mkBefore [ "127.0.0.1" ]
       );
 
+      boot.supportedFilesystems = lib.mkIf cfg.agent.nfs.enable [ "nfs" ];
+
       # Namespace uplinks (host side of each namespace's veth) are routed
       # by the agent; a DHCP client must not configure them.
       networking.dhcpcd.denyInterfaces = [ "nu-*" ];
@@ -718,7 +745,10 @@ in
       systemd.services.ekafleet-agent = {
         description = "ekafleet data plane agent";
         wantedBy = [ "multi-user.target" ];
-        after = [ "network-online.target" ];
+        after = [
+          "network-online.target"
+        ]
+        ++ lib.optional (cfg.agent.zfs.parentDataset != null) "zfs.target";
         wants = [ "network-online.target" ];
         # Fetches and roots service closures; manages the mesh interface.
         path = [
@@ -726,9 +756,12 @@ in
           pkgs.iproute2
           pkgs.wireguard-tools
           # Network policy: nft, and nsenter to apply it in namespace networks.
+          # util-linux also has umount, for NFS volumes.
           pkgs.nftables
           pkgs.util-linux
-        ];
+        ]
+        ++ lib.optional (cfg.agent.zfs.parentDataset != null) config.boot.zfs.package
+        ++ lib.optional cfg.agent.nfs.enable pkgs.nfs-utils;
 
         serviceConfig =
           let
@@ -754,13 +787,16 @@ in
                 ) " --dns-upstream ${lib.escapeShellArg (lib.concatStringsSep "," cfg.agent.dns.upstream)}"
               else
                 "--no-dns";
+            zfsArgs = lib.optionalString (
+              cfg.agent.zfs.parentDataset != null
+            ) "--zfs-parent-dataset ${lib.escapeShellArg cfg.agent.zfs.parentDataset}";
           in
           {
             Type = "simple";
             Restart = "on-failure";
             RestartSec = 5;
 
-            ExecStart = "${cfg.agent.package}/bin/ekafleet agent --join ${cfg.agent.serverAddr} --node-name ${lib.escapeShellArg cfg.agent.nodeName} --data-dir ${cfg.agent.dataDir} --host-key-file ${lib.escapeShellArg cfg.agent.hostKeyFile} ${joinTokenArg} ${caCertArg} ${meshArgs} ${dnsArgs}";
+            ExecStart = "${cfg.agent.package}/bin/ekafleet agent --join ${cfg.agent.serverAddr} --node-name ${lib.escapeShellArg cfg.agent.nodeName} --data-dir ${cfg.agent.dataDir} --host-key-file ${lib.escapeShellArg cfg.agent.hostKeyFile} ${joinTokenArg} ${caCertArg} ${meshArgs} ${dnsArgs} ${zfsArgs}";
 
             # The agent requires root for systemd unit management,
             # WireGuard, nftables, and systemd-nspawn containers. It also
