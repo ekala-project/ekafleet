@@ -123,7 +123,7 @@ async fn connect_one(
         }
         // When connecting by IP, the CA validates the chain but SNI/hostname
         // verification needs a name; use the server's canonical identity.
-        if server.starts_with(|c: char| c.is_ascii_digit()) {
+        if server.parse::<std::net::SocketAddr>().is_ok() {
             tls = tls.domain_name("ekafleet");
         }
         tonic::transport::Endpoint::from_shared(format!("https://{server}"))?

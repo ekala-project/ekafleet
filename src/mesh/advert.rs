@@ -43,22 +43,42 @@ pub enum AdvertError {
 /// Canonical byte encoding of the advertisement fields that are signed.
 ///
 /// Length-prefixed fields avoid ambiguity (so `("ab", "c")` and `("a", "bc")`
-/// do not collide). Only the identity-relevant fields are covered.
-fn canonical_bytes(node_id: &str, public_key: &str, endpoint: &str, allowed_ip: &str) -> Vec<u8> {
+/// do not collide). Only the identity-relevant fields are covered. Further
+/// endpoints are appended (count, then each length-prefixed) only when
+/// there are any, so single-endpoint advertisements keep their encoding.
+fn canonical_bytes(
+    node_id: &str,
+    public_key: &str,
+    endpoint: &str,
+    endpoints: &[String],
+    allowed_ip: &str,
+) -> Vec<u8> {
     let mut buf = Vec::new();
-    for field in [node_id, public_key, endpoint, allowed_ip] {
-        buf.extend_from_slice(&(field.len() as u32).to_be_bytes());
-        buf.extend_from_slice(field.as_bytes());
+    let mut field = |value: &str| {
+        buf.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        buf.extend_from_slice(value.as_bytes());
+    };
+    for value in [node_id, public_key, endpoint, allowed_ip] {
+        field(value);
+    }
+    if !endpoints.is_empty() {
+        buf.extend_from_slice(&(endpoints.len() as u32).to_be_bytes());
+        for value in endpoints {
+            buf.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            buf.extend_from_slice(value.as_bytes());
+        }
     }
     buf
 }
 
 /// Sign an advertisement with a PKCS#8-encoded ECDSA P-256 SVID private key
-/// (as produced by `rcgen`). Returns the ASN.1/DER signature bytes.
+/// (as produced by `rcgen`). `endpoints` are the endpoints after `endpoint`
+/// (`WireguardPeer::endpoints`). Returns the ASN.1/DER signature bytes.
 pub fn sign_advert(
     node_id: &str,
     public_key: &str,
     endpoint: &str,
+    endpoints: &[String],
     allowed_ip: &str,
     svid_key_pkcs8_der: &[u8],
 ) -> Result<Vec<u8>, AdvertError> {
@@ -70,7 +90,7 @@ pub fn sign_advert(
     )
     .map_err(|e| AdvertError::InvalidSigningKey(e.to_string()))?;
 
-    let msg = canonical_bytes(node_id, public_key, endpoint, allowed_ip);
+    let msg = canonical_bytes(node_id, public_key, endpoint, endpoints, allowed_ip);
     let sig = key_pair
         .sign(&rng, &msg)
         .map_err(|e| AdvertError::InvalidSigningKey(e.to_string()))?;
@@ -109,6 +129,7 @@ pub fn verify_advert(peer: &WireguardPeer, expected_domain: &str) -> Result<(), 
         &peer.node_id,
         &peer.public_key,
         &peer.endpoint,
+        &peer.endpoints,
         &peer.allowed_ip,
     );
     public_key
@@ -168,7 +189,11 @@ mod tests {
         let public_key = "wg-pubkey-base64";
         let endpoint = "10.0.0.5:51820";
         let allowed_ip = "10.100.0.5/32";
-        let sig = sign_advert(node_id, public_key, endpoint, allowed_ip, &key_der).unwrap();
+        let endpoints = vec!["[2001:db8::5]:51820".to_string()];
+        let sig = sign_advert(
+            node_id, public_key, endpoint, &endpoints, allowed_ip, &key_der,
+        )
+        .unwrap();
         WireguardPeer {
             node_id: node_id.to_string(),
             public_key: public_key.to_string(),
@@ -177,6 +202,7 @@ mod tests {
             signature: sig,
             signing_cert_pem: cert_pem,
             routed_ips: Vec::new(),
+            endpoints,
         }
     }
 
@@ -218,6 +244,37 @@ mod tests {
     }
 
     #[test]
+    fn tampered_further_endpoints_rejected() {
+        let mut peer = signed_peer("fleet.internal", "node-1");
+        peer.endpoints = vec!["[2001:db8::66]:51820".to_string()];
+        assert!(matches!(
+            verify_advert(&peer, "fleet.internal"),
+            Err(AdvertError::BadSignature)
+        ));
+        // Dropping them breaks the signature too.
+        peer.endpoints.clear();
+        assert!(matches!(
+            verify_advert(&peer, "fleet.internal"),
+            Err(AdvertError::BadSignature)
+        ));
+    }
+
+    #[test]
+    fn single_endpoint_encoding_is_unchanged() {
+        // Nodes without further endpoints sign exactly the four fields, so
+        // their advertisements verify on nodes that predate `endpoints`.
+        let mut expected = Vec::new();
+        for field in ["n", "k", "192.0.2.1:51820", "10.100.0.1/32"] {
+            expected.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            expected.extend_from_slice(field.as_bytes());
+        }
+        assert_eq!(
+            canonical_bytes("n", "k", "192.0.2.1:51820", &[], "10.100.0.1/32"),
+            expected
+        );
+    }
+
+    #[test]
     fn node_id_mismatch_rejected() {
         // Cert says node-1 but the advertisement claims node-2.
         let mut peer = signed_peer("fleet.internal", "node-1");
@@ -247,7 +304,7 @@ mod tests {
         let allowed_ip = "10.100.0.9/32";
         // Sign with node-1 in the message so the signature itself is valid for
         // the claimed fields, but present the evil cert.
-        let sig = sign_advert("node-1", public_key, endpoint, allowed_ip, &evil_key).unwrap();
+        let sig = sign_advert("node-1", public_key, endpoint, &[], allowed_ip, &evil_key).unwrap();
         let peer = WireguardPeer {
             node_id: "node-1".to_string(),
             public_key: public_key.to_string(),
@@ -256,6 +313,7 @@ mod tests {
             signature: sig,
             signing_cert_pem: evil_cert,
             routed_ips: Vec::new(),
+            endpoints: Vec::new(),
         };
         assert!(matches!(
             verify_advert(&peer, "fleet.internal"),

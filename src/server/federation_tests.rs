@@ -120,6 +120,7 @@ async fn peers_exchange_documents_over_mutual_tls() {
             name: "web".into(),
             addresses: vec![],
             ports: vec![],
+            addresses6: vec![],
         }]
     );
 }
@@ -225,6 +226,7 @@ fn documents_are_checked_against_the_peer() {
                 name: "http".into(),
                 port: 8080,
             }],
+            addresses6: vec![],
         }],
     };
     assert_eq!(validate_document(&ok, &peer), Ok(()));
@@ -275,10 +277,11 @@ fn only_exported_serving_replicas_are_published() {
             .collect(),
         ..Default::default()
     };
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
     let underlay = BTreeMap::from([
-        ("a".into(), Ipv4Addr::new(203, 0, 113, 1)),
-        ("c".into(), Ipv4Addr::new(203, 0, 113, 3)),
-        ("d".into(), Ipv4Addr::new(203, 0, 113, 4)),
+        ("a".into(), vec![ip("203.0.113.1"), ip("2001:db8::1")]),
+        ("c".into(), vec![ip("203.0.113.3")]),
+        ("d".into(), vec![ip("203.0.113.4")]),
     ]);
     let services = exported_services(&["web".into()], &inputs, &underlay);
     assert_eq!(
@@ -290,7 +293,27 @@ fn only_exported_serving_replicas_are_published() {
                 name: "http".into(),
                 port: 8080
             }],
+            addresses6: vec!["2001:db8::1".parse().unwrap()],
         }]
+    );
+}
+
+#[test]
+fn ipv6_addresses_are_a_compatible_addition() {
+    // A document from a peer that predates `addresses6` parses, and one
+    // without IPv6 addresses serializes as before.
+    let old = r#"{"name":"web","addresses":["203.0.113.1"],"ports":[]}"#;
+    let service: ExportedService = serde_json::from_str(old).unwrap();
+    assert!(service.addresses6.is_empty());
+    assert_eq!(serde_json::to_string(&service).unwrap(), old);
+    let dual = ExportedService {
+        addresses6: vec!["2001:db8::1".parse().unwrap()],
+        ..service
+    };
+    assert!(
+        serde_json::to_string(&dual)
+            .unwrap()
+            .contains(r#""addresses6":["2001:db8::1"]"#)
     );
 }
 
@@ -305,6 +328,7 @@ async fn stale_peers_keep_bundles_but_lose_services() {
             name: "web".into(),
             addresses: vec![Ipv4Addr::new(203, 0, 113, 1)],
             ports: vec![],
+            addresses6: vec![],
         }],
     };
     view.update(

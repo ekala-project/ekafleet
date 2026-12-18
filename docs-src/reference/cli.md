@@ -102,6 +102,7 @@ ekafleet agent [OPTIONS]
 | `--token` / `--token-file` | | Bearer token; only accepted by `ekafleet dev` |
 | `--data-dir` | `/var/lib/ekafleet` | Data directory for local state |
 | `--ca-cert` | | Path to CA certificate PEM for TLS verification (required to join) |
+| `--advertise-addr` | route to the server | Underlay address(es) peers reach the mesh port on, in preference order; repeat or comma-separate for dual-stack (`EKAFLEET_ADVERTISE_ADDR`). See [Mesh](../operations/mesh.md#ipv6-underlay) |
 
 With no valid node SVID in `--data-dir`, the agent generates a key, exchanges
 the join token for a 24-hour node SVID via `FleetBootstrap.Attest`, and then

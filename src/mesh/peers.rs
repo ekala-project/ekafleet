@@ -10,9 +10,10 @@ use crate::proto::{MeshAssignment, WireguardPeer};
 #[derive(Debug, Clone)]
 pub struct MeshSettings {
     pub enabled: bool,
-    /// Address peers reach this node on; detected from the route to the
-    /// server when unset.
-    pub advertise_addr: Option<IpAddr>,
+    /// Addresses peers reach this node on, in preference order (typically
+    /// one IPv4 and one IPv6 address on a dual-stack node); detected from
+    /// the route to the server when empty.
+    pub advertise_addrs: Vec<IpAddr>,
     pub listen_port: u16,
 }
 
@@ -20,7 +21,7 @@ impl Default for MeshSettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            advertise_addr: None,
+            advertise_addrs: Vec::new(),
             listen_port: 51820,
         }
     }
@@ -43,6 +44,9 @@ pub struct PeerManager {
     /// The control-plane address (`ip:port`), used to pick the advertised
     /// address when none is configured.
     server_addr: String,
+    /// The underlay addresses this node advertises, which decide the
+    /// address family it reaches dual-stack peers on.
+    local_addrs: Vec<IpAddr>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +68,7 @@ impl PeerManager {
             trust_domain: String::new(),
             pending: None,
             server_addr: server_addr.to_string(),
+            local_addrs: Vec::new(),
         }
     }
 
@@ -116,11 +121,16 @@ impl PeerManager {
         let key_der = pkcs8_der(key_pem)
             .ok_or_else(|| WgError::Identity("node key is not PKCS#8 PEM".into()))?;
 
-        let endpoint_ip = match self.settings.advertise_addr {
-            Some(addr) => addr,
-            None => default_advertise_addr(&self.server_addr)?,
-        };
-        let endpoint = SocketAddr::new(endpoint_ip, self.wg.listen_port()).to_string();
+        let mut local_addrs = self.settings.advertise_addrs.clone();
+        if local_addrs.is_empty() {
+            local_addrs.push(default_advertise_addr(&self.server_addr)?);
+        }
+        let mut endpoints = local_addrs
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, self.wg.listen_port()).to_string());
+        let endpoint = endpoints.next().unwrap_or_default();
+        let endpoints: Vec<String> = endpoints.collect();
+        self.local_addrs = local_addrs;
 
         if self.wg.initialize(ip, prefix_len).await? {
             // A new interface has no peers (nor routes over it).
@@ -129,8 +139,14 @@ impl PeerManager {
         }
         let public_key = self.wg.public_key().to_string();
         let allowed_ip = format!("{ip}/32");
-        let signature =
-            super::advert::sign_advert(node_id, &public_key, &endpoint, &allowed_ip, &key_der)?;
+        let signature = super::advert::sign_advert(
+            node_id,
+            &public_key,
+            &endpoint,
+            &endpoints,
+            &allowed_ip,
+            &key_der,
+        )?;
 
         if let Some(pending) = self.pending.take() {
             self.apply_update(pending).await?;
@@ -144,6 +160,7 @@ impl PeerManager {
             signature,
             signing_cert_pem: leaf_pem,
             routed_ips: Vec::new(),
+            endpoints,
         }))
     }
 
@@ -207,10 +224,11 @@ impl PeerManager {
 
         // Add/update peers
         for (peer, routed) in updates.iter().zip(routed) {
+            let endpoint = select_endpoint(peer, &self.local_addrs);
             let existing = self.peers.get(&peer.node_id);
             let changed = existing.is_none_or(|existing| {
                 existing.public_key != peer.public_key
-                    || existing.endpoint != peer.endpoint
+                    || existing.endpoint != endpoint
                     || existing.allowed_ip != peer.allowed_ip
                     || existing.routed != routed
             });
@@ -227,11 +245,11 @@ impl PeerManager {
                 .chain(routed.iter().map(|ip| format!("{ip}/32")))
                 .collect();
             self.wg
-                .set_peer(&peer.public_key, &peer.endpoint, &allowed_ips.join(","))
+                .set_peer(&peer.public_key, &endpoint, &allowed_ips.join(","))
                 .await?;
             tracing::info!(
                 node_id = %peer.node_id,
-                endpoint = %peer.endpoint,
+                endpoint = %endpoint,
                 allowed_ip = %peer.allowed_ip,
                 routed = routed.len(),
                 "WireGuard peer configured"
@@ -240,7 +258,7 @@ impl PeerManager {
                 peer.node_id.clone(),
                 PeerInfo {
                     public_key: peer.public_key.clone(),
-                    endpoint: peer.endpoint.clone(),
+                    endpoint,
                     allowed_ip: peer.allowed_ip.clone(),
                     routed,
                 },
@@ -350,6 +368,23 @@ fn pkcs8_der(pem: &str) -> Option<Zeroizing<Vec<u8>>> {
     }
 }
 
+/// The endpoint to reach `peer` on: its first advertised endpoint in an
+/// address family this node advertises an address in (so a dual-stack
+/// peer's order decides between families both nodes have, and an
+/// IPv6-only node reaches it over IPv6), else its first endpoint.
+fn select_endpoint(peer: &WireguardPeer, local: &[IpAddr]) -> String {
+    let candidates = || std::iter::once(&peer.endpoint).chain(&peer.endpoints);
+    candidates()
+        .find(|endpoint| {
+            endpoint.parse::<SocketAddr>().is_ok_and(|addr| {
+                let v4 = addr.ip().to_canonical().is_ipv4();
+                local.iter().any(|ip| ip.to_canonical().is_ipv4() == v4)
+            })
+        })
+        .unwrap_or(&peer.endpoint)
+        .clone()
+}
+
 /// The address to advertise when none is configured: the local address on
 /// the route to the server, or, when that is loopback (an agent embedded in
 /// its server), the source address of the default route.
@@ -407,6 +442,39 @@ mod tests {
             IpAddr::from(Ipv4Addr::LOCALHOST)
         );
         assert!(local_addr_towards("not-an-address").is_err());
+    }
+
+    #[test]
+    fn endpoints_are_picked_in_a_shared_address_family() {
+        let peer = |endpoint: &str, endpoints: &[&str]| WireguardPeer {
+            endpoint: endpoint.into(),
+            endpoints: endpoints.iter().map(|e| e.to_string()).collect(),
+            ..Default::default()
+        };
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let v4 = [ip("192.0.2.1")];
+        let v6 = [ip("2001:db8::1")];
+        let dual = [ip("192.0.2.1"), ip("2001:db8::1")];
+
+        let dual_v4_first = peer("198.51.100.2:51820", &["[2001:db8::2]:51820"]);
+        let dual_v6_first = peer("[2001:db8::2]:51820", &["198.51.100.2:51820"]);
+        // The peer's preference wins between families both nodes have.
+        assert_eq!(select_endpoint(&dual_v4_first, &dual), "198.51.100.2:51820");
+        assert_eq!(
+            select_endpoint(&dual_v6_first, &dual),
+            "[2001:db8::2]:51820"
+        );
+        // Single-stack nodes use the family they have.
+        assert_eq!(select_endpoint(&dual_v4_first, &v6), "[2001:db8::2]:51820");
+        assert_eq!(select_endpoint(&dual_v6_first, &v4), "198.51.100.2:51820");
+        // IPv6 to IPv6.
+        let v6_only = peer("[2001:db8::3]:51820", &[]);
+        assert_eq!(select_endpoint(&v6_only, &v6), "[2001:db8::3]:51820");
+        assert_eq!(select_endpoint(&v6_only, &dual), "[2001:db8::3]:51820");
+        // No shared family: the peer's first endpoint, tried anyway.
+        assert_eq!(select_endpoint(&v6_only, &v4), "[2001:db8::3]:51820");
+        // Before activation nothing is known locally.
+        assert_eq!(select_endpoint(&dual_v6_first, &[]), "[2001:db8::2]:51820");
     }
 
     #[test]

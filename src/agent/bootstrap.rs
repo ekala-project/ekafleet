@@ -14,11 +14,12 @@ use crate::proto::NodeAttestationRequest;
 use crate::proto::fleet_bootstrap_client::FleetBootstrapClient;
 
 /// TLS client config that verifies the server against `ca_pem`. A server
-/// addressed by IP is verified under its canonical name `ekafleet`.
+/// addressed by IP (`10.0.0.1:7400`, `[2001:db8::1]:7400`) is verified
+/// under its canonical name `ekafleet`.
 pub fn tls_config(server_addr: &str, ca_pem: &str) -> tonic::transport::ClientTlsConfig {
     let ca_cert = tonic::transport::Certificate::from_pem(ca_pem);
     let mut tls = tonic::transport::ClientTlsConfig::new().ca_certificate(ca_cert);
-    if server_addr.starts_with(|c: char| c.is_ascii_digit()) {
+    if server_addr.parse::<std::net::SocketAddr>().is_ok() {
         tls = tls.domain_name("ekafleet");
     }
     tls
@@ -183,6 +184,10 @@ mod server_tests {
         assert_eq!(
             server_list("10.0.0.1:7400, 10.0.0.2:7400,").unwrap(),
             vec!["10.0.0.1:7400", "10.0.0.2:7400"]
+        );
+        assert_eq!(
+            server_list("[2001:db8::1]:7400").unwrap(),
+            ["[2001:db8::1]:7400"]
         );
         assert!(server_list("").is_err());
         assert!(server_list("10.0.0.1:7400,nope").is_err());

@@ -191,16 +191,23 @@ pub fn build_records(inputs: &DnsInputs) -> BTreeMap<String, Vec<DnsRecord>> {
         ));
     }
     for ((peer, service), exported) in &inputs.federated {
-        if exported.addresses.is_empty() {
+        if exported.addresses.is_empty() && exported.addresses6.is_empty() {
             continue;
         }
         let name = format!("{service}.{peer}.federation");
-        fleet.push(record(
-            name.clone(),
-            DnsRecordType::A,
-            exported.addresses.iter().map(Ipv4Addr::to_string).collect(),
-            "",
-        ));
+        let (v4, v6) = by_family(
+            exported
+                .addresses
+                .iter()
+                .map(|ip| IpAddr::V4(*ip))
+                .chain(exported.addresses6.iter().map(|ip| IpAddr::V6(*ip))),
+        );
+        if !v4.is_empty() {
+            fleet.push(record(name.clone(), DnsRecordType::A, v4, ""));
+        }
+        if !v6.is_empty() {
+            fleet.push(record(name.clone(), DnsRecordType::Aaaa, v6, ""));
+        }
         let srv: BTreeSet<String> = exported
             .ports
             .iter()
@@ -401,6 +408,16 @@ mod tests {
                             name: "http".into(),
                             port: 8080,
                         }],
+                        addresses6: vec!["2001:db8::7".parse().unwrap()],
+                    },
+                ),
+                (
+                    ("west".into(), "v6".into()),
+                    ExportedService {
+                        name: "v6".into(),
+                        addresses: vec![],
+                        ports: vec![],
+                        addresses6: vec!["2001:db8::8".parse().unwrap()],
                     },
                 ),
                 (
@@ -409,6 +426,7 @@ mod tests {
                         name: "idle".into(),
                         addresses: vec![],
                         ports: vec![],
+                        addresses6: vec![],
                     },
                 ),
             ]),
@@ -429,6 +447,19 @@ mod tests {
             ["8080 api.west.federation"]
         );
         assert!(!a.iter().any(|r| r.name == "idle.west.federation"));
+        assert_eq!(
+            find(a, "api.west.federation", DnsRecordType::Aaaa)
+                .unwrap()
+                .values,
+            ["2001:db8::7"]
+        );
+        assert!(find(a, "v6.west.federation", DnsRecordType::A).is_none());
+        assert_eq!(
+            find(a, "v6.west.federation", DnsRecordType::Aaaa)
+                .unwrap()
+                .values,
+            ["2001:db8::8"]
+        );
     }
 
     #[test]

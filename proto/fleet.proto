@@ -950,6 +950,11 @@ message WireguardPeer {
   // server from placement, not by the node, so outside `signature`; agents
   // accept only single addresses in the namespace network.
   repeated string routed_ips = 7;
+  // Further underlay endpoints (`ip:port`) after `endpoint`, in preference
+  // order: a dual-stack node advertises one per address family. Peers pick
+  // the first endpoint in a family they have. Covered by `signature` when
+  // not empty (appended to the canonical bytes).
+  repeated string endpoints = 160;
 }
 
 // The complete network policy of one node; it replaces the previous one.
