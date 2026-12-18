@@ -637,6 +637,24 @@ enum Command {
         action: AclAction,
     },
 
+    /// Sign in at the fleet's identity provider (OIDC) and save the
+    /// short-lived ACL token the server mints to the context
+    Login {
+        /// Sign in in a browser (authorization code flow with PKCE) rather
+        /// than with a device code
+        #[arg(long)]
+        browser: bool,
+
+        /// Print the sign-in URL without starting a browser
+        #[arg(long, requires = "browser")]
+        no_open: bool,
+
+        /// PEM file of CA certificates to trust for the identity provider,
+        /// besides the system roots
+        #[arg(long, env = "EKAFLEET_OIDC_CA_CERT")]
+        oidc_ca_cert: Option<PathBuf>,
+    },
+
     /// Secrets of services (delivered at /run/secrets/<name>)
     Secret {
         #[command(subcommand)]
@@ -1779,6 +1797,25 @@ async fn main() -> anyhow::Result<()> {
                 node: node.unwrap_or_default(),
             };
             commands::cmd_volume_snapshot(action, request, server).await?
+        }
+
+        Command::Login {
+            browser,
+            no_open,
+            oidc_ca_cert,
+        } => {
+            commands::cmd_login(
+                commands::LoginOptions {
+                    context: client_config::selected_context(&overrides),
+                    browser,
+                    open_browser: !no_open,
+                    oidc_ca_cert,
+                    token_override: client_config::token_override(&overrides),
+                },
+                server,
+                &cli.output,
+            )
+            .await?
         }
 
         Command::Acl { action } => match action {

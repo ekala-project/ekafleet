@@ -11,6 +11,7 @@
 
 pub mod http;
 pub mod jws;
+pub mod login;
 pub mod mapping;
 pub mod verify;
 

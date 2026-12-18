@@ -444,6 +444,40 @@ fn node_revoke_fails_without_server() {
 // ─── Single sign-on and ACL tokens ──────────────────────────────────
 
 #[test]
+fn login_help() {
+    ekafleet()
+        .args(["login", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("--browser")
+                .and(predicate::str::contains("--no-open"))
+                .and(predicate::str::contains("--oidc-ca-cert")),
+        );
+}
+
+#[test]
+fn login_needs_tls_to_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    with_config(&dir.path().join("config.json"))
+        .args(["login", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs TLS"));
+    // Nothing was saved.
+    assert!(!dir.path().join("config.json").exists());
+}
+
+#[test]
+fn login_no_open_needs_browser() {
+    ekafleet()
+        .args(["login", "--no-open"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--browser"));
+}
+
+#[test]
 fn server_help_shows_oidc_settings() {
     ekafleet()
         .args(["server", "--help"])
