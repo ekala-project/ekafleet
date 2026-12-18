@@ -387,16 +387,43 @@ let
   sidecar = strictSubmodule {
     name = mkOption {
       type = types.str;
-      description = "Sidecar name (unique within the service).";
+      description = ''
+        Sidecar name: a DNS label, unique within the service. It runs as
+        the unit `ekafleet-<service>@<name>.service`.
+      '';
     };
     command = mkOption {
       type = types.str;
-      description = "Command to run for this sidecar.";
+      description = ''
+        Command to run for this sidecar. It starts after the main process,
+        restarts and stops with it, and shares its network namespace,
+        resource limits, identity, secrets, templates, volumes and devices.
+      '';
     };
     environment = mkOption {
       type = types.attrsOf types.str;
       default = { };
-      description = "Environment variables for the sidecar.";
+      description = "Environment variables for the sidecar, on top of the service's.";
+    };
+  };
+
+  # `DeviceConfig`.
+  device = strictSubmodule {
+    instances = mkOption {
+      type = types.listOf types.str;
+      description = ''
+        One device node per instance (e.g. `/dev/nvidia0`). A replica
+        requesting `resources.extended.<class> = N` gets N instances no
+        other service on the machine has.
+      '';
+    };
+    shared = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      description = ''
+        Device nodes every holder of an instance also needs (e.g.
+        `/dev/nvidiactl`). Services without an instance never get them.
+      '';
     };
   };
 
@@ -999,6 +1026,14 @@ let
     extendedResources = mkOption {
       type = types.attrsOf types.ints.unsigned;
       default = { };
+    };
+    devices = mkOption {
+      type = types.attrsOf device;
+      default = { };
+      description = ''
+        Device classes on this machine, by extended resource name. A
+        class's capacity is its number of instances.
+      '';
     };
   };
 

@@ -330,6 +330,7 @@ mod tests {
             reserved: CapacityConfig::default(),
             taints: vec![],
             extended_resources: HashMap::new(),
+            devices: HashMap::new(),
         }
     }
 

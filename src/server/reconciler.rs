@@ -1482,6 +1482,7 @@ pub(crate) async fn merge_dynamic_machines(
                 reserved: CapacityConfig::default(),
                 taints: vec![],
                 extended_resources: HashMap::new(),
+                devices: HashMap::new(),
             },
         );
 
@@ -1615,6 +1616,7 @@ mod tests {
                 reserved: CapacityConfig::default(),
                 taints: vec![],
                 extended_resources: HashMap::new(),
+                devices: HashMap::new(),
             },
         );
 
@@ -1714,6 +1716,7 @@ mod tests {
                 reserved: CapacityConfig::default(),
                 taints: vec![],
                 extended_resources: HashMap::new(),
+                devices: HashMap::new(),
             },
         );
 
@@ -1769,6 +1772,7 @@ mod tests {
                 reserved: CapacityConfig::default(),
                 taints: vec![],
                 extended_resources: HashMap::new(),
+                devices: HashMap::new(),
             },
         );
         config.services.insert(
@@ -1835,6 +1839,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
         }
@@ -1971,6 +1976,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
         }
@@ -2070,6 +2076,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
         }
@@ -2159,6 +2166,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
         }
@@ -2248,6 +2256,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
         }
@@ -2323,6 +2332,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
         }
@@ -2396,6 +2406,7 @@ mod tests {
                     reserved: CapacityConfig::default(),
                     taints: vec![],
                     extended_resources: HashMap::new(),
+                    devices: HashMap::new(),
                 },
             );
             // An agent that carries out every volume command, and reports

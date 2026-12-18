@@ -27,6 +27,7 @@ fn make_machine(
             reserved: CapacityConfig::default(),
             taints: vec![],
             extended_resources: HashMap::new(),
+            devices: HashMap::new(),
         },
     )
 }
@@ -61,6 +62,7 @@ fn make_machine_in_pool(
             },
             taints: vec![],
             extended_resources: HashMap::new(),
+            devices: HashMap::new(),
         },
     )
 }
@@ -1068,6 +1070,7 @@ fn taint_blocks_non_tolerating_service() {
                 effect: TaintEffect::NoSchedule,
             }],
             extended_resources: HashMap::new(),
+            devices: HashMap::new(),
         },
     )]
     .into();
@@ -1482,4 +1485,69 @@ fn affinities_take_in_and_not_in() {
         nodes.sort();
         assert_eq!(nodes, expect, "affinity {op} {value}");
     }
+}
+
+fn gpu_machine(name: &str, instances: usize) -> (String, MachineConfig) {
+    let mut machine = make_machine(name, 4000, 8192, vec![]);
+    machine.1.devices.insert(
+        "gpu".to_string(),
+        crate::config::DeviceConfig {
+            instances: (0..instances).map(|i| format!("/dev/nvidia{i}")).collect(),
+            shared: vec!["/dev/nvidiactl".to_string()],
+        },
+    );
+    machine
+}
+
+fn gpu_service(name: &str, gpus: u64, replicas: u32) -> (String, ServiceConfig) {
+    let mut service = make_service(name, 100, 128, replicas);
+    service.1.resources.extended.insert("gpu".to_string(), gpus);
+    service
+}
+
+#[test]
+fn declared_device_instances_are_the_extended_capacity() {
+    let machines: HashMap<String, MachineConfig> = [
+        gpu_machine("gpu-1", 2),
+        make_machine("cpu-1", 4000, 8192, vec![]),
+    ]
+    .into();
+    let current = CurrentPlacements::new();
+
+    // Two one-GPU services fill the node; a third finds no GPU left.
+    let services: HashMap<String, ServiceConfig> = [
+        gpu_service("a", 1, 1),
+        gpu_service("b", 1, 1),
+        gpu_service("c", 1, 1),
+    ]
+    .into();
+    let plan = schedule(&services, &machines, &no_pools(), &current);
+    let placed: Vec<_> = plan
+        .placements
+        .iter()
+        .map(|p| (p.service_name.as_str(), p.machine_name.as_str()))
+        .collect();
+    assert_eq!(placed.len(), 2, "{placed:?}");
+    assert!(placed.iter().all(|(_, node)| *node == "gpu-1"));
+    assert_eq!(plan.blocked.len(), 1);
+    assert_eq!(plan.blocked[0].service_name, "c");
+}
+
+#[test]
+fn replicas_holding_devices_take_a_node_each() {
+    // The node runs one unit per service, holding one service-wide set of
+    // instances: a second replica there could not get its own.
+    let machines: HashMap<String, MachineConfig> =
+        [gpu_machine("gpu-1", 4), gpu_machine("gpu-2", 4)].into();
+    let current = CurrentPlacements::new();
+    let services: HashMap<String, ServiceConfig> = [gpu_service("train", 1, 3)].into();
+    let plan = schedule(&services, &machines, &no_pools(), &current);
+    let mut nodes: Vec<_> = plan
+        .placements
+        .iter()
+        .map(|p| p.machine_name.as_str())
+        .collect();
+    nodes.sort();
+    assert_eq!(nodes, ["gpu-1", "gpu-2"]);
+    assert_eq!(plan.blocked.len(), 1);
 }

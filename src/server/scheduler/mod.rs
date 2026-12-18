@@ -90,6 +90,13 @@ pub fn one_replica_per_node(service: &ServiceConfig) -> bool {
         .any(|v| v.access_mode == crate::config::VolumeAccessMode::ReadWriteOnce)
 }
 
+/// Whether a replica holds resources of its own that a second replica on
+/// the same node could not share: a `ReadWriteOnce` volume, or extended
+/// resources (device instances are assigned per service and node).
+fn exclusive_per_node(service: &ServiceConfig) -> bool {
+    one_replica_per_node(service) || service.resources.extended.values().any(|n| *n > 0)
+}
+
 /// A machine candidate during scheduling with tracked allocated resources.
 #[derive(Debug, Clone)]
 struct Candidate {
@@ -213,7 +220,7 @@ pub fn schedule(
                     .memory
                     .saturating_sub(config.reserved.memory),
                 schedulable_disk: config.capacity.disk.saturating_sub(config.reserved.disk),
-                extended_resources: config.extended_resources.clone(),
+                extended_resources: config.extended_capacity(),
                 config: config.clone(),
                 allocated_cpu: 0,
                 allocated_memory: 0,
@@ -268,7 +275,7 @@ pub fn schedule(
     for (service_name, service_cfg) in service_list {
         let scheduling = &service_cfg.scheduling;
         let reqs = ResourceRequirements::for_service(service_cfg);
-        let exclusive = one_replica_per_node(service_cfg);
+        let exclusive = exclusive_per_node(service_cfg);
 
         // Expand pool preference into a synthetic affinity
         let mut affinities = scheduling.affinity.clone();
