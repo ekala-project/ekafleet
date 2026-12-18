@@ -24,7 +24,7 @@ Start with `ekafleet agent --join <server>:7400 --node-name <NAME> --join-token-
 
 1. Agent validates server address and generates a persistent node ID (`<data-dir>/node-id`)
 2. Loads the persisted node SVID if it is still valid and names `--node-name` (default: hostname)
-3. Otherwise, with a join token: generates a key and calls `FleetBootstrap.Attest` (TLS, no client certificate) with the token and a CSR, receiving a 24-hour node SVID. Without a valid SVID or join token, the agent exits with instructions to create one
+3. Otherwise, with a join token: generates a key, calls `FleetBootstrap.Challenge` (TLS, no client certificate) to learn what the token is bound to, gathers the proofs (host key signature, TPM credential activation with `tpm2-tools`, the cloud's signed identity document), and calls `FleetBootstrap.Attest` with the token, a CSR and the proofs, receiving a 24-hour node SVID. Without a valid SVID or join token, the agent exits with instructions to create one
 4. Opens a mTLS gRPC connection using the node SVID as client certificate (bearer-token agents are only accepted by `ekafleet dev`) and renews the SVID over the stream at half-life
 5. Sends initial heartbeat to identify itself
 6. Receives trust bundle (CA certificate) and fleet encryption key from server

@@ -110,10 +110,12 @@ service FleetControl {
 // Unauthenticated: the join token is the credential.
 service FleetBootstrap {
   rpc Attest(NodeAttestationRequest) returns (NodeAttestationResult);
+  // What the token is bound to, and this join's challenge for the proofs.
+  rpc Challenge(JoinChallengeRequest) returns (JoinChallenge);
 }
 ```
 
-All `FleetControl` RPCs enforce RBAC via `require_permission()`. Authentication is via bearer token or mTLS (the SPIFFE ID is extracted from the verified peer cert and mapped to a role). Client certificates are optional at the TLS layer; `StreamControl` requires a node SVID except under `ekafleet dev`. `FleetBootstrap.Attest` exchanges a one-time join token and a CSR for a node SVID.
+All `FleetControl` RPCs enforce RBAC via `require_permission()`. Authentication is via bearer token or mTLS (the SPIFFE ID is extracted from the verified peer cert and mapped to a role). Client certificates are optional at the TLS layer; `StreamControl` requires a node SVID except under `ekafleet dev`. `FleetBootstrap.Attest` exchanges a one-time join token and a CSR (plus the proofs `FleetBootstrap.Challenge` asked for: host key signature, activated TPM credential, cloud identity document) for a node SVID.
 
 ### Key exchange
 

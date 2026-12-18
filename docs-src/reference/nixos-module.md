@@ -46,6 +46,10 @@ Enable `services.ekafleet.server` to deploy the control plane. This creates two 
 | `httpTls.keyFile` | path or null | `null` | Private key (PEM) of `httpTls.certFile` |
 | `nodeEvictionTimeout` | int (30–86400) | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled |
 | `flakeWebhookSecretFile` | null or path | `null` | Shared secret for GitHub/GitLab push webhooks to `POST /v1/flake-watch/check` (via `LoadCredential`) |
+| `requireJoinAttestation` | bool | `false` | Refuse join tokens bound to nothing (no host key, TPM or cloud instance); see [Requiring Attestation](../operations/spiffe.md#requiring-attestation) |
+| `cloudIdentity.awsCertsFile` | null or path | `null` | PEM AWS region certificates for instance identity documents, replacing the bundled ones (via `LoadCredential`) |
+| `cloudIdentity.gcpJwksFile` | null or path | `null` | JWKS for GCP instance identity tokens instead of Google's fetched keys (via `LoadCredential`) |
+| `cloudIdentity.azureCaFile` | null or path | `null` | PEM roots and issuing CAs for Azure attested data, replacing the bundled ones (via `LoadCredential`) |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caSocketPath` | string | `/run/ekafleet-ca/ca.sock` | Unix socket for CA signer (group `ekafleet-ca`, mode 0660) |
 
@@ -95,6 +99,7 @@ than 24 hours needs a new token.
 | `nodeName` | string | `networking.hostName` | Fleet node name; the `<name>` in `spiffe://<domain>/agent/<name>` |
 | `joinTokenFile` | null or string | `null` | One-time join token file, used only while the agent has no valid node SVID (requires `caCert`) |
 | `hostKeyFile` | string | `/etc/ssh/ssh_host_ed25519_key` | Host key that signs the join, for tokens bound with `token create --host-key` |
+| `tpmTcti` | null or string | `null` | TCTI for `tpm2-tools` (on the agent's path), for tokens bound with `token create --tpm-ek`, e.g. `device:/dev/tpmrm0`; `null` lets the tools choose |
 | `dataDir` | path | `/var/lib/ekafleet` | Data directory for persistent state |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caCert` | path or null | `null` | CA certificate PEM for TLS verification |
@@ -120,6 +125,12 @@ services.ekafleet.agent = {
 ```
 
 This creates all five systemd services on the same machine.
+
+Left at its defaults (no `joinTokenFile`), the module mints the local agent's
+join token itself whenever the agent starts without a valid node SVID, bound
+to `hostKeyFile` when it exists (the agent starts after `sshd-keygen` when
+`services.openssh` is enabled). With `requireJoinAttestation`, a missing
+host key is generated first, so the local agent still joins.
 
 ## Systemd Services
 

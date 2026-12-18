@@ -79,6 +79,10 @@ ekafleet server [OPTIONS]
 | `--http-tls-key` | — | Private key (PEM) of `--http-tls-cert` (`EKAFLEET_HTTP_TLS_KEY`) |
 | `--node-eviction-timeout` | `300` | Seconds without a heartbeat before a node is evicted and its services rescheduled (`EKAFLEET_NODE_EVICTION_TIMEOUT`); at least 30, same value on every server |
 | `--flake-webhook-secret-file` | | Shared secret GitHub and GitLab push webhooks use with `POST /v1/flake-watch/check` (`EKAFLEET_FLAKE_WEBHOOK_SECRET_FILE`); see [Watching a Flake](../operations/deployments.md#watching-a-flake) |
+| `--require-join-attestation` | `false` | Refuse join tokens bound to nothing: unbound tokens can be neither created nor redeemed (`EKAFLEET_REQUIRE_JOIN_ATTESTATION`); see [Requiring Attestation](../operations/spiffe.md#requiring-attestation) |
+| `--aws-identity-certs` | bundled | PEM region certificates for AWS instance identity documents, replacing the bundled ones (`EKAFLEET_AWS_IDENTITY_CERTS`) |
+| `--gcp-identity-jwks` | fetched from Google | JWKS for GCP instance identity tokens, instead of fetching Google's keys (`EKAFLEET_GCP_IDENTITY_JWKS`) |
+| `--azure-identity-ca` | bundled | PEM roots and issuing CAs for Azure attested data, replacing the bundled ones (`EKAFLEET_AZURE_IDENTITY_CA`) |
 | `--token` | | Initial admin bearer token (`EKAFLEET_TOKEN`); prefer `--token-file` |
 | `--token-file` | | File holding the admin token (`EKAFLEET_TOKEN_FILE`); one of `--token`/`--token-file` is required |
 | `--domain` | `fleet.internal` | SPIFFE trust domain for fleet identities |
@@ -99,13 +103,16 @@ ekafleet agent [OPTIONS]
 | `--join-token` | | One-time join token (`EKAFLEET_JOIN_TOKEN`); prefer `--join-token-file` |
 | `--join-token-file` | | File holding the join token (`EKAFLEET_JOIN_TOKEN_FILE`); a missing file is ignored once the node has an SVID |
 | `--host-key-file` | `/etc/ssh/ssh_host_ed25519_key` | Host key that signs the join, for tokens bound with `token create --host-key` (`EKAFLEET_HOST_KEY_FILE`) |
+| `--tpm-tcti` | tools' default | TCTI for `tpm2-tools`, for tokens bound with `token create --tpm-ek`, e.g. `device:/dev/tpmrm0` (`EKAFLEET_TPM_TCTI`) |
 | `--token` / `--token-file` | | Bearer token; only accepted by `ekafleet dev` |
 | `--data-dir` | `/var/lib/ekafleet` | Data directory for local state |
 | `--ca-cert` | | Path to CA certificate PEM for TLS verification (required to join) |
 
-With no valid node SVID in `--data-dir`, the agent generates a key, exchanges
-the join token for a 24-hour node SVID via `FleetBootstrap.Attest`, and then
-connects with mTLS. The SVID is renewed over the control stream at half-life
+With no valid node SVID in `--data-dir`, the agent generates a key, asks
+`FleetBootstrap.Challenge` what the token is bound to, gathers the proofs
+(host key signature, TPM credential activation, cloud identity document),
+exchanges the token for a 24-hour node SVID via `FleetBootstrap.Attest`, and
+then connects with mTLS. The SVID is renewed over the control stream at half-life
 and reused across restarts.
 
 ### `ekafleet ca-signer`
@@ -551,9 +558,18 @@ ekafleet token create [OPTIONS]
 | `--node` | | Node name the join token is bound to (required with `--type agent`) |
 | `--ttl` | `1h` | Join token lifetime (`30m`, `12h`, `7d`; max `7d`) |
 | `--host-key` | | Bind the join token to the node's `ssh-ed25519` host key (a `.pub` file or the key itself); the agent must sign with it |
+| `--tpm-ek` | | Bind the join token to a TPM endorsement key: a `TPM2B_PUBLIC` file (`tpm2_createek -u`), a PEM public key, an EK certificate, or a pin (`sha256:<hex>`); the node must activate a credential sealed to it |
+| `--cloud` | | Bind the join token to a cloud instance: `aws`, `gcp` or `azure`; needs `--cloud-instance`. The node must present its signed instance identity document |
+| `--cloud-instance` | | The EC2 instance id, GCE numeric instance id, or Azure vmId |
+| `--cloud-account` | | Also bind the AWS account, GCP project id or Azure subscription id |
+| `--cloud-region` | | Also bind the region (AWS, GCP) |
+| `--cloud-zone` | | Also bind the availability zone (AWS) or zone (GCP) |
 
 Join tokens need the `admin` role, can be used once, and only by an agent
 joining under the bound name. The server stores only their SHA-256 hashes.
+Bindings can be combined; the node must prove each of them. A server started
+with `--require-join-attestation` refuses to create a join token without
+one. See [Node Attestation](../operations/spiffe.md#node-attestation).
 
 ### REST API Authentication
 

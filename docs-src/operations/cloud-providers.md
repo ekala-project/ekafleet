@@ -268,7 +268,17 @@ When the actuator provisions a VM, it generates a cloud-init user-data script th
 2. Writes the join token to `/etc/ekafleet/join-token` (mode 0600)
 3. Starts the ekafleet agent with `--join <server-addr> --node-name <pool>-<random> --join-token-file /etc/ekafleet/join-token --ca-cert /etc/ekafleet/ca.pem`
 
-The join token is a one-time-use SPIFFE attestation token generated per instance and bound to its generated node name. After the agent connects and attests, it receives a node SVID and communicates via mTLS.
+The join token is a one-time-use SPIFFE attestation token generated per instance and bound to its generated node name. It is also bound to the instance itself: created bound to a pending instance of the pool's provider, launched after the token, and once the cloud names the instance, to what its identity document will carry:
+
+| Provider | Bound to |
+|----------|----------|
+| AWS | Instance id, owner account, region, availability zone |
+| GCP | Numeric instance id, project, zone |
+| Azure | vmId (read with `az vm show`), subscription |
+
+An instance whose identity the cloud does not report, or that cannot be bound, is terminated. When joining, the agent presents the identity document its metadata service signs (see [Cloud Instance Identity](spiffe.md#cloud-instance-identity)), so a token read from the user-data is useless anywhere else. A join that arrives before the binding is recorded is deferred and retried. GCP instances need a service account for identity tokens; without `iamInstanceProfile` they get the project's default compute service account.
+
+After the agent connects and attests, it receives a node SVID and communicates via mTLS.
 
 ## Instance Tracking
 

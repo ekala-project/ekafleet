@@ -24,7 +24,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P0.4 Multi-node Raft | Done | openraft over the encrypted store; leader-only control plane; `ekafleet raft` membership |
 | P1.1 Event-driven reconcile | Done | Server-owned controller on the leader, configurable eviction, `apply --watch-flake` + push webhooks |
 | P1.2 Workload attestation env var | Done | Cgroup-only attestation |
-| P1.3 Node attestation is TOFU | **Partial** | Name-bound join tokens, optionally bound to the SSH host key; no TPM or cloud instance identity |
+| P1.3 Node attestation is TOFU | Done | Join tokens bound to a host key, TPM EK (credential activation) or cloud instance identity (AWS/GCP/Azure); actuator VMs bound automatically; `--require-join-attestation` |
 | P1.4 WireGuard keys / gossip | Done | SVID-signed adverts distributed over the control channel; gossip removed |
 | P1.5 Non-NixOS support | Done | Example + unit file + `nix profile` fallback; `standalone-host` VM test without the module |
 | P1.6 Generation retention | Done | `GenerationRetention` + module options; both bounds can be combined |
@@ -109,31 +109,47 @@ check at once.
 set in units for the service's own use but is never trusted. There are unit tests
 in the same file.
 
-### P1.3 Node attestation is pure TOFU — **Partial**
+### ~~P1.3 Node attestation is pure TOFU~~ (Done)
 
-**Exists**: `ekafleet token create --node <name>` registers a one-time join token
-bound to a node name on the server. The agent exchanges it on the
-`FleetBootstrap` service (`src/server/bootstrap.rs`, `src/agent/bootstrap.rs`)
-for a node SVID, and its key never leaves the agent. Tokens are persisted,
-replicated through Raft, rate-limited and replay-audited
-(`src/attestation/join_token.rs`). `tests/workflow_join.rs` and the VM tests cover
-the join.
+`ekafleet token create --node <name>` registers a one-time join token bound to
+a node name on the server. The agent exchanges it on the `FleetBootstrap`
+service (`src/server/bootstrap.rs`, `src/agent/bootstrap.rs`) for a node SVID,
+and its key never leaves the agent. Tokens are persisted, replicated through
+Raft, rate-limited and replay-audited (`src/attestation/join_token.rs`).
 
-A token can also be bound to the node's `ssh-ed25519` host key
-(`token create --host-key`, `src/attestation/host_key.rs`). The agent signs its
-node name and CSR with `/etc/ssh/ssh_host_ed25519_key`, and the server verifies
-the signature before it consumes the token. A wrong or missing signature
-leaves the token unused. The binding is replicated with the token. The
-co-located module agent binds its token to the host key automatically. Tests:
-unit tests in `host_key.rs` and `join_token.rs`,
-`a_host_key_bound_token_joins_only_with_that_host_key` in
-`tests/workflow_join.rs`, and the `server-agent` VM test.
+A token can be bound to the node itself, and the agent learns what to prove
+from `FleetBootstrap.Challenge` (per-join, two-minute, single-use, kept in the
+leader's memory). A wrong or missing proof never consumes the token or issues
+an SVID; it is audited and counts towards the source's failure limit.
 
-**Remaining**:
-- There is no hardware or cloud binding: no TPM quote and no cloud
-  instance-identity document. Cloud VMs the actuator creates get unbound
-  tokens, because their host keys are generated on first boot.
-- Binding is opt-in per token. There is no server setting that requires it.
+- **Host key** (`--host-key`, `src/attestation/host_key.rs`): the agent signs
+  its node name and CSR with its `ssh-ed25519` host key.
+- **TPM** (`--tpm-ek`, `src/attestation/tpm.rs`, `src/agent/tpm.rs`): the
+  token pins the EK. The server seals a secret to it for the agent's AK
+  (TPM2 `MakeCredential` in Rust), and the agent recovers it with
+  `tpm2_activatecredential`. The EK certificate chain is not verified.
+- **Cloud instance** (`--cloud`, `src/attestation/cloud/`,
+  `src/agent/cloud_identity.rs`): AWS IMDSv2 PKCS #7 documents, GCP
+  identity tokens for a per-join audience, Azure attested data with a
+  per-join nonce, checked against bundled or configured trust roots
+  (`--aws-identity-certs`, `--gcp-identity-jwks`, `--azure-identity-ca`).
+  The actuator binds each VM's token to its instance id, account and
+  placement (`src/server/cloud/actuator.rs`), and terminates a VM it cannot
+  bind.
+
+`--require-join-attestation` (module option `requireJoinAttestation`)
+refuses to create or redeem unbound tokens. The co-located module agent's
+token stays bound to the host key, which the module generates if missing.
+Bound tokens are replicated with `JoinTokenPutBound`, so a server that
+predates them fails closed.
+
+Tests: unit tests in `host_key.rs`, `tpm.rs` (MakeCredential against a
+software ActivateCredential), `cloud/{aws,gcp,azure}.rs` (valid, wrong
+instance, bad signature, stale/replayed, wrong audience or nonce),
+`join_token.rs`, `bootstrap.rs` and `actuator.rs`; `tests/workflow_join.rs`
+(required attestation, cloud-bound tokens against a fake metadata service
+with injected trust roots); the `server-agent` and `tpm-attestation` VM
+tests (swtpm).
 
 ### ~~P1.4 WireGuard peer keys are not identity-bound; gossip is plaintext~~ (Done)
 
