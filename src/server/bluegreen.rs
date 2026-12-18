@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::events::{EventCategory, EventLevel, EventStore};
-use super::scheduler::Placement;
+use super::scheduler::{self, Placement};
 use super::state::FleetState;
 use crate::config::{self, FleetConfig, ServiceConfig, UpdateStrategy};
 use crate::raft::RaftError;
@@ -302,6 +302,21 @@ pub fn constrain(
             });
         }
     }
+}
+
+/// The resources blue's replicas hold while their service is between
+/// versions. Blue is not scheduled (it stays where it ran until it is
+/// retired), so without this its share of each of its nodes would look
+/// free to green and to every other service.
+pub fn reserved(stages: &HashMap<String, Stage>) -> scheduler::Reserved {
+    let mut reserved = scheduler::Reserved::new();
+    for stage in stages.values() {
+        let reqs = scheduler::ResourceRequirements::for_service(&stage.blue);
+        for node in &stage.blue_nodes {
+            reserved.entry(node.clone()).or_default().push(reqs.clone());
+        }
+    }
+    reserved
 }
 
 fn unix_now() -> u64 {

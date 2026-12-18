@@ -162,11 +162,15 @@ pub async fn reconcile(
 
 /// What the scheduler places from: the desired services with runtime
 /// replica overrides, the schedulable machines (static and cloud, minus
-/// draining nodes), and where each instance runs now.
+/// draining nodes), and where each instance runs now. Blue-green services
+/// between versions are confined to their green nodes, and their blue
+/// replicas hold their resources where they run.
 pub struct SchedulingInputs {
     pub services: HashMap<String, config::ServiceConfig>,
     pub machines: HashMap<String, MachineConfig>,
     pub current_placements: CurrentPlacements,
+    pub blue_green: HashMap<String, super::bluegreen::Stage>,
+    pub reserved: scheduler::Reserved,
 }
 
 pub async fn scheduling_inputs(
@@ -224,10 +228,22 @@ pub async fn scheduling_inputs(
         }
     }
 
+    // Green replicas of a blue-green cutover go to nodes blue does not use,
+    // and blue keeps its share of the nodes it runs on.
+    let blue_green = super::bluegreen::stages(desired, raft_state).await;
+    super::bluegreen::constrain(
+        &mut services,
+        &blue_green,
+        &super::bluegreen::records(raft_state).await,
+    );
+    let reserved = super::bluegreen::reserved(&blue_green);
+
     SchedulingInputs {
         services,
         machines,
         current_placements,
+        blue_green,
+        reserved,
     }
 }
 
@@ -240,17 +256,12 @@ pub async fn compute_plan(
     raft_state: &FleetStateMachine,
 ) -> ReconcilePlan {
     let SchedulingInputs {
-        mut services,
+        services,
         machines,
         mut current_placements,
+        blue_green,
+        reserved,
     } = scheduling_inputs(desired, state, instance_tracker, raft_state).await;
-    // Green replicas of a blue-green cutover go to nodes blue does not use.
-    let blue_green = super::bluegreen::stages(desired, raft_state).await;
-    super::bluegreen::constrain(
-        &mut services,
-        &blue_green,
-        &super::bluegreen::records(raft_state).await,
-    );
     // Instances `ekafleet rebalance` asked to move prefer their destination.
     for ((service, instance), node) in raft_state.placement_moves().await {
         current_placements.insert((service, instance), node);
@@ -274,11 +285,12 @@ pub async fn compute_plan(
     state.set_service_requests(service_requests).await;
 
     // Schedule services across all machines (static + cloud)
-    let placement_plan = scheduler::schedule(
+    let placement_plan = scheduler::schedule_around(
         &services,
         &machines,
         &desired.node_pools,
         &current_placements,
+        &reserved,
     );
 
     // Log blocked placements
@@ -1943,6 +1955,132 @@ mod tests {
             .flat_map(|op| op.placements.iter().map(|p| p.machine_name.as_str()))
             .collect();
         assert_eq!(placed, ["beta"]);
+    }
+
+    /// Blue's replicas keep their share of their nodes until blue is
+    /// retired: nothing else is placed into it meanwhile.
+    #[tokio::test]
+    async fn blue_holds_its_resources_until_it_is_retired() {
+        use super::super::bluegreen;
+        let state = FleetState::new();
+        let mut config = empty_fleet_config();
+        let mut receivers = Vec::new();
+        for node in ["alpha", "beta"] {
+            receivers.push(
+                state
+                    .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                    .await,
+            );
+            config.machines.insert(
+                node.into(),
+                MachineConfig {
+                    target_host: node.into(),
+                    labels: HashMap::new(),
+                    capacity: CapacityConfig {
+                        cpu: 1000,
+                        memory: 1024,
+                        disk: 0,
+                    },
+                    pool: "default".into(),
+                    reserved: CapacityConfig::default(),
+                    taints: vec![],
+                    extended_resources: HashMap::new(),
+                },
+            );
+        }
+        let cpu = |request| config::ResourceConfig {
+            cpu: Some(config::ResourceValue {
+                request,
+                limit: None,
+            }),
+            ..Default::default()
+        };
+        let mut web = simple_service();
+        web.command = Some("/v1".into());
+        web.resources = cpu(600);
+        web.scheduling.update.strategy = config::UpdateStrategy::BlueGreen;
+        web.scheduling.update.min_healthy_time_secs = 0;
+        web.scheduling.update.keep_blue_secs = 60;
+        let mut extra = simple_service();
+        extra.resources = cpu(600);
+        extra.scheduling.constraints.push(config::Constraint {
+            attribute: "name".into(),
+            op: "=".into(),
+            value: "alpha".into(),
+        });
+        let raft = FleetStateMachine::new();
+        let on_alpha = [Placement {
+            service_name: "web".into(),
+            instance_id: "web-0".into(),
+            machine_name: "alpha".into(),
+        }];
+        record_deployment(&raft, "web", "/v1", &on_alpha)
+            .await
+            .unwrap();
+        bluegreen::settle(&raft, "web", &web, &on_alpha)
+            .await
+            .unwrap();
+
+        // v2 goes to beta while blue keeps alpha's 600m: extra, which only
+        // fits alpha, waits.
+        web.command = Some("/v2".into());
+        config.services.insert("web".into(), web);
+        config.services.insert("extra".into(), extra);
+        raft.apply_config(Command::ApplyConfig {
+            flake_ref: "test".into(),
+            config_json: serde_json::to_string(&config).unwrap(),
+            applied_at: 0,
+            applied_by: "test".into(),
+            rollback_of: None,
+            closures: Default::default(),
+            images: Default::default(),
+            watch: None,
+        })
+        .await
+        .unwrap();
+        let placed = |plan: &ReconcilePlan, service: &str| -> Vec<String> {
+            plan.creates
+                .iter()
+                .chain(&plan.updates)
+                .filter(|op| op.service_name == service)
+                .flat_map(|op| op.placements.iter().map(|p| p.machine_name.clone()))
+                .collect()
+        };
+        let plan = reconcile(&config, &state, None, &raft, None).await.unwrap();
+        assert_eq!(placed(&plan, "web"), ["beta"]);
+        assert!(placed(&plan, "extra").is_empty());
+        let started = bluegreen::record(&raft, "web")
+            .await
+            .and_then(|r| r.cutover)
+            .expect("a cutover")
+            .started;
+
+        // Switched to green: blue still runs, idle, and still holds alpha.
+        let running = vec![crate::proto::ServiceInstance {
+            service_name: "web".into(),
+            instance_id: "web-0".into(),
+            store_path: "/v2".into(),
+            state: crate::proto::ServiceState::ServiceRunning as i32,
+        }];
+        state.update_status("beta", running).await;
+        let driver = bluegreen::Driver {
+            raft: raft.clone(),
+            state: state.clone(),
+            events: super::super::events::EventStore::new(),
+        };
+        let mut healthy = HashMap::new();
+        driver.tick(&mut healthy, started).await;
+        driver.tick(&mut healthy, started + 1).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(!plan.blue_green.is_empty());
+        assert!(placed(&plan, "extra").is_empty());
+
+        // Blue retired: alpha is free for extra.
+        driver.tick(&mut healthy, started + 1 + 60).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(plan.blue_green.is_empty());
+        assert_eq!(placed(&plan, "extra"), ["alpha"]);
+        assert_eq!(placed(&plan, "web"), ["beta"]);
     }
 
     #[tokio::test]
