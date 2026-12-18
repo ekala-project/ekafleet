@@ -72,6 +72,8 @@ pub enum AuditAction {
     Authenticate,
     /// An authenticated request refused by RBAC or namespace scope.
     Access,
+    /// A parameterized job dispatched.
+    Dispatch,
 }
 
 impl std::str::FromStr for AuditAction {

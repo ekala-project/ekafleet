@@ -61,7 +61,9 @@ async fn issue_jwt_svid(
 /// Handle one message from the control stream of `node_id`, the stream's
 /// authenticated node. Node ids inside payloads are ignored. `stream_cert`
 /// is the DER node SVID the stream authenticated with, if it used mTLS;
-/// only such streams may renew it or advertise a mesh peer.
+/// only such streams may renew it or advertise a mesh peer. `jobs` records
+/// job run reports.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn process_agent_message(
     state: &FleetState,
     node_id: &str,
@@ -70,6 +72,10 @@ pub(super) async fn process_agent_message(
     metrics: &MetricsAggregator,
     mesh: &super::mesh::MeshRegistry,
     stream_cert: Option<&[u8]>,
+    jobs: (
+        &crate::raft::state::FleetStateMachine,
+        &super::events::EventStore,
+    ),
 ) {
     let mtls = stream_cert.is_some();
     match msg.payload {
@@ -91,6 +97,12 @@ pub(super) async fn process_agent_message(
                 "Health report received"
             );
             state.update_health(node_id, report.services).await;
+        }
+        Some(Payload::JobRun(report)) => {
+            // Only the leader serves agent streams, so the report goes
+            // straight to Raft.
+            let (raft, events) = jobs;
+            super::jobs::record_report(raft, events, node_id, report).await;
         }
         Some(Payload::Status(report)) => {
             check_claimed_node(node_id, &report.node_id, "status");

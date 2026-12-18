@@ -208,6 +208,11 @@ service FleetControl {
   rpc RaftAddMember(RaftAddMemberRequest) returns (RaftStatusResponse);
   // Remove a server from the cluster. Admin only.
   rpc RaftRemoveMember(RaftRemoveMemberRequest) returns (RaftStatusResponse);
+
+  // Runs of batch and sysbatch jobs, newest first.
+  rpc ListJobRuns(ListJobRunsRequest) returns (ListJobRunsResponse);
+  // The runs of one dispatch, or one run, by id.
+  rpc GetJobRuns(GetJobRunsRequest) returns (ListJobRunsResponse);
 }
 
 message RaftAddMemberRequest {
@@ -262,7 +267,23 @@ message AgentMessage {
     // MeshAssignment. Signed with the node SVID the stream authenticated
     // with; `allowed_ip` must be the assigned address as a /32.
     WireguardPeer mesh_advert = 10;
+    // How a job run placed on this node is going.
+    JobRunReport job_run = 100;
   }
+}
+
+// A node's report on a job run placed on it: sent when the run starts,
+// restarts or finishes, and repeated while the run stays assigned.
+message JobRunReport {
+  string run_id = 1;
+  string service_name = 2;
+  // "running", "succeeded" or "failed".
+  string state = 3;
+  // Exit status of the last attempt, when it exited.
+  optional int32 exit_code = 4;
+  // How many times the run was started (1 + restarts).
+  uint32 attempts = 5;
+  string message = 6;
 }
 
 // A JWT-SVID for a service on this node, on behalf of a workload the agent
@@ -768,6 +789,18 @@ message ServiceSpec {
 
   // A Prometheus endpoint the agent scrapes on the service's loopback.
   MetricsEndpoint metrics = 21;
+
+  // Set for one run of a batch or sysbatch job: the agent runs it once
+  // as a oneshot unit and reports how it went.
+  JobRunSpec job = 100;
+}
+
+message JobRunSpec {
+  string run_id = 1;
+  // Restarts of a failed run before it counts as failed.
+  uint32 restart_attempts = 2;
+  // Dispatch payload, written to a file the run reads (DISPATCH_PAYLOAD).
+  bytes payload = 3;
 }
 
 message MetricsEndpoint {
@@ -1272,12 +1305,65 @@ message RestoreResponse {
 message DispatchRequest {
   string service_name = 1;
   map<string, string> params = 2;
+  // Optional payload (at most 16 KiB) the run reads from the file named
+  // by DISPATCH_PAYLOAD.
+  bytes payload = 100;
 }
 
 message DispatchResponse {
+  // The dispatch's id: DISPATCH_INSTANCE_ID of its runs.
   string instance_id = 1;
   bool success = 2;
   string message = 3;
+  // The runs created: one for a batch job, one per eligible node for a
+  // sysbatch job.
+  repeated JobRun runs = 100;
+}
+
+// One execution of a batch or sysbatch job on one node.
+message JobRun {
+  string id = 1;
+  string service_name = 2;
+  string namespace = 3;
+  // "apply", "periodic" or "dispatch".
+  string trigger = 4;
+  // The dispatch id, for dispatched runs.
+  string dispatch_id = 5;
+  // Empty while unplaced.
+  string node_id = 6;
+  // "pending", "running", "succeeded", "failed" or "cancelled".
+  string state = 7;
+  uint64 created_at = 8;
+  uint64 started_at = 9;
+  uint64 finished_at = 10;
+  optional int32 exit_code = 11;
+  uint32 attempts = 12;
+  string message = 13;
+  // Configuration revision current when the run was created.
+  uint64 revision = 14;
+  // Digest of the job configuration the run runs.
+  string version = 15;
+  map<string, string> params = 16;
+  // Who dispatched it.
+  string dispatched_by = 17;
+  // Periodic runs: the tick (Unix seconds).
+  uint64 tick = 18;
+}
+
+message ListJobRunsRequest {
+  // Only this job's runs, if set.
+  string service_name = 1;
+  // At most this many (default 100).
+  uint32 limit = 2;
+}
+
+message ListJobRunsResponse {
+  repeated JobRun runs = 1;
+}
+
+message GetJobRunsRequest {
+  // A run id or a dispatch id.
+  string id = 1;
 }
 
 // --- Exec ---

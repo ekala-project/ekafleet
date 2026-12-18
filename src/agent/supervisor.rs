@@ -32,6 +32,10 @@ pub struct Supervisor {
     volumes_dir: PathBuf,
     /// The OCI image store (see `super::images`).
     oci_dir: PathBuf,
+    /// What each job's unit was started for (see `super::jobs`).
+    jobs_dir: PathBuf,
+    /// Dispatch payloads, one directory per job.
+    payload_dir: PathBuf,
     managed_units: HashMap<String, UnitState>,
 }
 
@@ -42,6 +46,9 @@ struct UnitState {
     /// For container services: the resolved image digest.
     version_key: String,
     running: bool,
+    /// For a job: the run the unit was started for, and when (by this
+    /// agent process). A started run is never started again.
+    job: Option<(String, std::time::Instant)>,
 }
 
 /// Where unit files are linked for systemd to load.
@@ -56,6 +63,8 @@ impl Supervisor {
             gcroot_dir,
             volumes_dir: super::storage::volumes_dir(data_dir),
             oci_dir: super::images::oci_dir(data_dir),
+            jobs_dir: data_dir.join("jobs"),
+            payload_dir: PathBuf::from(super::jobs::PAYLOAD_DIR),
             managed_units: HashMap::new(),
         }
     }
@@ -98,6 +107,12 @@ impl Supervisor {
                 .recover_version_key(name, &unit_path)
                 .await
                 .unwrap_or_default();
+            // A job's run stays started: it is watched, not started again.
+            let job = tokio::fs::read_to_string(&unit_path)
+                .await
+                .ok()
+                .and_then(|content| job_run_from_unit(&content))
+                .map(|run| (run, std::time::Instant::now()));
 
             let running = matches!(
                 query_unit_state(unit_name).await,
@@ -118,6 +133,7 @@ impl Supervisor {
                     unit_name: unit_name.to_string(),
                     version_key,
                     running,
+                    job,
                 },
             );
             adopted.push(name.to_string());
@@ -169,6 +185,37 @@ impl Supervisor {
             let unit_name = format!("ekafleet-{name}.service");
             let version_key = version_key_for(spec);
 
+            if let Some(job) = &spec.job {
+                let started = self
+                    .managed_units
+                    .get(name)
+                    .and_then(|u| u.job.as_ref())
+                    .is_some_and(|(run, _)| *run == job.run_id);
+                if started {
+                    tracing::debug!(service = %name, run = %job.run_id, "Job run already started");
+                } else if super::jobs::JobRecord::load(&self.jobs_dir, name)
+                    .await
+                    .is_some_and(|r| r.run_id == job.run_id)
+                {
+                    // Started before this agent restarted, and its unit is
+                    // gone (a reboot): watched, never started twice.
+                    tracing::info!(service = %name, run = %job.run_id, "Job run started before a restart");
+                    self.managed_units.insert(
+                        name.clone(),
+                        UnitState {
+                            unit_name: unit_name.clone(),
+                            version_key,
+                            running: false,
+                            job: Some((job.run_id.clone(), std::time::Instant::now())),
+                        },
+                    );
+                } else {
+                    self.start_job(name, &unit_name, spec, version_key).await?;
+                    actions.push(SupervisorAction::Started(name.clone()));
+                }
+                continue;
+            }
+
             match self.managed_units.get(name) {
                 Some(existing) if existing.version_key == version_key && existing.running => {
                     tracing::debug!(service = %name, "Already up-to-date");
@@ -204,6 +251,7 @@ impl Supervisor {
                             unit_name: unit_name.clone(),
                             version_key,
                             running: true,
+                            job: None,
                         },
                     );
                     actions.push(SupervisorAction::Restarted(name.clone()));
@@ -221,6 +269,7 @@ impl Supervisor {
                             unit_name: unit_name.clone(),
                             version_key,
                             running: true,
+                            job: None,
                         },
                     );
                     actions.push(SupervisorAction::Started(name.clone()));
@@ -243,6 +292,12 @@ impl Supervisor {
                 if let Err(e) = systemctl(&["stop", &state.unit_name]).await {
                     tracing::warn!(service = %name, error = %e, "Cannot stop removed service");
                 }
+                if state.job.is_some() {
+                    // A failed run's unit would linger as failed.
+                    let _ = systemctl(&["reset-failed", &state.unit_name]).await;
+                    super::jobs::JobRecord::remove(&self.jobs_dir, &name).await;
+                    let _ = tokio::fs::remove_dir_all(self.payload_dir.join(&name)).await;
+                }
                 self.remove_unit_file(&state.unit_name).await?;
                 self.remove_gc_root(&name).await;
                 actions.push(SupervisorAction::Stopped(name));
@@ -250,6 +305,109 @@ impl Supervisor {
         }
 
         Ok(actions)
+    }
+
+    /// Start a job's unit for the run in `spec`, stopping whatever run the
+    /// unit had. The run starts once: systemd restarts it on failure, up to
+    /// its restart attempts, and nothing here starts it again.
+    async fn start_job(
+        &mut self,
+        name: &str,
+        unit_name: &str,
+        spec: &ServiceSpec,
+        version_key: String,
+    ) -> Result<(), SupervisorError> {
+        let Some(job) = &spec.job else {
+            return Ok(());
+        };
+        tracing::info!(service = %name, run = %job.run_id, "Starting job run");
+        self.root_service_closure(name, spec).await;
+        self.write_payload(name, &job.payload).await?;
+        self.write_unit_file(unit_name, spec).await?;
+        systemctl(&["daemon-reload"]).await?;
+        if self.managed_units.contains_key(name)
+            && let Err(e) = systemctl(&["stop", unit_name]).await
+        {
+            tracing::warn!(service = %name, error = %e, "Cannot stop the job's previous run");
+        }
+        // Clears the restart counter and start limit of a previous run.
+        let _ = systemctl(&["reset-failed", unit_name]).await;
+        super::jobs::JobRecord {
+            run_id: job.run_id.clone(),
+            outcome: None,
+        }
+        .save(&self.jobs_dir, name)
+        .await?;
+        self.managed_units.insert(
+            name.to_string(),
+            UnitState {
+                unit_name: unit_name.to_string(),
+                version_key,
+                running: true,
+                job: Some((job.run_id.clone(), std::time::Instant::now())),
+            },
+        );
+        systemctl(&["start", "--no-block", unit_name]).await
+    }
+
+    /// Write a dispatch payload where the job's unit binds it from, or
+    /// remove a previous run's.
+    async fn write_payload(&self, name: &str, payload: &[u8]) -> Result<(), SupervisorError> {
+        let dir = self.payload_dir.join(name);
+        if payload.is_empty() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(&dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).await?;
+        }
+        crate::fsutil::write_atomic(&dir.join("payload"), payload, 0o400).await?;
+        Ok(())
+    }
+
+    /// The run a job's unit was started for and where it is, if `name` is a
+    /// job this supervisor started. A finished run's outcome is kept, so it
+    /// survives a reboot.
+    pub async fn job_observation(&self, name: &str) -> Option<(String, super::jobs::Observation)> {
+        let unit = self.managed_units.get(name)?;
+        let (run, started) = unit.job.as_ref()?;
+        let record = super::jobs::JobRecord::load(&self.jobs_dir, name).await;
+        if let Some(super::jobs::JobRecord {
+            run_id,
+            outcome: Some(outcome),
+        }) = &record
+            && run_id == run
+        {
+            return Some((run.clone(), outcome.clone()));
+        }
+        let output = tokio::process::Command::new("systemctl")
+            .args([
+                "show",
+                &unit.unit_name,
+                "--property",
+                super::jobs::UNIT_PROPERTIES,
+            ])
+            .output()
+            .await
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let props = super::jobs::parse_properties(&String::from_utf8_lossy(&output.stdout));
+        let observation = super::jobs::observe(&props, started.elapsed())?;
+        if observation.is_final() {
+            let record = super::jobs::JobRecord {
+                run_id: run.clone(),
+                outcome: Some(observation.clone()),
+            };
+            if let Err(e) = record.save(&self.jobs_dir, name).await {
+                tracing::warn!(service = %name, error = %e, "Cannot record the job run's outcome");
+            }
+        }
+        Some((run.clone(), observation))
     }
 
     /// The image reference each managed container service runs, as
@@ -286,8 +444,11 @@ impl Supervisor {
         spec: &ServiceSpec,
     ) -> Result<(), SupervisorError> {
         tokio::fs::create_dir_all(&self.unit_dir).await?;
-        self.install_unit(unit_name, &native_unit_content(spec, &self.volumes_dir))
-            .await
+        self.install_unit(
+            unit_name,
+            &native_unit_content(spec, &self.volumes_dir, &self.payload_dir),
+        )
+        .await
     }
 
     /// Generate a systemd unit file that runs an OCI container via systemd-nspawn.
@@ -304,7 +465,7 @@ impl Supervisor {
         tokio::fs::create_dir_all(&self.unit_dir).await?;
         self.install_unit(
             unit_name,
-            &container_unit_content(spec, &self.volumes_dir, &self.oci_dir),
+            &container_unit_content(spec, &self.volumes_dir, &self.oci_dir, &self.payload_dir),
         )
         .await
     }
@@ -459,8 +620,9 @@ impl Supervisor {
     /// this supervisor does not run are left alone.
     pub async fn restart(&self, service_name: &str) -> Result<(), SupervisorError> {
         match self.managed_units.get(service_name) {
-            Some(unit) => systemctl(&["restart", &unit.unit_name]).await,
-            None => Ok(()),
+            // A job run is never started twice.
+            Some(unit) if unit.job.is_none() => systemctl(&["restart", &unit.unit_name]).await,
+            _ => Ok(()),
         }
     }
 
@@ -489,11 +651,67 @@ fn is_container_service(spec: &ServiceSpec) -> bool {
     !spec.container_image.is_empty()
 }
 
+/// How a unit runs its service: kept running, or (a job run) once to
+/// completion.
+struct UnitKind {
+    /// Extra `[Unit]` lines.
+    unit: String,
+    /// `Type=` and friends.
+    service: &'static str,
+    /// `Restart=` and friends.
+    restart: String,
+    install: &'static str,
+}
+
+fn unit_kind(spec: &ServiceSpec) -> UnitKind {
+    match &spec.job {
+        None => UnitKind {
+            unit: String::new(),
+            service: "Type=simple",
+            restart: "Restart=on-failure\nRestartSec=5\n".into(),
+            install: "\n[Install]\nWantedBy=multi-user.target\n",
+        },
+        // Restarted on failure at most `restart_attempts` times: one start
+        // plus that many restarts, ever (until `reset-failed`).
+        Some(job) => UnitKind {
+            unit: format!(
+                "X-EkafleetJobRun={run}\nStartLimitIntervalSec=infinity\nStartLimitBurst={burst}\n",
+                run = job.run_id,
+                burst = job.restart_attempts.saturating_add(1),
+            ),
+            service: "Type=oneshot\nRemainAfterExit=yes\nTimeoutStartSec=infinity",
+            restart: if job.restart_attempts == 0 {
+                "Restart=no\n".into()
+            } else {
+                "Restart=on-failure\nRestartSec=5\n".into()
+            },
+            install: "",
+        },
+    }
+}
+
+/// (host file, path in the service) of a job run's dispatch payload.
+fn payload_bind(spec: &ServiceSpec, payload_dir: &Path) -> Option<(String, String)> {
+    let job = spec.job.as_ref().filter(|j| !j.payload.is_empty())?;
+    if crate::secrets::validate_name("service", &spec.name).is_err() || job.run_id.is_empty() {
+        return None;
+    }
+    Some((
+        payload_dir
+            .join(&spec.name)
+            .join("payload")
+            .display()
+            .to_string(),
+        super::jobs::PAYLOAD_PATH.to_string(),
+    ))
+}
+
 /// The unit file of a native service.
-fn native_unit_content(spec: &ServiceSpec, volumes_dir: &Path) -> String {
+fn native_unit_content(spec: &ServiceSpec, volumes_dir: &Path, payload_dir: &Path) -> String {
     let env_lines = build_env_lines(spec);
     let extra_lines = build_extra_directives(spec);
     let netns_line = build_netns_directive(spec);
+    let kind = unit_kind(spec);
     let mut binds: String = volume_binds(spec, volumes_dir)
         .into_iter()
         .map(|(source, dest)| format!("BindPaths={source}:{dest}\n"))
@@ -502,6 +720,7 @@ fn native_unit_content(spec: &ServiceSpec, volumes_dir: &Path) -> String {
         secrets_bind(spec)
             .into_iter()
             .chain(template_binds(spec))
+            .chain(payload_bind(spec, payload_dir))
             .map(|(source, dest)| format!("BindReadOnlyPaths={source}:{dest}\n")),
     );
 
@@ -510,21 +729,20 @@ fn native_unit_content(spec: &ServiceSpec, volumes_dir: &Path) -> String {
 Description=ekafleet managed: {name}
 After=network.target
 X-EkafleetVersion={version}
-
+{unit}
 [Service]
-Type=simple
+{service}
 ExecStart={command}
-Restart=on-failure
-RestartSec=5
-{netns}{binds}{extra}
+{restart}{netns}{binds}{extra}
 {env}
-
-[Install]
-WantedBy=multi-user.target
-"#,
+{install}"#,
         name = spec.name,
         command = spec.command,
         version = version_key_for(spec),
+        unit = kind.unit,
+        service = kind.service,
+        restart = kind.restart,
+        install = kind.install,
         netns = netns_line,
         extra = extra_lines,
         env = env_lines,
@@ -533,7 +751,12 @@ WantedBy=multi-user.target
 }
 
 /// The unit file of a container service.
-fn container_unit_content(spec: &ServiceSpec, volumes_dir: &Path, oci_dir: &Path) -> String {
+fn container_unit_content(
+    spec: &ServiceSpec,
+    volumes_dir: &Path,
+    oci_dir: &Path,
+    payload_dir: &Path,
+) -> String {
     let machine_name = format!("ekafleet-{}", spec.name);
     // Agents only start containers whose pinned bundle is unpacked.
     let bundle_path = super::images::bundle_path(oci_dir, spec)
@@ -566,7 +789,11 @@ fn container_unit_content(spec: &ServiceSpec, volumes_dir: &Path, oci_dir: &Path
     for (source, dest) in volume_binds(spec, volumes_dir) {
         nspawn_args.push(format!("--bind={source}:{dest}"));
     }
-    for (source, dest) in secrets_bind(spec).into_iter().chain(template_binds(spec)) {
+    for (source, dest) in secrets_bind(spec)
+        .into_iter()
+        .chain(template_binds(spec))
+        .chain(payload_bind(spec, payload_dir))
+    {
         nspawn_args.push(format!("--bind-ro={source}:{dest}"));
     }
 
@@ -586,6 +813,9 @@ fn container_unit_content(spec: &ServiceSpec, volumes_dir: &Path, oci_dir: &Path
 
     let env_lines = build_env_lines(spec);
     let extra_lines = build_extra_directives(spec);
+    let kind = unit_kind(spec);
+    // A finished run's container is gone by the time its unit stops.
+    let stop_prefix = if spec.job.is_some() { "-" } else { "" };
 
     let unit_content = format!(
         r#"[Unit]
@@ -593,24 +823,23 @@ Description=ekafleet container: {name}
 After=network.target
 Wants=machines.target
 X-EkafleetVersion={version}
-
+{unit}
 [Service]
-Type=simple
+{service}
 ExecStart={nspawn_cmd}
-ExecStop=machinectl terminate {machine}
-Restart=on-failure
-RestartSec=5
-KillMode=mixed
+ExecStop={stop_prefix}machinectl terminate {machine}
+{restart}KillMode=mixed
 {extra}
 {env}
-
-[Install]
-WantedBy=multi-user.target
-"#,
+{install}"#,
         name = spec.name,
         nspawn_cmd = nspawn_cmd,
         machine = machine_name,
         version = version_key_for(spec),
+        unit = kind.unit,
+        service = kind.service,
+        restart = kind.restart,
+        install = kind.install,
         extra = extra_lines,
         env = env_lines,
     );
@@ -653,6 +882,9 @@ fn version_key_for(spec: &ServiceSpec) -> String {
             .map(|v| format!("{}:{}", v.name, v.mount_path))
             .collect();
         key = format!("{key}#volumes={}", mounts.join(","));
+    }
+    if let Some(job) = &spec.job {
+        key = format!("{key}#job={}", job.run_id);
     }
     key
 }
@@ -768,6 +1000,16 @@ fn version_key_from_unit(content: &str) -> Option<String> {
     content.lines().find_map(|line| {
         line.trim()
             .strip_prefix("X-EkafleetVersion=")
+            .map(str::to_string)
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// The job run a unit file this agent wrote was started for.
+fn job_run_from_unit(content: &str) -> Option<String> {
+    content.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("X-EkafleetJobRun=")
             .map(str::to_string)
             .filter(|v| !v.is_empty())
     })
@@ -1195,6 +1437,86 @@ mod tests {
         assert!(!lines.contains("BAD KEY"));
     }
 
+    fn job_spec(attempts: u32, payload: &[u8]) -> ServiceSpec {
+        let mut spec = native_spec("etl", "/nix/store/abc/bin/etl", "/nix/store/abc");
+        spec.job = Some(crate::proto::JobRunSpec {
+            run_id: "0123abcd".into(),
+            restart_attempts: attempts,
+            payload: payload.to_vec(),
+        });
+        spec
+    }
+
+    const PAYLOADS: &str = "/run/ekafleet/dispatch";
+
+    #[test]
+    fn job_units_run_once_with_bounded_restarts() {
+        let content = native_unit_content(&job_spec(3, b""), Path::new(VOLS), Path::new(PAYLOADS));
+        for line in [
+            "X-EkafleetJobRun=0123abcd\n",
+            "StartLimitIntervalSec=infinity\n",
+            "StartLimitBurst=4\n",
+            "Type=oneshot\n",
+            "RemainAfterExit=yes\n",
+            "Restart=on-failure\n",
+        ] {
+            assert!(content.contains(line), "{line:?} missing from:\n{content}");
+        }
+        // Started by the agent only, never at boot.
+        assert!(!content.contains("[Install]"));
+        assert!(!content.contains("Type=simple"));
+        assert!(!content.contains("/run/dispatch/payload"));
+        assert_eq!(job_run_from_unit(&content).as_deref(), Some("0123abcd"));
+        let start_limit = content.find("StartLimitBurst").unwrap();
+        assert!(start_limit < content.find("[Service]").unwrap());
+
+        let once = native_unit_content(&job_spec(0, b""), Path::new(VOLS), Path::new(PAYLOADS));
+        assert!(once.contains("Restart=no\n"));
+        assert!(once.contains("StartLimitBurst=1\n"));
+        assert!(!once.contains("Restart=on-failure"));
+
+        // A service's unit is unchanged.
+        let service = native_spec("web", "/bin/web", "/nix/store/x");
+        let content = native_unit_content(&service, Path::new(VOLS), Path::new(PAYLOADS));
+        assert!(content.contains(
+            "\n\n[Service]\nType=simple\nExecStart=/bin/web\nRestart=on-failure\nRestartSec=5\n"
+        ));
+        assert!(content.ends_with("\n\n[Install]\nWantedBy=multi-user.target\n"));
+        assert_eq!(job_run_from_unit(&content), None);
+    }
+
+    #[test]
+    fn job_payloads_are_bound_read_only() {
+        let spec = job_spec(1, b"{\"x\":1}");
+        let content = native_unit_content(&spec, Path::new(VOLS), Path::new(PAYLOADS));
+        assert!(content.contains(
+            "BindReadOnlyPaths=/run/ekafleet/dispatch/etl/payload:/run/dispatch/payload\n"
+        ));
+
+        let hex = "ab".repeat(32);
+        let mut spec = container_spec("etl", &format!("ghcr.io/org/etl:v1@sha256:{hex}"));
+        spec.job = job_spec(1, b"data").job;
+        let content =
+            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI), Path::new(PAYLOADS));
+        assert!(
+            content.contains("--bind-ro=/run/ekafleet/dispatch/etl/payload:/run/dispatch/payload")
+        );
+        assert!(content.contains("Type=oneshot\n"));
+        // The container of a finished run is gone already.
+        assert!(content.contains("ExecStop=-machinectl terminate"));
+    }
+
+    #[test]
+    fn each_job_run_has_its_own_version() {
+        let first = job_spec(1, b"");
+        let mut second = job_spec(1, b"");
+        second.job.as_mut().unwrap().run_id = "4567".into();
+        assert_ne!(version_key_for(&first), version_key_for(&second));
+        assert!(version_key_for(&first).ends_with("#job=0123abcd"));
+        let service = native_spec("etl", "/nix/store/abc/bin/etl", "/nix/store/abc");
+        assert!(!version_key_for(&service).contains("#job="));
+    }
+
     #[test]
     fn build_extra_directives_defaults() {
         let spec = native_spec("web", "/bin/web", "/nix/store/x");
@@ -1294,7 +1616,8 @@ WantedBy=multi-user.target
             ],
             ..Default::default()
         });
-        let content = container_unit_content(&spec, Path::new(VOLS), Path::new(OCI));
+        let content =
+            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI), Path::new(PAYLOADS));
 
         assert!(content.contains("systemd-nspawn"));
         assert!(content.contains(&format!("--oci-bundle={OCI}/bundles/api/{hex}")));
@@ -1365,7 +1688,7 @@ WantedBy=multi-user.target
             format!("{plain_key}#templates=/etc/web.conf")
         );
 
-        let content = native_unit_content(&spec, Path::new(VOLS));
+        let content = native_unit_content(&spec, Path::new(VOLS), Path::new(PAYLOADS));
         let unit_path = dir.path().join("ekafleet-web.service");
         std::fs::write(&unit_path, &content).unwrap();
         assert!(content.contains(&format!(
@@ -1382,18 +1705,22 @@ WantedBy=multi-user.target
         );
 
         spec.container_image = "ghcr.io/org/web:1".into();
-        let content = container_unit_content(&spec, Path::new(VOLS), Path::new(OCI));
+        let content =
+            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI), Path::new(PAYLOADS));
         assert!(content.contains(&format!("--bind-ro={}:/etc/web.conf", rendered.display())));
     }
 
     #[test]
     fn declared_secrets_are_bound_at_run_secrets() {
         let mut spec = native_spec("web", "/bin/web", "/nix/store/x");
-        assert!(!native_unit_content(&spec, Path::new(VOLS)).contains("/run/secrets"));
+        assert!(
+            !native_unit_content(&spec, Path::new(VOLS), Path::new(PAYLOADS))
+                .contains("/run/secrets")
+        );
         let plain_key = version_key_for(&spec);
         spec.secrets = vec!["api-key".into(), "token".into()];
         assert!(
-            native_unit_content(&spec, Path::new(VOLS))
+            native_unit_content(&spec, Path::new(VOLS), Path::new(PAYLOADS))
                 .contains("BindReadOnlyPaths=/run/ekafleet/secrets/web:/run/secrets\n")
         );
         assert_eq!(
@@ -1402,7 +1729,7 @@ WantedBy=multi-user.target
         );
         spec.container_image = "ghcr.io/org/web:1".into();
         assert!(
-            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI))
+            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI), Path::new(PAYLOADS))
                 .contains("--bind-ro=/run/ekafleet/secrets/web:/run/secrets")
         );
     }
@@ -1421,7 +1748,7 @@ WantedBy=multi-user.target
             volume("../escape", "/x"),
             volume("logs", "relative"),
         ];
-        let content = native_unit_content(&spec, Path::new(VOLS));
+        let content = native_unit_content(&spec, Path::new(VOLS), Path::new(PAYLOADS));
         assert!(content.contains(&format!("BindPaths={VOLS}/db/data:/var/lib/db\n")));
         assert!(!content.contains("escape") && !content.contains("relative"));
         assert_eq!(
@@ -1430,7 +1757,7 @@ WantedBy=multi-user.target
         );
         spec.container_image = "ghcr.io/org/db:1".into();
         assert!(
-            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI))
+            container_unit_content(&spec, Path::new(VOLS), Path::new(OCI), Path::new(PAYLOADS))
                 .contains(&format!("--bind={VOLS}/db/data:/var/lib/db"))
         );
     }

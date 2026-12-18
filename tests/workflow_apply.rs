@@ -23,9 +23,10 @@ use ekafleet::proto::fleet_control_client::FleetControlClient;
 use ekafleet::proto::server_message::Payload as ServerPayload;
 use ekafleet::proto::{
     AgentMessage, ApplyRequest, ApplyStatus, CacheNarInfoRequest, CacheNarRequest,
-    CheckFlakeWatchRequest, CreateAclTokenRequest, CreateJoinTokenRequest, DrainRequest,
-    EventsRequest, GetFlakeWatchRequest, HealthReport, HealthStatus, Heartbeat,
-    ListConfigRevisionsRequest, ListDeploymentsRequest, ListNodesRequest, LogsRequest, PlanRequest,
+    CheckFlakeWatchRequest, CreateAclTokenRequest, CreateJoinTokenRequest, DispatchRequest,
+    DrainRequest, EventsRequest, GetFlakeWatchRequest, GetJobRunsRequest, HealthReport,
+    HealthStatus, Heartbeat, JobRun, JobRunReport, ListConfigRevisionsRequest,
+    ListDeploymentsRequest, ListJobRunsRequest, ListNodesRequest, LogsRequest, PlanRequest,
     RollbackRequest, ScaleRequest, ServiceHealth, ServiceInstance, ServiceSpec, ServiceState,
     SnapshotRequest, StatusReport, StatusRequest, StopFlakeWatchRequest,
 };
@@ -1411,4 +1412,315 @@ async fn static_secrets_are_set_scoped_and_pushed_to_the_assigned_agent() {
             break;
         }
     }
+}
+
+/// A joined agent that finishes every job run it is assigned at once: it
+/// reports the run as succeeded and forwards its spec.
+async fn connect_job_agent(
+    server: &Server,
+    dir: &Path,
+    identity: Identity,
+) -> mpsc::UnboundedReceiver<ServiceSpec> {
+    let heartbeat = || AgentMessage {
+        payload: Some(Payload::Heartbeat(Heartbeat {
+            node_id: NODE.into(),
+            ..Default::default()
+        })),
+    };
+    let (tx, rx) = mpsc::channel(16);
+    tx.send(heartbeat()).await.unwrap();
+    let mut inbound = FleetControlClient::new(channel(server, dir, Some(identity)).await)
+        .stream_control(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let (runs_tx, runs) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut reported = std::collections::HashSet::new();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                msg = inbound.message() => {
+                    let Ok(Some(msg)) = msg else { return };
+                    let Some(ServerPayload::DesiredState(ds)) = msg.payload else {
+                        continue;
+                    };
+                    for spec in ds.services {
+                        let Some(job) = spec.job.clone() else { continue };
+                        if !reported.insert(job.run_id.clone()) {
+                            continue;
+                        }
+                        let report = AgentMessage {
+                            payload: Some(Payload::JobRun(JobRunReport {
+                                run_id: job.run_id,
+                                service_name: spec.name.clone(),
+                                state: "succeeded".into(),
+                                exit_code: Some(0),
+                                attempts: 1,
+                                message: String::new(),
+                            })),
+                        };
+                        if tx.send(report).await.is_err() {
+                            return;
+                        }
+                        let _ = runs_tx.send(spec);
+                    }
+                }
+                _ = tick.tick() => {
+                    if tx.send(heartbeat()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    runs
+}
+
+/// The next job run of `service` the agent was assigned.
+async fn next_run(runs: &mut mpsc::UnboundedReceiver<ServiceSpec>, service: &str) -> ServiceSpec {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(spec) = runs.recv().await {
+            if spec.name == service {
+                return spec;
+            }
+        }
+        panic!("agent stream closed");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no run of {service} was assigned"))
+}
+
+async fn job_runs(client: &mut Client, service: &str) -> Vec<JobRun> {
+    client
+        .list_job_runs(ListJobRunsRequest {
+            service_name: service.into(),
+            limit: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .runs
+}
+
+/// Wait until every run of `service` succeeded, and there are `count`.
+async fn runs_succeeded(client: &mut Client, service: &str, count: usize) -> Vec<JobRun> {
+    for _ in 0..300 {
+        let runs = job_runs(client, service).await;
+        if runs.len() == count && runs.iter().all(|r| r.state == "succeeded") {
+            return runs;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("runs of {service}: {:?}", job_runs(client, service).await);
+}
+
+/// A batch job runs once per version of its configuration, a
+/// parameterized one only when dispatched, with parameters checked
+/// against its declaration.
+#[tokio::test]
+async fn batch_jobs_run_once_per_version_and_dispatches_are_checked() {
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let flake = dir.path().join("fleet");
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let identity = join_agent(&server, dir.path(), &dir.path().join("agent")).await;
+    let mut assigned = connect_job_agent(&server, dir.path(), identity).await;
+
+    let jobs = |migrate: &str| {
+        serde_json::json!({
+            "migrate": {
+                "command": migrate,
+                "scheduling": { "type": "batch", "restartAttempts": 1 }
+            },
+            "report": {
+                "command": "/bin/report",
+                "scheduling": {
+                    "type": "batch",
+                    "parameterized": { "requiredParams": ["table"], "optionalParams": ["dry_run"] }
+                }
+            }
+        })
+    };
+    write_fleet_services(&flake, jobs("/bin/migrate-v1"));
+    commit(&flake);
+    let planned = |plan: ekafleet::proto::PlanResponse| -> Vec<String> {
+        plan.operations
+            .into_iter()
+            .map(|op| format!("{}: {}", op.service_name, op.description))
+            .collect()
+    };
+    let plan = PlanRequest {
+        flake_ref: flake.display().to_string(),
+    };
+    // Only the plain batch job runs on apply.
+    assert_eq!(
+        planned(admin.plan(plan.clone()).await.unwrap().into_inner()),
+        ["migrate: batch job: runs once (1 run(s)) for this version"]
+    );
+    let (status, revision, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    assert_eq!(revision, 1);
+    let spec = next_run(&mut assigned, "migrate").await;
+    assert_eq!(spec.command, "/bin/migrate-v1");
+    assert_eq!(spec.job.as_ref().unwrap().restart_attempts, 1);
+    let first = runs_succeeded(&mut admin, "migrate", 1).await;
+    assert_eq!(first[0].trigger, "apply");
+    assert_eq!(first[0].node_id, NODE);
+    assert_eq!(first[0].revision, 1);
+
+    // Applying it again records a revision and runs nothing.
+    let unchanged = admin.plan(plan.clone()).await.unwrap().into_inner();
+    assert!(!unchanged.has_changes, "{:?}", planned(unchanged));
+    let (status, revision, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    assert_eq!(revision, 2);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let runs = job_runs(&mut admin, "migrate").await;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].id, first[0].id);
+
+    // A new version runs once more.
+    write_fleet_services(&flake, jobs("/bin/migrate-v2"));
+    commit_again(&flake);
+    let (status, revision, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    assert_eq!(revision, 3);
+    assert_eq!(
+        next_run(&mut assigned, "migrate").await.command,
+        "/bin/migrate-v2"
+    );
+    let runs = runs_succeeded(&mut admin, "migrate", 2).await;
+    assert_eq!(runs[0].revision, 3, "newest first");
+
+    // A parameterized job runs only when dispatched.
+    assert!(job_runs(&mut admin, "report").await.is_empty());
+    let dispatch = |service: &str, params: &[(&str, &str)], payload: Vec<u8>| DispatchRequest {
+        service_name: service.into(),
+        params: params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+        payload,
+    };
+    for (request, code, says) in [
+        (
+            dispatch("report", &[("dry_run", "1")], vec![]),
+            tonic::Code::InvalidArgument,
+            "missing required parameter 'table'",
+        ),
+        (
+            dispatch("report", &[("table", "t"), ("tabel", "t")], vec![]),
+            tonic::Code::InvalidArgument,
+            "unknown parameter 'tabel'; the job takes: table (required), dry_run",
+        ),
+        (
+            dispatch("report", &[("table", "t")], vec![0; 16 * 1024 + 1]),
+            tonic::Code::InvalidArgument,
+            "payload",
+        ),
+        (
+            dispatch("migrate", &[], vec![]),
+            tonic::Code::InvalidArgument,
+            "not a parameterized",
+        ),
+        (
+            dispatch("nope", &[], vec![]),
+            tonic::Code::NotFound,
+            "not in the applied configuration",
+        ),
+    ] {
+        let err = admin.dispatch(request).await.unwrap_err();
+        assert_eq!(err.code(), code, "{}", err.message());
+        assert!(err.message().contains(says), "{}", err.message());
+    }
+    let viewer = admin
+        .create_acl_token(CreateAclTokenRequest {
+            role: "viewer".into(),
+            description: "read-only".into(),
+            namespace: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .token;
+    let mut viewer = client(&server, dir.path(), &viewer).await;
+    let err = viewer
+        .dispatch(dispatch("report", &[("table", "t")], vec![]))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert!(job_runs(&mut admin, "report").await.is_empty());
+
+    let response = admin
+        .dispatch(dispatch(
+            "report",
+            &[("table", "users"), ("dry_run", "yes please")],
+            b"{\"since\":1}".to_vec(),
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.success, "{}", response.message);
+    assert_eq!(response.runs.len(), 1);
+    assert_eq!(response.runs[0].dispatch_id, response.instance_id);
+    let spec = next_run(&mut assigned, "report").await;
+    assert_eq!(spec.environment["DISPATCH_TABLE"], "users");
+    assert_eq!(spec.environment["DISPATCH_DRY_RUN"], "yes please");
+    assert_eq!(
+        spec.environment["DISPATCH_INSTANCE_ID"],
+        response.instance_id
+    );
+    assert_eq!(spec.environment["DISPATCH_PARENT_JOB"], "report");
+    assert_eq!(spec.job.unwrap().payload, b"{\"since\":1}");
+    runs_succeeded(&mut admin, "report", 1).await;
+    // Viewers read runs, by run or dispatch id.
+    let by_dispatch = viewer
+        .get_job_runs(GetJobRunsRequest {
+            id: response.instance_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .runs;
+    assert_eq!(by_dispatch.len(), 1);
+    assert_eq!(by_dispatch[0].state, "succeeded");
+    assert_eq!(by_dispatch[0].params["table"], "users");
+    let err = viewer
+        .get_job_runs(GetJobRunsRequest { id: "nope".into() })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+
+    // The REST API lists runs too, never with their payload.
+    let https = reqwest::Client::builder()
+        .add_root_certificate(
+            reqwest::Certificate::from_pem(ca_pem(dir.path()).as_bytes()).unwrap(),
+        )
+        .resolve("ekafleet", server.http)
+        .build()
+        .unwrap();
+    let listed = https
+        .get(format!(
+            "https://ekafleet:{}/v1/jobs?service=report",
+            server.http.port()
+        ))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0]["dispatch_id"], response.instance_id.as_str());
+    assert_eq!(listed[0]["state"], "succeeded");
+    assert!(listed[0].get("payload").is_none());
 }

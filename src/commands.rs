@@ -1082,6 +1082,7 @@ pub async fn cmd_dispatch(
         .dispatch(ekafleet::proto::DispatchRequest {
             service_name: service.clone(),
             params: param_map,
+            payload: Vec::new(),
         })
         .await?;
     let result = resp.into_inner();

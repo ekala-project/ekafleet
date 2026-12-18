@@ -24,6 +24,7 @@ pub mod http_tls;
 pub mod identity;
 pub mod images;
 pub mod ingress;
+pub mod jobs;
 pub mod keybundle;
 pub mod leadership;
 mod membership;
