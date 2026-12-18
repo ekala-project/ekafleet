@@ -224,6 +224,7 @@ pub async fn cmd_dev(
         // A local playground: plain HTTP on the dev token.
         http_tls: server::http_tls::HttpTls::Off,
         flake_webhook_secret_file: None,
+        join_attestation: Default::default(),
     };
 
     server::run(config).await?;
@@ -300,6 +301,8 @@ pub struct AgentArgs {
     pub data_dir: PathBuf,
     pub ca_cert: Option<PathBuf>,
     pub host_key_file: PathBuf,
+    pub tpm_tcti: Option<String>,
+    pub cloud_metadata_url: Option<String>,
     pub mesh: ekafleet::mesh::peers::MeshSettings,
     pub dns: ekafleet::dns::agent::DnsSettings,
 }
@@ -346,6 +349,8 @@ pub async fn cmd_agent(args: AgentArgs) -> anyhow::Result<()> {
         data_dir: args.data_dir,
         ca_cert_pem,
         host_key_file: args.host_key_file,
+        tpm_tcti: args.tpm_tcti,
+        cloud_metadata_url: args.cloud_metadata_url,
         mesh: args.mesh,
         dns: args.dns,
     };
@@ -952,26 +957,44 @@ pub fn parse_duration(text: &str) -> anyhow::Result<std::time::Duration> {
         .ok_or_else(|| anyhow::anyhow!("duration '{text}' is too large"))
 }
 
+/// What `token create --type agent` binds the join token to.
+#[derive(Default)]
+pub struct JoinTokenArgs {
+    pub node: Option<String>,
+    pub ttl: Option<String>,
+    pub host_key: Option<String>,
+    pub tpm_ek: Option<String>,
+    pub cloud: Option<ekafleet::proto::JoinTokenCloudBinding>,
+}
+
 pub async fn cmd_token_create(
     type_str: String,
-    node: Option<String>,
-    ttl: Option<String>,
-    host_key: Option<String>,
+    args: JoinTokenArgs,
     server: String,
 ) -> anyhow::Result<()> {
     if type_str != "agent" {
-        if node.is_some() || ttl.is_some() || host_key.is_some() {
-            anyhow::bail!("--node, --ttl and --host-key only apply to --type agent");
+        if args.node.is_some()
+            || args.ttl.is_some()
+            || args.host_key.is_some()
+            || args.tpm_ek.is_some()
+            || args.cloud.is_some()
+        {
+            anyhow::bail!(
+                "--node, --ttl, --host-key, --tpm-ek and --cloud only apply to --type agent"
+            );
         }
         println!("{}", generate_token());
         return Ok(());
     }
-    let node_name = node.ok_or_else(|| anyhow::anyhow!("--type agent requires --node <name>"))?;
-    let ttl_secs = match ttl {
+    let node_name = args
+        .node
+        .ok_or_else(|| anyhow::anyhow!("--type agent requires --node <name>"))?;
+    let ttl_secs = match args.ttl {
         Some(ttl) => parse_duration(&ttl)?.as_secs(),
         None => 0,
     };
-    let host_key = host_key.map(|k| host_key_arg(&k)).transpose()?;
+    let host_key = args.host_key.map(|k| host_key_arg(&k)).transpose()?;
+    let tpm_ek = args.tpm_ek.map(|ek| tpm_ek_arg(&ek)).transpose()?;
     let mut client = connect_server(&server).await?;
     let resp = client
         .create_join_token(ekafleet::proto::CreateJoinTokenRequest {
@@ -981,6 +1004,8 @@ pub async fn cmd_token_create(
                 .as_ref()
                 .map(|k| k.to_openssh())
                 .unwrap_or_default(),
+            tpm_ek: tpm_ek.clone().unwrap_or_default(),
+            cloud: args.cloud.clone(),
         })
         .await?
         .into_inner();
@@ -988,10 +1013,27 @@ pub async fn cmd_token_create(
         node = %node_name,
         expires_at = resp.expires_at,
         host_key = ?host_key.map(|k| k.fingerprint()),
+        tpm_ek = ?tpm_ek,
+        cloud = ?args.cloud.map(|c| format!("{} {}", c.provider, c.instance_id)),
         "Join token created"
     );
     println!("{}", resp.token);
     Ok(())
+}
+
+/// `--tpm-ek`: the path of a file holding the EK (its `TPM2B_PUBLIC`, PEM
+/// public key or certificate), or its pin. Returns the pin.
+fn tpm_ek_arg(arg: &str) -> anyhow::Result<String> {
+    use ekafleet::attestation::tpm::ek_fingerprint;
+    let path = std::path::Path::new(arg);
+    if path.exists() {
+        let contents =
+            std::fs::read(path).map_err(|e| anyhow::anyhow!("--tpm-ek: cannot read {arg}: {e}"))?;
+        return ek_fingerprint(&contents).map_err(|e| anyhow::anyhow!("--tpm-ek {arg}: {e}"));
+    }
+    ek_fingerprint(arg.as_bytes()).map_err(|e| {
+        anyhow::anyhow!("--tpm-ek: '{arg}' is neither a readable file nor an EK pin ({e})")
+    })
 }
 
 /// `--host-key`: an `ssh-ed25519` public key, inline (`ssh-ed25519 AAAA...`,

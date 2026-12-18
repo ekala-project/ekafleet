@@ -37,6 +37,22 @@ struct Document {
     pending_time: String,
 }
 
+/// The PKCS7 DER of a document sent as DER, as the base64 IMDS returns,
+/// or PEM-armored.
+fn der_document(document: &[u8]) -> Option<Vec<u8>> {
+    use base64::Engine;
+    if document.first() == Some(&0x30) {
+        return Some(document.to_vec());
+    }
+    let text = std::str::from_utf8(document).ok()?;
+    let body: String = text
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .flat_map(|line| line.split_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(body).ok()
+}
+
 impl Verifier {
     pub fn bundled() -> Self {
         Self::from_pem(BUNDLED.as_bytes()).expect("the bundled AWS certificates parse")
@@ -60,7 +76,9 @@ impl Verifier {
         if pkcs7.len() > MAX_DOCUMENT {
             return Err(malformed("document too large".into()));
         }
-        let signed = cms::parse(pkcs7).map_err(|e| malformed(e.to_string()))?;
+        let pkcs7 =
+            der_document(pkcs7).ok_or_else(|| malformed("not PKCS7 DER or base64".into()))?;
+        let signed = cms::parse(&pkcs7).map_err(|e| malformed(e.to_string()))?;
         let cert = self
             .certs
             .iter()
@@ -138,6 +156,30 @@ mod tests {
         assert_eq!(claims.region.as_deref(), Some("us-east-1"));
         assert_eq!(claims.zone.as_deref(), Some("us-east-1a"));
         assert_eq!(claims.launched_at, Some(NOW - 60));
+    }
+
+    #[test]
+    fn documents_arrive_as_der_base64_or_pem() {
+        use base64::Engine;
+        let region = Signer::self_signed("Amazon Web Services LLC");
+        let doc = region.sign(&aws_document("i-0abc", "1", NOW), true, false);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&doc);
+        // IMDS wraps its base64 at 64 columns.
+        let wrapped: Vec<&str> = b64
+            .as_bytes()
+            .chunks(64)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let imds = wrapped.join("\n");
+        let pem = format!("-----BEGIN PKCS7-----\n{imds}\n-----END PKCS7-----\n");
+        for form in [doc.clone(), imds.into_bytes(), pem.into_bytes()] {
+            let claims = verifier(&region).verify(&form, NOW).unwrap();
+            assert_eq!(claims.instance_id, "i-0abc");
+        }
+        assert!(matches!(
+            verifier(&region).verify(b"not base64!", NOW),
+            Err(CloudError::Malformed { .. })
+        ));
     }
 
     #[test]

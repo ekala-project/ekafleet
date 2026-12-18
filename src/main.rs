@@ -193,6 +193,26 @@ enum Command {
         #[arg(long, env = "EKAFLEET_FLAKE_WEBHOOK_SECRET_FILE")]
         flake_webhook_secret_file: Option<PathBuf>,
 
+        /// Refuse join tokens bound to nothing: every join must prove a
+        /// host key, TPM endorsement key or cloud instance identity.
+        #[arg(long, env = "EKAFLEET_REQUIRE_JOIN_ATTESTATION")]
+        require_join_attestation: bool,
+
+        /// PEM certificates of the AWS regions to verify instance identity
+        /// documents against, instead of the bundled ones.
+        #[arg(long, env = "EKAFLEET_AWS_IDENTITY_CERTS")]
+        aws_identity_certs: Option<PathBuf>,
+
+        /// JWKS of the keys GCP instance identity tokens are signed with,
+        /// instead of fetching Google's.
+        #[arg(long, env = "EKAFLEET_GCP_IDENTITY_JWKS")]
+        gcp_identity_jwks: Option<PathBuf>,
+
+        /// PEM roots and intermediates to verify Azure attested data
+        /// against, instead of the bundled ones.
+        #[arg(long, env = "EKAFLEET_AZURE_IDENTITY_CA")]
+        azure_identity_ca: Option<PathBuf>,
+
         /// Admin bearer token for the API. Prefer --token-file: argv is
         /// readable by every local user.
         #[arg(long, env = "EKAFLEET_TOKEN", required_unless_present = "token_file")]
@@ -285,6 +305,17 @@ enum Command {
             default_value = ekafleet::attestation::host_key::DEFAULT_HOST_KEY
         )]
         host_key_file: PathBuf,
+
+        /// TCTI tpm2-tools reach the TPM with when the join token is bound
+        /// to its endorsement key (`token create --tpm-ek`), e.g.
+        /// `device:/dev/tpmrm0`. Defaults to the tools' own choice.
+        #[arg(long, env = "EKAFLEET_TPM_TCTI")]
+        tpm_tcti: Option<String>,
+
+        /// Base URL of the cloud metadata service, instead of the
+        /// provider's link-local address (testing).
+        #[arg(long, env = "EKAFLEET_CLOUD_METADATA_URL", hide = true)]
+        cloud_metadata_url: Option<String>,
 
         /// This node's name; must match its `machines.<name>` entry in the
         /// fleet config. Defaults to the short system hostname.
@@ -725,6 +756,36 @@ enum TokenAction {
         /// `ssh-keyscan -t ed25519` line). The node must then sign with it.
         #[arg(long, requires = "node")]
         host_key: Option<String>,
+
+        /// Bind the join token to the node's TPM endorsement key: its
+        /// public area (`tpm2_createek -G rsa -u ek.pub`), PEM public key
+        /// or EK certificate file, or its pin (`sha256:<hex>`). The node
+        /// must activate a credential sealed to it with that TPM.
+        #[arg(long, requires = "node")]
+        tpm_ek: Option<String>,
+
+        /// Bind the join token to a cloud instance (aws, gcp or azure),
+        /// named by --cloud-instance. The node must present the identity
+        /// document its cloud signs for it.
+        #[arg(long, requires_all = ["node", "cloud_instance"], value_parser = ["aws", "gcp", "azure"])]
+        cloud: Option<String>,
+
+        /// The instance id: the EC2 instance id, the GCE numeric instance
+        /// id, or the Azure vmId.
+        #[arg(long, requires = "cloud")]
+        cloud_instance: Option<String>,
+
+        /// Also bind the AWS account, GCP project id or Azure subscription.
+        #[arg(long, requires = "cloud")]
+        cloud_account: Option<String>,
+
+        /// Also bind the region (AWS, GCP).
+        #[arg(long, requires = "cloud")]
+        cloud_region: Option<String>,
+
+        /// Also bind the availability zone (AWS) or zone (GCP).
+        #[arg(long, requires = "cloud")]
+        cloud_zone: Option<String>,
     },
 }
 
@@ -1270,6 +1331,10 @@ async fn main() -> anyhow::Result<()> {
             http_tls_key,
             node_eviction_timeout,
             flake_webhook_secret_file,
+            require_join_attestation,
+            aws_identity_certs,
+            gcp_identity_jwks,
+            azure_identity_ca,
             token,
             token_file,
             domain,
@@ -1320,6 +1385,14 @@ async fn main() -> anyhow::Result<()> {
                     http_tls_key,
                 )?,
                 flake_webhook_secret_file,
+                join_attestation: ekafleet::server::JoinAttestationConfig {
+                    require: require_join_attestation,
+                    cloud_trust: ekafleet::attestation::cloud::CloudTrustConfig {
+                        aws_certs: aws_identity_certs,
+                        gcp_jwks: gcp_identity_jwks,
+                        azure_ca: azure_identity_ca,
+                    },
+                },
             })
             .await?
         }
@@ -1331,6 +1404,8 @@ async fn main() -> anyhow::Result<()> {
             join_token,
             join_token_file,
             host_key_file,
+            tpm_tcti,
+            cloud_metadata_url,
             node_name,
             data_dir,
             ca_cert,
@@ -1349,6 +1424,8 @@ async fn main() -> anyhow::Result<()> {
                 data_dir,
                 ca_cert,
                 host_key_file,
+                tpm_tcti,
+                cloud_metadata_url,
                 mesh: ekafleet::mesh::peers::MeshSettings {
                     enabled: !no_mesh,
                     advertise_addr,
@@ -1411,8 +1488,33 @@ async fn main() -> anyhow::Result<()> {
                     node,
                     ttl,
                     host_key,
+                    tpm_ek,
+                    cloud,
+                    cloud_instance,
+                    cloud_account,
+                    cloud_region,
+                    cloud_zone,
                 },
-        } => commands::cmd_token_create(r#type, node, ttl, host_key, server).await?,
+        } => {
+            commands::cmd_token_create(
+                r#type,
+                commands::JoinTokenArgs {
+                    node,
+                    ttl,
+                    host_key,
+                    tpm_ek,
+                    cloud: cloud.map(|provider| ekafleet::proto::JoinTokenCloudBinding {
+                        provider,
+                        instance_id: cloud_instance.unwrap_or_default(),
+                        account: cloud_account.unwrap_or_default(),
+                        region: cloud_region.unwrap_or_default(),
+                        zone: cloud_zone.unwrap_or_default(),
+                    }),
+                },
+                server,
+            )
+            .await?
+        }
 
         Command::Logs {
             service,

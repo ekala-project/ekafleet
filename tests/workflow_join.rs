@@ -62,6 +62,7 @@ async fn start_server_with(
         node_eviction_timeout: ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT,
         http_tls: ekafleet::server::http_tls::HttpTls::Svid,
         flake_webhook_secret_file: None,
+        join_attestation: Default::default(),
     };
     tokio::spawn(async move {
         if let Err(e) = ekafleet::server::run(config).await {
@@ -128,7 +129,7 @@ impl Server {
             .create_join_token(CreateJoinTokenRequest {
                 node_name: node.into(),
                 ttl_secs: 0,
-                host_key: String::new(),
+                ..Default::default()
             })
             .await
             .unwrap()
@@ -184,7 +185,7 @@ async fn join_tokens_require_manage_tokens_and_a_valid_name() {
         .create_join_token(CreateJoinTokenRequest {
             node_name: "../server/x".into(),
             ttl_secs: 0,
-            host_key: String::new(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -196,7 +197,7 @@ async fn join_tokens_require_manage_tokens_and_a_valid_name() {
         .create_join_token(CreateJoinTokenRequest {
             node_name: "web-1".into(),
             ttl_secs: 0,
-            host_key: String::new(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -214,7 +215,7 @@ async fn attest_refuses_bad_tokens_names_and_csrs_without_burning_the_token() {
         attestation_data: token.as_bytes().to_vec(),
         csr,
         node_name: name.into(),
-        host_key_signature: Vec::new(),
+        ..Default::default()
     };
 
     for (req, why) in [
@@ -271,7 +272,7 @@ async fn joined_agent_streams_over_mtls_and_renews_its_svid() {
         &server.ca_pem,
         "web-1",
         &token,
-        None,
+        Default::default(),
         &mut identity,
     )
     .await
@@ -315,7 +316,7 @@ async fn joined_agent_streams_over_mtls_and_renews_its_svid() {
         .create_join_token(CreateJoinTokenRequest {
             node_name: "web-9".into(),
             ttl_secs: 0,
-            host_key: String::new(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -419,7 +420,10 @@ async fn try_join(
         &server.ca_pem,
         "web-1",
         token,
-        host_key,
+        ekafleet::agent::bootstrap::JoinProofs {
+            host_key,
+            ..Default::default()
+        },
         &mut identity,
     )
     .await
@@ -441,6 +445,7 @@ async fn a_host_key_bound_token_joins_only_with_that_host_key() {
             node_name: "web-1".into(),
             ttl_secs: 0,
             host_key: std::fs::read_to_string(fixtures.join("ssh_host_ed25519_key.pub")).unwrap(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -467,6 +472,7 @@ async fn a_host_key_bound_token_joins_only_with_that_host_key() {
             node_name: "web-2".into(),
             ttl_secs: 0,
             host_key: "ssh-rsa AAAAB3NzaC1yc2E".into(),
+            ..Default::default()
         })
         .await
         .unwrap_err();

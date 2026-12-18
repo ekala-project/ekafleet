@@ -230,7 +230,7 @@ async fn join_agent(server: &Server, dir: &Path, agent_dir: &Path) -> Identity {
         .create_join_token(CreateJoinTokenRequest {
             node_name: NODE.into(),
             ttl_secs: 0,
-            host_key: String::new(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -242,7 +242,7 @@ async fn join_agent(server: &Server, dir: &Path, agent_dir: &Path) -> Identity {
         &ca_pem(dir),
         NODE,
         &token,
-        None,
+        Default::default(),
         &mut identity,
     )
     .await
@@ -1202,7 +1202,7 @@ async fn namespace_tokens_reach_only_their_own_services() {
         team.create_join_token(CreateJoinTokenRequest {
             node_name: "rogue".into(),
             ttl_secs: 0,
-            host_key: String::new(),
+            ..Default::default()
         })
         .await
         .map(drop),

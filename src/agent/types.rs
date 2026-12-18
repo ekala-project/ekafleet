@@ -183,6 +183,12 @@ pub struct AgentConfig {
     pub ca_cert_pem: Option<String>,
     /// The `ssh-ed25519` host key signing the join, for tokens bound to it.
     pub host_key_file: PathBuf,
+    /// The TCTI tpm2-tools reach the TPM with (`TPM2TOOLS_TCTI`), for
+    /// tokens bound to the TPM; `None` uses the tools' default.
+    pub tpm_tcti: Option<String>,
+    /// Where the cloud metadata service is, instead of the provider's
+    /// link-local address (tests).
+    pub cloud_metadata_url: Option<String>,
     pub mesh: crate::mesh::peers::MeshSettings,
     pub dns: crate::dns::agent::DnsSettings,
 }
