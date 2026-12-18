@@ -31,8 +31,9 @@ first boot to a deployed fleet. The `ha-example` NixOS VM test
 
 ## 1. Describe the machines
 
-Edit `cluster.nix`: each server's `address` must be reachable from the
-other servers and from the workers on port 7400. Host names must match the
+Edit `cluster.nix`: each server's `address` must be an IP address reachable
+from the other servers and from the workers on port 7400. Host names don't
+work there, because server certificates carry no host names. Host names must match the
 keys (`server1`, ..., `worker2`), since the modules pick their entry by
 `networking.hostName`.
 
@@ -124,13 +125,13 @@ The leader evaluates `fleet`, builds the three services, and assigns them.
 service runs one replica per worker. On a worker:
 
 ```sh
-curl http://127.0.0.1:8080/
+curl http://127.0.0.1:8000/
 # web on worker1 -> backend on worker2   (or worker1: DNS names both)
 ```
 
 The workers' firewalls admit service ports only over the mesh. To serve
 `web` to the outside, give it an [ingress route](../../docs-src/operations/proxy.md)
-or open port 8080.
+or open port 8000.
 
 `web` looks up `backend.service.fleet.internal`. Each agent answers DNS on
 127.0.0.1:53 from the records the leader pushes it. The name resolves to the

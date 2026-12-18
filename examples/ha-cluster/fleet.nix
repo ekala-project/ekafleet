@@ -63,7 +63,7 @@ let
             self.wfile.write(body)
 
 
-    ThreadingHTTPServer(("0.0.0.0", 8080), Web).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", 8000), Web).serve_forever()
   '';
 
   # The Workload API socket is in SPIFFE_ENDPOINT_SOCKET; the agent attests
@@ -103,6 +103,10 @@ in
       command = "${backend}";
       ports.http = {
         port = 9000;
+        liveness = {
+          path = "/";
+          interval = 10;
+        };
         readiness = {
           path = "/";
           interval = 5;
@@ -126,8 +130,9 @@ in
     services.web = {
       command = "${web}";
       environment.BACKEND_URL = "http://backend.service.${cluster.domain}:9000/";
+      # Not 8080: the agent's ingress proxy listens there.
       ports.http = {
-        port = 8080;
+        port = 8000;
         liveness = {
           path = "/healthz";
           interval = 10;

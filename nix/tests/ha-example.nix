@@ -1,8 +1,8 @@
 { pkgs, lib }:
 
-# examples/ha-cluster, as written: its host modules on three servers and
-# two workers (with the servers addressed by host name), its fleet.nix
-# applied through a follower.
+# examples/ha-cluster, as written: its cluster.nix, host modules and
+# fleet.nix on three servers and two workers, the fleet applied through a
+# follower. The VMs take the example's addresses on the test network.
 #
 #   - server1 makes the cluster's keys; server2 and server3 start from its
 #     key bundle and the three elect a leader;
@@ -13,11 +13,22 @@
 #     it, and the services keep answering.
 let
   example = ../../examples/ha-cluster;
-  exampleCluster = import (example + "/cluster.nix");
-  # The test network resolves node names (/etc/hosts).
-  cluster = exampleCluster // {
-    servers = lib.mapAttrs (name: server: server // { address = name; }) exampleCluster.servers;
-  };
+  cluster = import (example + "/cluster.nix");
+  # Each VM also takes the example's address of its machine.
+  exampleAddress =
+    address:
+    { ... }:
+    {
+      networking.interfaces.eth1.ipv4.addresses = [
+        {
+          inherit address;
+          prefixLength = 24;
+        }
+      ];
+    };
+  workerAddress = lib.listToAttrs (
+    lib.imap1 (i: name: lib.nameValuePair name "10.0.0.${toString (20 + i)}") cluster.workers
+  );
   serverNames = lib.attrNames cluster.servers;
 
   fleet = (import ../lib/eval-fleet.nix { inherit lib; }) {
@@ -45,30 +56,36 @@ let
       imports = [
         ../module.nix
         (import (example + "/hosts/server.nix") cluster)
+        (exampleAddress cluster.servers.${name}.address)
       ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
 
-      systemd.tmpfiles.rules = [
-        "f /var/lib/ekafleet-secrets/admin-token 0400 root root - cluster-token"
-      ];
       nix.settings.flake-registry = "";
       environment.systemPackages = [
         pkgs.ekaos-fleet
         pkgs.jq
       ];
     }
-    # The others wait for server1's key bundle before their first start.
+    # server1 starts at boot with its admin token in place; the others get
+    # theirs from the test script, with server1's key bundle.
+    // lib.optionalAttrs (name == "server1") {
+      systemd.tmpfiles.rules = [
+        "f /var/lib/ekafleet-secrets/admin-token 0400 root root - cluster-token"
+      ];
+    }
     // lib.optionalAttrs (name != "server1") {
       systemd.services.ekafleet-server.wantedBy = lib.mkForce [ ];
       systemd.services.ekafleet-ca-signer.wantedBy = lib.mkForce [ ];
     };
 
   workerNode =
+    name:
     { ... }:
     {
       imports = [
         ../module.nix
         (import (example + "/hosts/worker.nix") cluster)
+        (exampleAddress workerAddress.${name})
       ];
       nixpkgs.overlays = [ (import ../overlay.nix) ];
       environment.systemPackages = [ pkgs.curl ];
@@ -77,7 +94,7 @@ in
 pkgs.testers.nixosTest {
   name = "ekafleet-ha-example";
 
-  nodes = lib.genAttrs serverNames serverNode // lib.genAttrs cluster.workers (_: workerNode);
+  nodes = lib.genAttrs serverNames serverNode // lib.genAttrs cluster.workers workerNode;
 
   testScript = ''
     import re
@@ -86,7 +103,11 @@ pkgs.testers.nixosTest {
     SERVERS = {${
       lib.concatMapStringsSep ", " (s: "${toString cluster.servers.${s}.id}: ${s}") serverNames
     }}
-    ADDRS = {i: f"server{i}:7400" for i in SERVERS}
+    ADDRS = {${
+      lib.concatMapStringsSep ", " (
+        s: "${toString cluster.servers.${s}.id}: \"${cluster.servers.${s}.address}:7400\""
+      ) serverNames
+    }}
     WORKERS = {"worker1": worker1, "worker2": worker2}
     ALL = ",".join(ADDRS.values())
     CA = "/var/lib/ekafleet-ca/ca-cert.pem"
@@ -115,7 +136,7 @@ pkgs.testers.nixosTest {
         raise Exception(f"servers {ids} did not agree on a leader")
 
     def web_answers(worker):
-        out = worker.wait_until_succeeds("curl -sf http://127.0.0.1:8080/", timeout=120)
+        out = worker.wait_until_succeeds("curl -sf http://127.0.0.1:8000/", timeout=120)
         assert re.fullmatch(rf"web on {worker.name} -> backend on worker[12]\n", out), out
 
     start_all()
@@ -133,7 +154,10 @@ pkgs.testers.nixosTest {
         for machine in (server2, server3):
             machine.succeed(f"echo {bundle} | base64 -d > {SECRETS}/key-bundle")
             machine.succeed(f"echo 'bundle passphrase' > {SECRETS}/key-bundle-passphrase")
-            machine.succeed(f"chmod 0400 {SECRETS}/key-bundle {SECRETS}/key-bundle-passphrase")
+            machine.succeed(f"printf cluster-token > {SECRETS}/admin-token")
+            machine.succeed(
+                f"chmod 0400 {SECRETS}/key-bundle {SECRETS}/key-bundle-passphrase {SECRETS}/admin-token"
+            )
             machine.succeed("systemctl start ekafleet-server.service")
         leader = agreed_leader([1, 2, 3])
 

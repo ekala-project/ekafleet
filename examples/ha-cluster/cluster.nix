@@ -1,5 +1,7 @@
 # The machines of the cluster. Host names are the keys; `address` is where
-# the others reach a server: a DNS name or an IP address.
+# the others reach a server. It must be an IP address: server certificates
+# name the fleet's identities, not host names, so the CLI and the agents
+# verify a server reached by IP against its fleet identity only.
 {
   domain = "fleet.internal";
 
