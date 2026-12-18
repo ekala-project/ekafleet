@@ -668,6 +668,18 @@ fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::pro
         },
         secrets: config::declared_secrets(cfg),
         container,
+        sidecars: cfg
+            .sidecars
+            .iter()
+            .map(|sidecar| crate::proto::SidecarSpec {
+                name: sidecar.name.clone(),
+                command: sidecar.command.clone(),
+                environment: sidecar.environment.clone(),
+            })
+            .collect(),
+        // Assigned per node by `super::devices::assign`.
+        devices: Vec::new(),
+        withheld_devices: Vec::new(),
     }
 }
 
@@ -703,6 +715,8 @@ async fn send_desired_state(
         String,
         std::collections::BTreeMap<String, crate::proto::ServiceSpec>,
     > = HashMap::new();
+    // Device requests of each replica placed this round.
+    let mut device_requests: super::devices::Requests = HashMap::new();
 
     let all_ops = plan
         .creates
@@ -777,6 +791,12 @@ async fn send_desired_state(
                     ),
                 }
             }
+            if !cfg.resources.extended.is_empty() {
+                device_requests.insert(
+                    (node.clone(), service_name.clone()),
+                    cfg.resources.extended.clone(),
+                );
+            }
             per_node
                 .entry(node.clone())
                 .or_default()
@@ -800,6 +820,17 @@ async fn send_desired_state(
             }
         }
     }
+
+    // Device instances, before the namespace addresses: a service without
+    // the instances it needs does not run on that node.
+    super::devices::assign(
+        &desired.machines,
+        &device_requests,
+        keep_previous,
+        &mut per_node,
+        raft_state,
+    )
+    .await?;
 
     let per_node: HashMap<String, Vec<crate::proto::ServiceSpec>> = per_node
         .into_iter()
@@ -2828,6 +2859,90 @@ mod tests {
         assert!(raft.namespace_ips("globex").await.is_empty());
         assert_eq!(raft.namespace_subnet("globex").await, None);
         assert_eq!(raft.namespace_ips("acme").await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sidecars_and_device_instances_reach_the_agents() {
+        let state = FleetState::new();
+        let mut rx = state
+            .register_agent("gpu-1", "127.0.0.1:1".into(), "default".into())
+            .await;
+        let mut config = empty_fleet_config();
+        config.machines.insert(
+            "gpu-1".into(),
+            serde_json::from_value(serde_json::json!({
+                "targetHost": "10.0.0.1",
+                "devices": {
+                    "gpu": {
+                        "instances": ["/dev/nvidia0", "/dev/nvidia1"],
+                        "shared": ["/dev/nvidiactl"],
+                    },
+                },
+            }))
+            .unwrap(),
+        );
+        let mut train = simple_service();
+        train.resources.extended.insert("gpu".into(), 1);
+        train.sidecars = vec![config::SidecarConfig {
+            name: "log-shipper".into(),
+            command: "/bin/ship".into(),
+            environment: [("TARGET".to_string(), "collector".to_string())].into(),
+        }];
+        let mut infer = simple_service();
+        infer.resources.extended.insert("gpu".into(), 1);
+        config.services.insert("train".into(), train);
+        config.services.insert("infer".into(), infer);
+        config.services.insert("web".into(), simple_service());
+        let raft = FleetStateMachine::new();
+        let mut plan = empty_plan();
+        plan.creates = vec![
+            op("train", "gpu-1"),
+            op("infer", "gpu-1"),
+            op("web", "gpu-1"),
+        ];
+        let none = std::collections::HashSet::new();
+        send_desired_state(&config, &plan, &state, &raft, &none, &none)
+            .await
+            .unwrap();
+
+        let ds = drain(&mut rx);
+        let spec = |name: &str| ds.services.iter().find(|s| s.name == name).unwrap().clone();
+        let (train, infer, web) = (spec("train"), spec("infer"), spec("web"));
+        assert_eq!(
+            train.sidecars,
+            [crate::proto::SidecarSpec {
+                name: "log-shipper".into(),
+                command: "/bin/ship".into(),
+                environment: [("TARGET".to_string(), "collector".to_string())].into(),
+            }]
+        );
+        // Each holds one instance of its own, with the shared node.
+        assert_eq!(infer.devices[0].instances, ["/dev/nvidia0"]);
+        assert_eq!(infer.devices[0].shared, ["/dev/nvidiactl"]);
+        assert_eq!(infer.withheld_devices, ["/dev/nvidia1"]);
+        assert_eq!(train.devices[0].instances, ["/dev/nvidia1"]);
+        assert_eq!(train.withheld_devices, ["/dev/nvidia0"]);
+        assert!(web.devices.is_empty());
+        assert_eq!(
+            web.withheld_devices,
+            ["/dev/nvidia0", "/dev/nvidia1", "/dev/nvidiactl"]
+        );
+        assert_eq!(
+            raft.device_holdings("gpu-1", "train").await["gpu"],
+            ["/dev/nvidia1"]
+        );
+
+        // The next pass keeps them; a service leaving gives its up.
+        config.services.remove("infer");
+        plan.creates.retain(|op| op.service_name != "infer");
+        plan.destroys = vec![op("infer", "gpu-1")];
+        send_desired_state(&config, &plan, &state, &raft, &none, &none)
+            .await
+            .unwrap();
+        let ds = drain(&mut rx);
+        let train = ds.services.iter().find(|s| s.name == "train").unwrap();
+        assert_eq!(train.devices[0].instances, ["/dev/nvidia1"]);
+        assert!(raft.device_holdings("gpu-1", "infer").await.is_empty());
     }
 
     #[tokio::test]

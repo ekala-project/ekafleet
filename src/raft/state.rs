@@ -166,6 +166,10 @@ pub(super) struct StateMachineInner {
     /// WireGuard mesh addresses: node → address in [`MESH_NETWORK`]/16.
     #[serde(default)]
     mesh_ips: HashMap<String, Ipv4Addr>,
+    /// Device instances held on each node: node → service → device class
+    /// → instances. An instance is held by at most one service per node.
+    #[serde(default)]
+    device_assignments: BTreeMap<String, BTreeMap<String, DeviceHoldings>>,
     /// Applied fleet configurations, oldest first; the last one is what the
     /// server reconciles toward. At most [`MAX_CONFIG_REVISIONS`].
     #[serde(default)]
@@ -517,6 +521,49 @@ pub enum Command {
     },
     /// Drop join tokens and ACL tokens expired when proposed.
     ExpireTokens,
+    /// `service` on `node` holds `instances` of device class `resource`,
+    /// replacing what it held of that class; none releases the class.
+    /// Instances another service on the node holds are not taken.
+    AssignDevices {
+        node: String,
+        service: String,
+        resource: String,
+        instances: Vec<String>,
+    },
+    /// `service` on `node` gives up every device instance it holds.
+    ReleaseDevices {
+        node: String,
+        service: String,
+    },
+}
+
+/// The device instances one service holds on a node, by device class.
+pub type DeviceHoldings = BTreeMap<String, Vec<String>>;
+
+/// What one service asks of a node's device class: how many instances,
+/// out of the class's declared instances (in order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRequest {
+    pub count: usize,
+    pub declared: Vec<String>,
+}
+
+/// A service could not get the instances it asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceShortage {
+    pub resource: String,
+    pub wanted: usize,
+    pub free: usize,
+}
+
+impl std::fmt::Display for DeviceShortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "wants {} '{}' instances, {} free",
+            self.wanted, self.resource, self.free
+        )
+    }
 }
 
 /// The WireGuard mesh network, `10.100.0.0/16`.
@@ -1059,6 +1106,50 @@ impl FleetStateMachine {
             Command::ExpireTokens => {
                 state.join_tokens.retain(|_, t| t.expires_at > now);
                 state.acl_tokens.retain(|_, t| !t.expired_at(now));
+            }
+            Command::AssignDevices {
+                node,
+                service,
+                resource,
+                mut instances,
+            } => {
+                let on_node = state.device_assignments.entry(node.clone()).or_default();
+                let taken: std::collections::HashSet<&String> = on_node
+                    .iter()
+                    .filter(|(holder, _)| **holder != service)
+                    .flat_map(|(_, held)| held.values().flatten())
+                    .collect();
+                let before = instances.len();
+                instances.retain(|i| !taken.contains(i));
+                if instances.len() != before {
+                    tracing::warn!(
+                        index,
+                        node = %node,
+                        service = %service,
+                        resource = %resource,
+                        "Not assigning device instances another service holds"
+                    );
+                }
+                let held = on_node.entry(service.clone()).or_default();
+                if instances.is_empty() {
+                    held.remove(&resource);
+                } else {
+                    held.insert(resource, instances);
+                }
+                if held.is_empty() {
+                    on_node.remove(&service);
+                }
+                if on_node.is_empty() {
+                    state.device_assignments.remove(&node);
+                }
+            }
+            Command::ReleaseDevices { node, service } => {
+                if let Some(on_node) = state.device_assignments.get_mut(&node) {
+                    on_node.remove(&service);
+                    if on_node.is_empty() {
+                        state.device_assignments.remove(&node);
+                    }
+                }
             }
             Command::RestoreState { data } => {
                 match serde_json::from_slice::<StateMachineInner>(&data) {
@@ -1667,6 +1758,204 @@ impl FleetStateMachine {
         by_node
     }
 
+    /// The device instances `service` holds on `node`.
+    pub async fn device_holdings(&self, node: &str, service: &str) -> DeviceHoldings {
+        self.inner
+            .read()
+            .await
+            .device_assignments
+            .get(node)
+            .and_then(|on_node| on_node.get(service))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Every device instance held: node → service → class → instances.
+    pub async fn all_device_holdings(&self) -> BTreeMap<String, BTreeMap<String, DeviceHoldings>> {
+        self.inner.read().await.device_assignments.clone()
+    }
+
+    /// Give each service in `wants` the device instances it asks for on
+    /// `node`, keeping the ones it already holds where it can, so a
+    /// service keeps its instances across reconciliations and restarts.
+    /// Services on the node not in `wants` keep what they hold. Every
+    /// service first trims what it no longer asks for, then services take
+    /// free instances in name order and declared order. A service that
+    /// cannot get all it asks for holds nothing and gets its shortage.
+    pub async fn assign_node_devices(
+        &self,
+        node: &str,
+        wants: &BTreeMap<String, BTreeMap<String, DeviceRequest>>,
+    ) -> Result<BTreeMap<String, Result<DeviceHoldings, DeviceShortage>>, RaftError> {
+        let mut turn = self.turn().await;
+        let state = turn.read().await;
+        let current = state
+            .device_assignments
+            .get(node)
+            .cloned()
+            .unwrap_or_default();
+        drop(state);
+
+        // Trim: what each wanting service keeps of its current holdings.
+        let mut planned: BTreeMap<&String, DeviceHoldings> = BTreeMap::new();
+        let mut taken: std::collections::HashSet<String> = current
+            .iter()
+            .filter(|(service, _)| !wants.contains_key(*service))
+            .flat_map(|(_, held)| held.values().flatten().cloned())
+            .collect();
+        for (service, classes) in wants {
+            let held = current.get(service);
+            let mut keep = DeviceHoldings::new();
+            for (class, request) in classes {
+                let kept: Vec<String> = held
+                    .and_then(|h| h.get(class))
+                    .into_iter()
+                    .flatten()
+                    .filter(|i| request.declared.contains(i) && !taken.contains(*i))
+                    .take(request.count)
+                    .cloned()
+                    .collect();
+                taken.extend(kept.iter().cloned());
+                if request.count > 0 {
+                    keep.insert(class.clone(), kept);
+                }
+            }
+            planned.insert(service, keep);
+        }
+
+        // Grow: fill each service up from the free instances.
+        let mut results = BTreeMap::new();
+        for (service, classes) in wants {
+            let keep = planned.get_mut(service).expect("planned above");
+            let mut shortage = None;
+            for (class, request) in classes {
+                if request.count == 0 {
+                    continue;
+                }
+                let chosen = keep.entry(class.clone()).or_default();
+                for instance in &request.declared {
+                    if chosen.len() >= request.count {
+                        break;
+                    }
+                    if !taken.contains(instance) && !chosen.contains(instance) {
+                        chosen.push(instance.clone());
+                        taken.insert(instance.clone());
+                    }
+                }
+                chosen.sort_by_key(|i| request.declared.iter().position(|d| d == i));
+                if chosen.len() < request.count && shortage.is_none() {
+                    shortage = Some(DeviceShortage {
+                        resource: class.clone(),
+                        wanted: request.count,
+                        free: chosen.len(),
+                    });
+                }
+            }
+            match shortage {
+                Some(shortage) => {
+                    for instance in keep.values().flatten() {
+                        taken.remove(instance);
+                    }
+                    keep.clear();
+                    results.insert(service.clone(), Err(shortage));
+                }
+                None => {
+                    results.insert(service.clone(), Ok(keep.clone()));
+                }
+            }
+        }
+
+        // What each service keeps of what it holds: given up first, so an
+        // instance one service lets go of is free when another takes it.
+        let kept = |service: &String, class: &String| -> Vec<String> {
+            let want = planned.get(service).and_then(|k| k.get(class));
+            current
+                .get(service)
+                .and_then(|h| h.get(class))
+                .into_iter()
+                .flatten()
+                .filter(|i| want.is_some_and(|w| w.contains(*i)))
+                .cloned()
+                .collect()
+        };
+        let mut commands = Vec::new();
+        for service in planned.keys() {
+            for (class, instances) in current.get(*service).into_iter().flatten() {
+                let keep = kept(service, class);
+                if keep != *instances {
+                    commands.push((*service, class, keep));
+                }
+            }
+        }
+        for (service, keep) in &planned {
+            for (class, want) in keep.iter() {
+                if kept(service, class) != *want {
+                    commands.push((*service, class, want.clone()));
+                }
+            }
+        }
+        for (service, class, instances) in commands {
+            turn.commit(Command::AssignDevices {
+                node: node.to_string(),
+                service: service.clone(),
+                resource: class.clone(),
+                instances,
+            })
+            .await?;
+        }
+
+        // What was applied is what each service holds.
+        let state = turn.read().await;
+        let on_node = state.device_assignments.get(node);
+        for (service, result) in results.iter_mut() {
+            if let Ok(planned) = result {
+                let held = on_node
+                    .and_then(|n| n.get(service))
+                    .cloned()
+                    .unwrap_or_default();
+                if held != *planned {
+                    let (resource, wanted) = planned
+                        .iter()
+                        .find(|(class, instances)| held.get(*class) != Some(*instances))
+                        .map(|(class, instances)| (class.clone(), instances.len()))
+                        .unwrap_or_default();
+                    let free = held.get(&resource).map_or(0, Vec::len);
+                    *result = Err(DeviceShortage {
+                        resource,
+                        wanted,
+                        free,
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Release the device instances of every `(node, service)` not in
+    /// `live`. Returns how many services gave instances up.
+    pub async fn release_devices_except(
+        &self,
+        live: &std::collections::HashSet<(String, String)>,
+    ) -> Result<usize, RaftError> {
+        let mut turn = self.turn().await;
+        let stale: Vec<(String, String)> = turn
+            .read()
+            .await
+            .device_assignments
+            .iter()
+            .flat_map(|(node, on_node)| on_node.keys().map(move |s| (node.clone(), s.clone())))
+            .filter(|key| !live.contains(key))
+            .collect();
+        for (node, service) in &stale {
+            turn.commit(Command::ReleaseDevices {
+                node: node.clone(),
+                service: service.clone(),
+            })
+            .await?;
+        }
+        Ok(stale.len())
+    }
+
     /// Nodes holding a mesh address: every node that has joined the mesh.
     pub async fn mesh_nodes(&self) -> Vec<String> {
         self.inner.read().await.mesh_ips.keys().cloned().collect()
@@ -1880,6 +2169,125 @@ mod tests {
         let restored = FleetStateMachine::new();
         restored.restore(&sm.snapshot().await).await.unwrap();
         assert_eq!(restored.mesh_ip("b").await, Some(b));
+    }
+
+    fn gpu_wants(
+        services: &[(&str, usize)],
+        declared: &[&str],
+    ) -> BTreeMap<String, BTreeMap<String, DeviceRequest>> {
+        services
+            .iter()
+            .map(|(service, count)| {
+                let request = DeviceRequest {
+                    count: *count,
+                    declared: declared.iter().map(|d| d.to_string()).collect(),
+                };
+                (service.to_string(), [("gpu".to_string(), request)].into())
+            })
+            .collect()
+    }
+
+    fn held(instances: &[&str]) -> DeviceHoldings {
+        [(
+            "gpu".to_string(),
+            instances.iter().map(|i| i.to_string()).collect(),
+        )]
+        .into()
+    }
+
+    #[tokio::test]
+    async fn device_instances_are_exclusive_stable_and_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = || Arc::new(RaftStorage::new(dir.path(), &[7u8; 32]));
+        let first = storage();
+        first.initialize().await.unwrap();
+        let sm = FleetStateMachine::with_log(first);
+        let gpus = ["/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia2"];
+
+        let got = sm
+            .assign_node_devices("n1", &gpu_wants(&[("b", 1), ("a", 1), ("web", 0)], &gpus))
+            .await
+            .unwrap();
+        assert_eq!(got["a"], Ok(held(&["/dev/nvidia0"])));
+        assert_eq!(got["b"], Ok(held(&["/dev/nvidia1"])));
+        assert_eq!(got["web"], Ok(DeviceHoldings::new()));
+
+        // A third service gets what is left; asking for more than that
+        // gets nothing, and the others keep theirs.
+        let got = sm
+            .assign_node_devices("n1", &gpu_wants(&[("c", 2)], &gpus))
+            .await
+            .unwrap();
+        assert_eq!(
+            got["c"],
+            Err(DeviceShortage {
+                resource: "gpu".into(),
+                wanted: 2,
+                free: 1
+            })
+        );
+        assert!(sm.device_holdings("n1", "c").await.is_empty());
+        assert_eq!(sm.device_holdings("n1", "b").await, held(&["/dev/nvidia1"]));
+
+        // Holdings survive a restart and are kept by a reassignment, even
+        // when the services come in another order.
+        let restarted = FleetStateMachine::with_log(storage());
+        restarted.load().await.unwrap();
+        let got = restarted
+            .assign_node_devices("n1", &gpu_wants(&[("c", 1), ("a", 1), ("b", 1)], &gpus))
+            .await
+            .unwrap();
+        assert_eq!(got["a"], Ok(held(&["/dev/nvidia0"])));
+        assert_eq!(got["b"], Ok(held(&["/dev/nvidia1"])));
+        assert_eq!(got["c"], Ok(held(&["/dev/nvidia2"])));
+
+        // A service shrinking frees instances in the same pass a service
+        // growing takes them.
+        let got = restarted
+            .assign_node_devices("n1", &gpu_wants(&[("a", 2), ("b", 0), ("c", 1)], &gpus))
+            .await
+            .unwrap();
+        assert_eq!(got["a"], Ok(held(&["/dev/nvidia0", "/dev/nvidia1"])));
+        assert!(restarted.device_holdings("n1", "b").await.is_empty());
+        assert_eq!(got["c"], Ok(held(&["/dev/nvidia2"])));
+
+        // An instance no longer declared is given up for one that is.
+        let got = restarted
+            .assign_node_devices(
+                "n1",
+                &gpu_wants(
+                    &[("c", 1)],
+                    &["/dev/nvidia0", "/dev/nvidia1", "/dev/nvidia3"],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got["c"], Ok(held(&["/dev/nvidia3"])));
+
+        // Services no node runs any more give theirs up (a and c on n1).
+        restarted
+            .assign_node_devices("n2", &gpu_wants(&[("a", 1)], &gpus))
+            .await
+            .unwrap();
+        let live = [("n2".to_string(), "a".to_string())].into();
+        assert_eq!(restarted.release_devices_except(&live).await.unwrap(), 2);
+        let all = restarted.all_device_holdings().await;
+        assert_eq!(all.keys().collect::<Vec<_>>(), ["n2"]);
+
+        // A replayed or racing assignment never takes a held instance.
+        restarted
+            .apply_next(Command::AssignDevices {
+                node: "n2".into(),
+                service: "b".into(),
+                resource: "gpu".into(),
+                instances: vec!["/dev/nvidia0".into(), "/dev/nvidia1".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted.device_holdings("n2", "b").await,
+            held(&["/dev/nvidia1"])
+        );
     }
 
     #[tokio::test]

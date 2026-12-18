@@ -447,6 +447,11 @@ async fn rest_services(
                     "node_id": i.node_id,
                     "state": i.state,
                     "health": i.health,
+                    "devices": i.devices.iter().map(|d| serde_json::json!({
+                        "resource": d.resource,
+                        "instances": d.instances,
+                        "shared": d.shared,
+                    })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
             })
         })

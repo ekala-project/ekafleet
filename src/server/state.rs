@@ -585,6 +585,8 @@ impl FleetState {
             available_resources: NodeResources,
             heartbeat_elapsed_secs: u64,
             services: Vec<(String, String, String, ServiceState, HealthStatus)>,
+            /// Device instances each service was assigned on the node.
+            devices: HashMap<String, Vec<crate::proto::DeviceAssignment>>,
         }
 
         let snapshots: Vec<NodeSnapshot> = {
@@ -612,6 +614,18 @@ impl FleetState {
                             )
                         })
                         .collect(),
+                    devices: state
+                        .assigned
+                        .get(id.as_str())
+                        .map(|desired| {
+                            desired
+                                .services
+                                .iter()
+                                .filter(|spec| !spec.devices.is_empty())
+                                .map(|spec| (spec.name.clone(), spec.devices.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
                 .collect()
         };
@@ -650,6 +664,7 @@ impl FleetState {
                     node_id: snap.node_id.clone(),
                     state: *state as i32,
                     health: *health as i32,
+                    devices: snap.devices.get(svc_name).cloned().unwrap_or_default(),
                 });
             }
         }

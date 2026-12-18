@@ -592,11 +592,29 @@ pub async fn cmd_status(server: String, output: &OutputFormat) -> anyhow::Result
                 "pool": n.pool,
                 "last_heartbeat": n.last_heartbeat,
             })).collect::<Vec<_>>(),
-            "services": status.services.iter().map(|s| serde_json::json!({
-                "name": s.name,
-                "healthy_count": s.healthy_count,
-                "instances": s.instances.len(),
-            })).collect::<Vec<_>>(),
+            "services": status.services.iter().map(|s| {
+                let mut service = serde_json::json!({
+                    "name": s.name,
+                    "healthy_count": s.healthy_count,
+                    "instances": s.instances.len(),
+                });
+                let devices: Vec<_> = s
+                    .instances
+                    .iter()
+                    .filter(|i| !i.devices.is_empty())
+                    .map(|i| serde_json::json!({
+                        "node_id": i.node_id,
+                        "devices": i.devices.iter().map(|d| serde_json::json!({
+                            "resource": d.resource,
+                            "instances": d.instances,
+                        })).collect::<Vec<_>>(),
+                    }))
+                    .collect();
+                if !devices.is_empty() {
+                    service["devices"] = serde_json::Value::Array(devices);
+                }
+                service
+            }).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
         return Ok(());
@@ -649,8 +667,25 @@ pub async fn cmd_status(server: String, output: &OutputFormat) -> anyhow::Result
             svc.instances.len(),
             svc.instances.len()
         );
+        for inst in svc.instances.iter().filter(|i| !i.devices.is_empty()) {
+            println!(
+                "    devices on {}: {}",
+                inst.node_id,
+                device_summary(&inst.devices)
+            );
+        }
     }
     Ok(())
+}
+
+/// `gpu=/dev/nvidia0,/dev/nvidia1 fpga=/dev/fpga0`: the device instances
+/// a service holds on a node, by class.
+fn device_summary(devices: &[ekafleet::proto::DeviceAssignment]) -> String {
+    devices
+        .iter()
+        .map(|d| format!("{}={}", d.resource, d.instances.join(",")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub async fn cmd_drift(server: String) -> anyhow::Result<()> {
@@ -821,6 +856,9 @@ pub async fn cmd_services(server: String) -> anyhow::Result<()> {
                     "  {} on {} — {:?} / {:?}",
                     inst.instance_id, inst.node_id, state, health
                 );
+                if !inst.devices.is_empty() {
+                    println!("    devices: {}", device_summary(&inst.devices));
+                }
             }
         }
     }

@@ -768,6 +768,36 @@ message ServiceSpec {
 
   // A Prometheus endpoint the agent scrapes on the service's loopback.
   MetricsEndpoint metrics = 21;
+
+  // Device instances the server assigned to this service on this node,
+  // per device class. The unit may open these (and the class's shared
+  // nodes) and no other device the node declares.
+  repeated DeviceAssignment devices = 110;
+
+  // Processes run beside the main one, each as its own unit bound to it.
+  repeated SidecarSpec sidecars = 111;
+
+  // Every device node the machine declares that this service was not
+  // given: hidden from a native service's mount namespace.
+  repeated string withheld_devices = 112;
+}
+
+// The instances of one device class held by a service on a node.
+message DeviceAssignment {
+  // The extended resource name, e.g. "gpu".
+  string resource = 1;
+  // Exclusively held device nodes, e.g. "/dev/nvidia1".
+  repeated string instances = 2;
+  // Device nodes every holder of the class needs, e.g. "/dev/nvidiactl".
+  repeated string shared = 3;
+}
+
+// A sidecar: `ekafleet-<service>@<name>.service`.
+message SidecarSpec {
+  string name = 1;
+  string command = 2;
+  // On top of the service's environment.
+  map<string, string> environment = 3;
 }
 
 message MetricsEndpoint {
@@ -1167,6 +1197,8 @@ message InstanceStatus {
   string node_id = 2;
   ServiceState state = 3;
   HealthStatus health = 4;
+  // Device instances the service holds on this node.
+  repeated DeviceAssignment devices = 110;
 }
 
 // --- Rollback ---
