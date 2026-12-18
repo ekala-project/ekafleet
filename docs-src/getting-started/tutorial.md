@@ -360,10 +360,13 @@ ekafleet upgrade /nix/store/new-ekafleet
 
 ## 15. Batch Jobs
 
-Dispatch a parameterized batch job:
+Dispatch a parameterized batch job, wait for it to finish, and look at its
+runs:
 
 ```bash
-ekafleet dispatch etl-job db=production table=users limit=1000
+ekafleet job dispatch etl-job db=production table=users limit=1000 --follow
+ekafleet job list --service etl-job
+ekafleet job status <dispatch-id>
 ```
 
 ## Next Steps

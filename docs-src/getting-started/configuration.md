@@ -229,16 +229,21 @@ services.nightly-backup = {
   command = "${pkgs.backup}/bin/run";
   scheduling = {
     type = "batch";
+    restartAttempts = 2;           # restarts of a failed run (default 3)
     periodic = {
       cron = "0 3 * * *";          # daily at 3 AM
-      timeZone = "UTC";
-      concurrencyPolicy = "forbid"; # allow | forbid | replace
+      timeZone = "Europe/Berlin";  # IANA zone (default "UTC")
+      prohibitOverlap = true;      # skip a tick while a run is unfinished (default)
       successfulJobsHistoryLimit = 3;
       failedJobsHistoryLimit = 1;
     };
   };
 };
 ```
+
+Without `periodic` or `parameterized`, a batch job runs once per version of
+its configuration: applying the same configuration again does not run it
+again. See [Batch Jobs](../operations/deployments.md#batch-jobs).
 
 ## Job Types
 
@@ -247,7 +252,7 @@ services.nightly-backup = {
 | `service` | Long-running, replicated across selected machines |
 | `stateful` | Sticky placement, migrates only when necessary |
 | `system` | Runs on every machine matching constraints |
-| `batch` | Run-to-completion, exits when done |
+| `batch` | Run-to-completion, once per configuration version, on a schedule, or when dispatched |
 | `sysbatch` | Runs once on every matching machine, then completes |
 
 ## Update Strategies

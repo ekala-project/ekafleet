@@ -81,7 +81,7 @@ curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/events
 curl -H "Authorization: Bearer $TOKEN" https://server:7402/v1/events?service=api-server&limit=20
 ```
 
-Event categories: `deployment`, `scheduling`, `health`, `scaling`, `node_join`, `node_leave`, `drain`, `secret_rotation`, `attestation`.
+Event categories: `deployment`, `scheduling`, `health`, `scaling`, `node_join`, `node_leave`, `drain`, `secret_rotation`, `attestation`, `job`.
 
 Each event includes a timestamp, severity level (info/warning/error), optional service and node context, and a human-readable message.
 
@@ -100,6 +100,7 @@ The server exposes JSON REST endpoints alongside the gRPC API:
 | `GET /v1/services` | Service placement listing with instance details |
 | `GET /v1/capacity` | Resource utilization with per-pool breakdown |
 | `GET /v1/events` | Queryable event timeline (`?service=...&limit=...`) |
+| `GET /v1/jobs` | Batch job runs, newest first (`?service=...&state=...`) |
 | `GET /v1/deployments` | All deployment history |
 | `GET /v1/deployments/:service` | Per-service deployment history |
 | `GET /v1/query` | Metric query (`?metric=...&service=...` or `?metric=...&node=...`) |

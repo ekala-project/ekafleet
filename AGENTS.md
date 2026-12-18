@@ -99,6 +99,7 @@ src/
 │   ├── dns.rs           # Builds per-node DNS records (services, nodes, external, federation)
 │   ├── external.rs      # Health checks for `externalServices`
 │   ├── ingress.rs       # Per-node ingress routes + serving backends → IngressUpdate
+│   ├── jobs.rs          # Batch job runs: once per version, cron ticks, dispatch; placement + reports
 │   ├── dynamic.rs       # Lease manager: issue/renew/drop dynamic DB users; lease RPCs
 │   ├── rebalance.rs     # Stateful drift: `ekafleet rebalance` move plan/apply + settle
 │   ├── moves.rs         # Volume moves: destination pre-flight, revert on unhealthy, discard left-over copies
@@ -135,7 +136,8 @@ src/
 ├── agent/
 │   ├── mod.rs           # Agent main loop, gRPC client, bidirectional stream
 │   ├── handlers.rs      # Server message dispatch (DesiredState, Deploy, Secret, etc.)
-│   ├── supervisor.rs    # systemd unit management, cgroup enforcement, GC roots
+│   ├── supervisor.rs    # systemd unit management, cgroup enforcement, GC roots, oneshot job units
+│   ├── jobs.rs          # Watches job run units, reports outcomes (JobRunReport)
 │   ├── health.rs        # Liveness/readiness/startup probes (HTTP, TCP, exec)
 │   ├── activation.rs    # NixOS system closure activation, generation pruning
 │   ├── types.rs         # Agent-side state types (LocalState, NodeIdentity)
@@ -224,6 +226,7 @@ src/
 ├── raft/
 │   ├── mod.rs           # Raft module
 │   ├── consensus.rs     # openraft consensus over the encrypted storage
+│   ├── jobs.rs          # Job run records: states, apply groups, retention bound
 │   ├── state.rs         # FleetStateMachine (deployments, secrets, DNS, KV, cloud instances, namespace IPs)
 │   └── storage.rs       # Encrypted log + snapshot persistence (AES-256-GCM)
 └── spiffe/
@@ -270,7 +273,7 @@ tests/
 - RBAC: every handler calls `require_permission()` — see `Permission` enum in `rbac.rs`
 - Proto module carries `#![allow(clippy::result_large_err)]` in `lib.rs`
 - `ServerMessage` has 26 variants: 13 fire-and-forget + 13 correlated commands
-- `AgentMessage` has 10 variants: 9 reports/requests + `AgentCommandResponse` (with nested result oneof)
+- `AgentMessage` has 11 variants: 10 reports/requests + `AgentCommandResponse` (with nested result oneof)
 - Request-response pattern: server sends command with `correlation_id`, agent returns
   `AgentCommandResponse` with the same ID. Correlation managed by `FleetState::send_command()`
 
@@ -284,7 +287,7 @@ tests/
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, jobs)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths
@@ -318,7 +321,7 @@ Do not commit with attribution lines (no `Co-Authored-By`).
   Do not remove these unless you've verified all items in the module are used.
 - **CLI commands**: `server`, `agent`, `dev`, `plan`, `apply`, `status`, `drift`,
   `rollback`, `flake-watch show/stop/check`, `capacity`, `services`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
-  `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
+  `restore`, `upgrade`, `dispatch`, `job dispatch/list/status`, `exec`, `inspect`, `events`, `top`, `node`,
   `acl token create/list/revoke`, `secret set/list/delete/versions/rollback/leases/revoke`,
   `transit key create/rotate/list/delete`, `transit encrypt/decrypt`, `generation list/switch/diff`,
   `system gc/reboot/rebuild`, `context show/list/set/use/delete`, `token create`, `completions` — all functional.

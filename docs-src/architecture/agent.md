@@ -7,6 +7,7 @@ Start with `ekafleet agent --join <server>:7400 --node-name <NAME> --join-token-
 - **Node identity** — Bootstraps via SPIFFE node attestation; maintains a node SVID for mTLS
 - **System activation** — Activates EkaOS/NixOS system closures (full OS deployment)
 - **Service supervision** — Generates and manages systemd unit files with lifecycle hooks (pre-stop, post-start, configurable stop signal, grace period), `SPIFFE_ENDPOINT_SOCKET`, and `EKAFLEET_SERVICE` env vars
+- **Batch jobs** — Runs each job run in its desired state as a oneshot unit (restarted up to `restartAttempts` times), starts it once per run id even across agent restarts, and reports how it ended (`JobRunReport`)
 - **Health checking** — Separate liveness (restart?), readiness (route traffic?), and startup (initializing?) probes; reports to server
 - **SPIFFE identity** — Generates ECDSA P-256 keypairs, sends PKCS#10 CSRs, installs X.509-SVIDs (private keys never leave the agent)
 - **SPIFFE Workload API** — Serves SVIDs and trust bundles over Unix socket at `/run/ekafleet/workload-api.sock`
@@ -38,6 +39,7 @@ Start with `ekafleet agent --join <server>:7400 --node-name <NAME> --join-token-
 | Heartbeat | 5 seconds | Report liveness + available resources (CPU/mem/disk) |
 | Status report | 10 seconds | Report running services |
 | Health report | 10 seconds | Report service health check results |
+| Job runs | 2 seconds (resent every 30) | Report job runs that started, restarted or finished |
 | SVID renewal | 60 seconds | Re-request certificates nearing expiry (generates fresh CSR + keypair) |
 | Workload API | Continuous | Serve SVIDs and bundles to workloads via Unix socket |
 

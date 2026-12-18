@@ -38,6 +38,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
+| P2.11 Batch job lifecycle | Done | Raft job runs: once per version, leader-evaluated cron, validated dispatch with payload |
 | P3 polish | Done | See list |
 
 ---
@@ -369,6 +370,36 @@ server (`spawn_intermediate_renewal`, `src/ca/persist.rs`). Its key is sealed at
 
 Follow-ups:
 - There is no revocation (CRL/OCSP).
+
+### ~~P2.11 Batch jobs ran as long-running services~~ (Done)
+
+Batch and sysbatch services used to be placed and supervised like services:
+restarted when they exited, unhealthy once finished, and holding their
+resources. `periodic` was parsed but never evaluated, and dispatch returned an
+instance id without running anything.
+
+Each execution is now a job run in Raft (`src/raft/jobs.rs`). The leader's
+`JobDriver` (`src/server/jobs.rs`) creates runs once per version of a job's
+configuration and closure (apply groups), at each cron tick
+(`prohibitOverlap`, no catch-up after a failover), and on dispatch (parameters
+validated against the declaration, payload at most 16 KiB). It places them
+through `scheduler::schedule_around`, one run of a job per node, and sends them
+in the node's desired state. The agent runs a run as a oneshot unit with
+`Restart=on-failure` capped by `StartLimitBurst` (`restartAttempts + 1`),
+starts it once per run id, adopts it across agent restarts, and reports
+through `JobRunReport` (`src/agent/jobs.rs`). Finished runs leave the desired
+state. Runs are exposed through `ListJobRuns`/`GetJobRuns`, `GET /v1/jobs`,
+`ekafleet job dispatch/list/status`, `status`/`services`, and `job.*` events.
+
+Tests: `src/server/jobs/tests.rs`, `src/raft/jobs.rs`, the supervisor and
+agent unit tests, `batch_jobs_run_once_per_version_and_dispatches_are_checked`
+(`tests/workflow_apply.rs`), and the `jobs` VM test.
+
+**Remaining**: the service scheduler does not count running job runs, so a
+service can be placed into capacity a run is using (runs are placed around
+services, not the other way round). A run interrupted by a reboot or a lost
+node fails and is not retried. `RestartConfig` (`scheduling.restart`) is
+still not wired for services.
 
 ---
 

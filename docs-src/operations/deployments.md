@@ -205,6 +205,9 @@ Event types:
 | `deploy.started`, `deploy.succeeded`, `deploy.failed`, `deploy.rolled_back` | Per-service deployments |
 | `drain.started`, `drain.completed` | A node is drained, and later has no instances left |
 | `node.connected`, `node.left` | Agents connect, or are evicted after missing heartbeats |
+| `job.created`, `job.dispatched`, `job.started` | Batch job runs are created (apply, periodic tick), dispatched, or start on their node |
+| `job.succeeded`, `job.failed`, `job.cancelled` | A run ends; `cancelled` when its job changed or was removed first |
+| `job.skipped` | A periodic tick is skipped (`prohibitOverlap`, or no eligible node) |
 
 Each body is the event (`id`, `type`, `timestamp`, `fleet`, `level`,
 `category`, `service`, `node`, `message`). Headers include
@@ -255,15 +258,73 @@ the change unless `failPolicy = "ignore"`. Plan sends the same review with
 `"dryRun": true`. Rollbacks restore an already-admitted revision and are
 not reviewed again.
 
-## Dispatch Jobs
+## Batch Jobs
 
-Parameterized batch jobs can be triggered with arguments:
+Services with `scheduling.type = "batch"` or `"sysbatch"` run to completion.
+Each execution is a **run**, recorded in Raft with its trigger, node, state,
+attempts and exit status:
+
+- A plain batch job gets `replicas` runs for each version of its
+  configuration and closure. Applying the same configuration again runs
+  nothing; a new version cancels the old version's unfinished runs and runs
+  again.
+- A sysbatch job runs once on every eligible node, including nodes that
+  join or become eligible later.
+- A periodic job (`periodic.cron`) runs at each tick, evaluated on the Raft
+  leader in `periodic.timeZone`. Each tick's runs are placed by the
+  scheduler. Ticks missed during a failover are not caught up, and with
+  `prohibitOverlap` (the default) a tick is skipped while an earlier run is
+  unfinished.
+- A parameterized job runs only when dispatched (below).
+
+The agent runs each run as a systemd oneshot unit, `ekafleet-<job>.service`.
+A failed run is restarted up to `restartAttempts` times (default 3), five
+seconds apart, then recorded as failed. A run starts once: an agent restart
+adopts the running unit rather than starting it again. Once a run ends it
+leaves the node's desired state, which removes its unit and releases its
+resources; finished runs never count as unhealthy and are not rescheduled.
+Runs on a node that stays disconnected for five minutes fail, and so does a
+run interrupted by a reboot; neither is retried.
 
 ```bash
-ekafleet dispatch backup db=production table=users limit=1000
+ekafleet job list --service migrate   # Runs, newest first
+ekafleet job status <run-or-dispatch-id>
+ekafleet events --category job        # Run events (also sent to webhooks)
 ```
 
-Parameters are injected as `DISPATCH_<KEY>` environment variables (e.g., `DISPATCH_DB=production`). Only `batch` and `sysbatch` job types support dispatch.
+`ekafleet status` shows each job's latest run, `ekafleet services` the
+unfinished ones, and `ekafleet plan` the batch jobs an apply would run. Runs
+are also listed by `GET /v1/jobs` (filter with `?service=` and `?state=`).
+
+Finished runs are kept per job: 10 apply runs of earlier versions, the last
+20 dispatches, and the `successfulJobsHistoryLimit` / `failedJobsHistoryLimit`
+latest periodic runs. At most 2000 runs are kept in all.
+
+## Dispatch Jobs
+
+A parameterized job is a template: it runs only when dispatched, once per
+dispatch (one run on every eligible node for a sysbatch job).
+
+```bash
+ekafleet job dispatch backup db=production table=users limit=1000
+ekafleet job dispatch backup db=production table=users \
+  --payload-file ./filter.json --follow
+ekafleet dispatch backup db=production table=users   # shorthand
+```
+
+Parameters are checked against the declaration: every required parameter
+must be given, and no undeclared one. Values are at most 4 KiB with no
+control characters. The run gets them as `DISPATCH_<KEY>` environment
+variables (e.g., `DISPATCH_DB=production`), along with
+`DISPATCH_INSTANCE_ID` (the dispatch's id) and `DISPATCH_PARENT_JOB` (the
+job's name). With `--payload-file` (at most 16 KiB), the payload is
+readable by the run at the path in `DISPATCH_PAYLOAD`
+(`/run/dispatch/payload`). The payload is never returned by the API and is
+dropped once the run finishes. `--follow` waits for the dispatch's runs to
+finish and exits non-zero unless every run succeeded.
+
+Dispatching needs the `Deploy` permission in the job's namespace and is
+recorded in the audit log.
 
 Configure parameterized jobs in the fleet config:
 
@@ -271,6 +332,7 @@ Configure parameterized jobs in the fleet config:
 services.backup = {
   scheduling = {
     type = "batch";
+    restartAttempts = 0;
     parameterized = {
       requiredParams = [ "db" "table" ];
       optionalParams = [ "limit" ];
