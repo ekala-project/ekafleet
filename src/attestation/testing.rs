@@ -2,8 +2,8 @@
 //! the providers' real formats, signed by keys the test makes.
 //!
 //! Shared with the integration tests, which include this file with
-//! `#[path]` inside a module that re-exports `ekafleet::attestation::der`
-//! as `crate::attestation::der`.
+//! `#[path]` next to a module re-exporting `ekafleet::attestation::der` as
+//! `crate::attestation::der`.
 
 #![allow(dead_code)]
 
