@@ -31,6 +31,7 @@ pub mod mesh;
 pub mod moves;
 pub mod netpolicy;
 pub mod nix;
+pub mod oidc;
 pub mod policy;
 pub mod raft_rpc;
 pub mod rbac;
@@ -99,6 +100,9 @@ pub struct ServerConfig {
     /// Shared secret GitHub and GitLab push webhooks prove themselves with
     /// to `POST /v1/flake-watch/check`; `None` accepts only bearer tokens.
     pub flake_webhook_secret_file: Option<PathBuf>,
+    /// Single sign-on: `ekafleet login` trades an ID token from this
+    /// identity provider for a short-lived ACL token. `None` disables it.
+    pub oidc: Option<crate::oidc::OidcSettings>,
 }
 
 /// The in-process agent of `ekafleet server --embedded-agent` and
@@ -501,6 +505,18 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         })?,
         None => flake_watch::WebhookSecret::default(),
     };
+    let oidc = match config.oidc {
+        Some(settings) => {
+            let oidc = Arc::new(
+                oidc::OidcAuthenticator::new(settings, token_store.clone(), audit_log.clone())
+                    .map_err(|e| anyhow::anyhow!("OIDC: {e}"))?,
+            );
+            let warm = oidc.clone();
+            tokio::spawn(async move { warm.prefetch().await });
+            Some(oidc)
+        }
+        None => None,
+    };
     let mut grpc_config = api::GrpcServerConfig {
         addr: grpc_addr,
         tls,
@@ -525,6 +541,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         leader_tasks: Box::new(|_| {}),
         flake_watcher: flake_watcher.clone(),
         revocation_writer: revocation_writer.clone(),
+        oidc: oidc.clone(),
     };
 
     let grpc_shutdown = shutdown.clone();
@@ -652,6 +669,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
                 tokens: rbac::TokenStore::new(),
                 audit: audit::AuditLog::new(),
             },
+            oidc,
             http_shutdown,
         ) => {
             result?;

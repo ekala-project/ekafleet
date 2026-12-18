@@ -74,6 +74,8 @@ pub enum AuditAction {
     Access,
     /// A node's SVIDs revoked.
     NodeRevoke,
+    /// A single sign-on: an ID token traded for an ACL token, or refused.
+    OidcLogin,
 }
 
 impl std::str::FromStr for AuditAction {

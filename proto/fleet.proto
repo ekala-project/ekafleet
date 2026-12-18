@@ -6,8 +6,53 @@ package fleet;
 // token in the request is the credential. A new agent calls Attest once,
 // over TLS without a client certificate, to exchange its one-time join
 // token and a CSR for a node SVID; every later call uses mTLS.
+//
+// OidcConfig and OidcLogin are the single sign-on exchange: `ekafleet
+// login` asks how to reach the identity provider (and for a nonce), signs
+// in there, and trades the ID token for a short-lived ACL token. The ID
+// token is the credential. Both fail with FAILED_PRECONDITION when the
+// server has no identity provider configured.
 service FleetBootstrap {
   rpc Attest(NodeAttestationRequest) returns (NodeAttestationResult);
+  rpc OidcConfig(OidcConfigRequest) returns (OidcConfigResponse);
+  rpc OidcLogin(OidcLoginRequest) returns (OidcLoginResponse);
+}
+
+message OidcConfigRequest {
+  // Issue a single-use nonce for an authorization code login.
+  bool nonce = 1;
+}
+
+message OidcConfigResponse {
+  string issuer = 1;
+  // The public OAuth client `ekafleet login` signs in as.
+  string client_id = 2;
+  repeated string scopes = 3;
+  // Set when asked for: bind it into the ID token (valid 10 minutes).
+  string nonce = 4;
+}
+
+message OidcLoginRequest {
+  string id_token = 1;
+  // The nonce from OidcConfig the ID token carries; empty for a device
+  // login, whose token must then carry none.
+  string nonce = 2;
+}
+
+message OidcLoginResponse {
+  // The ACL token; shown once.
+  string token = 1;
+  string role = 2;
+  // Empty for a fleet-wide token.
+  string namespace = 3;
+  // Unix seconds.
+  uint64 expires_at = 4;
+  string subject = 5;
+  string issuer = 6;
+  // The token's ID, for `acl token revoke --id`.
+  string token_id = 7;
+  // Who the identity provider says signed in (email, username or subject).
+  string name = 8;
 }
 
 // Raft consensus between control-plane servers. Only callers presenting a

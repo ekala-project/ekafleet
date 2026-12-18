@@ -2578,6 +2578,8 @@ pub struct GrpcServerConfig {
     pub flake_watcher: super::flake_watch::FlakeWatcher,
     /// Records this server's CRLs (and its own agent's SVID) through Raft.
     pub revocation_writer: super::revocation::RevocationWriter,
+    /// Single sign-on through an identity provider, when configured.
+    pub oidc: Option<Arc<super::oidc::OidcAuthenticator>>,
 }
 
 /// Start the gRPC server with TLS and RBAC-based authentication.
@@ -2611,6 +2613,7 @@ pub async fn serve_grpc(
         leader_tasks,
         flake_watcher,
         revocation_writer,
+        oidc,
     } = config;
 
     tracing::info!(%addr, domain = %domain, "gRPC server listening (TLS + RBAC + SPIFFE)");
@@ -2903,7 +2906,8 @@ pub async fn serve_grpc(
         trust_bundle_pem,
         service.audit_log.clone(),
     )
-    .with_ledger(ledger);
+    .with_ledger(ledger)
+    .with_oidc(oidc);
 
     let raft_service = super::raft_rpc::RaftService::new(service.raft_state.clone(), &domain)
         .with_fleet_key(service.fleet_key.clone(), &service.data_dir)

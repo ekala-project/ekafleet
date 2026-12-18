@@ -4,6 +4,90 @@ mod commands;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// `ekafleet server`'s single sign-on settings.
+#[derive(clap::Args)]
+#[command(next_help_heading = "Single sign-on (OIDC)")]
+struct OidcArgs {
+    /// OpenID Connect issuer URL, exactly as its ID tokens name it. Enables
+    /// `ekafleet login`.
+    #[arg(long, env = "EKAFLEET_OIDC_ISSUER", requires = "oidc_client_id")]
+    oidc_issuer: Option<String>,
+
+    /// OAuth client ID `ekafleet login` signs in as: a public client
+    /// allowed the device flow and/or the authorization code flow with PKCE
+    /// and a `http://127.0.0.1` redirect
+    #[arg(long, env = "EKAFLEET_OIDC_CLIENT_ID", requires = "oidc_issuer")]
+    oidc_client_id: Option<String>,
+
+    /// An audience ID tokens may be for (repeatable, or comma-separated in
+    /// the environment) [default: the client ID]
+    #[arg(
+        long,
+        env = "EKAFLEET_OIDC_AUDIENCES",
+        value_delimiter = ',',
+        requires = "oidc_issuer"
+    )]
+    oidc_audience: Vec<String>,
+
+    /// A scope `ekafleet login` asks for (repeatable, or comma-separated in
+    /// the environment); `openid` is always asked for [default: openid,
+    /// profile, email]
+    #[arg(
+        long,
+        env = "EKAFLEET_OIDC_SCOPES",
+        value_delimiter = ',',
+        requires = "oidc_issuer"
+    )]
+    oidc_scope: Vec<String>,
+
+    /// Lifetime of the ACL token a login mints (e.g. 30m, 8h, 1d; at most 7d)
+    #[arg(long, env = "EKAFLEET_OIDC_TOKEN_TTL", default_value = "8h")]
+    oidc_token_ttl: String,
+
+    /// Map a claim to a role, `CLAIM=VALUE:ROLE[@NAMESPACE]` (repeatable,
+    /// or `;`-separated in the environment). The first that matches decides;
+    /// a login none matches is refused. ROLE is admin, operator or viewer.
+    #[arg(
+        long,
+        env = "EKAFLEET_OIDC_ROLE_MAPPINGS",
+        value_delimiter = ';',
+        requires = "oidc_issuer"
+    )]
+    oidc_role_mapping: Vec<ekafleet::oidc::RoleMapping>,
+
+    /// PEM file of CA certificates to trust for the identity provider,
+    /// besides the system roots
+    #[arg(long, env = "EKAFLEET_OIDC_CA_CERT", requires = "oidc_issuer")]
+    oidc_ca_cert: Option<PathBuf>,
+}
+
+impl OidcArgs {
+    /// The settings, if an issuer is configured.
+    fn settings(self) -> anyhow::Result<Option<ekafleet::oidc::OidcSettings>> {
+        let Some(issuer) = self.oidc_issuer else {
+            return Ok(None);
+        };
+        let ca_pem = match &self.oidc_ca_cert {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("cannot read --oidc-ca-cert {}: {e}", path.display())
+            })?),
+            None => None,
+        };
+        let settings = ekafleet::oidc::OidcSettings {
+            issuer,
+            client_id: self.oidc_client_id.unwrap_or_default(),
+            audiences: self.oidc_audience,
+            scopes: self.oidc_scope,
+            token_ttl: commands::parse_duration(&self.oidc_token_ttl)
+                .map_err(|e| anyhow::anyhow!("--oidc-token-ttl: {e}"))?,
+            role_mappings: self.oidc_role_mapping,
+            ca_pem,
+        }
+        .validated()?;
+        Ok(Some(settings))
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "ekafleet",
@@ -248,6 +332,9 @@ enum Command {
         /// Run no DNS listeners
         #[arg(long, env = "EKAFLEET_NO_DNS")]
         no_dns: bool,
+
+        #[command(flatten)]
+        oidc: Box<OidcArgs>,
     },
 
     /// Start in agent mode (data plane)
@@ -1304,6 +1391,7 @@ async fn main() -> anyhow::Result<()> {
             dns_listen,
             dns_upstream,
             no_dns,
+            oidc,
         } => {
             let agent = if embedded_agent {
                 Some(ekafleet::server::EmbeddedAgentConfig {
@@ -1341,6 +1429,7 @@ async fn main() -> anyhow::Result<()> {
                     http_tls_key,
                 )?,
                 flake_webhook_secret_file,
+                oidc: oidc.settings()?,
             })
             .await?
         }

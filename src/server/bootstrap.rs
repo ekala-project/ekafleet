@@ -12,12 +12,16 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
 use super::audit::{AuditAction, AuditLog, AuditOutcome};
+use super::oidc::OidcAuthenticator;
 use crate::attestation::join_token::{self, JoinTokenStore};
 use crate::ca::issuer::{SvidLedger, sign_recorded};
 use crate::ca::root::CaError;
 use crate::ca::{CaSigner, SvidSubject};
 use crate::proto::fleet_bootstrap_server::FleetBootstrap;
-use crate::proto::{NodeAttestationRequest, NodeAttestationResult};
+use crate::proto::{
+    NodeAttestationRequest, NodeAttestationResult, OidcConfigRequest, OidcConfigResponse,
+    OidcLoginRequest, OidcLoginResponse,
+};
 
 /// Upper bound on an accepted CSR (a P-256 CSR is a few hundred bytes).
 const MAX_CSR_LEN: usize = 8 * 1024;
@@ -30,6 +34,8 @@ pub struct FleetBootstrapService {
     audit_log: AuditLog,
     /// Where issued node SVIDs are recorded (and revoked nodes re-join).
     ledger: Option<Arc<dyn SvidLedger>>,
+    /// Single sign-on, when an identity provider is configured.
+    oidc: Option<Arc<OidcAuthenticator>>,
 }
 
 impl FleetBootstrapService {
@@ -47,7 +53,21 @@ impl FleetBootstrapService {
             trust_bundle_pem,
             audit_log,
             ledger: None,
+            oidc: None,
         }
+    }
+
+    /// Serve OIDC logins through `oidc` (none when `None`).
+    pub fn with_oidc(mut self, oidc: Option<Arc<OidcAuthenticator>>) -> Self {
+        self.oidc = oidc;
+        self
+    }
+
+    #[allow(clippy::result_large_err)] // tonic::Status, as in every gRPC handler
+    fn oidc(&self) -> Result<&OidcAuthenticator, Status> {
+        self.oidc.as_deref().ok_or_else(|| {
+            Status::failed_precondition("single sign-on is not configured on this server")
+        })
     }
 
     /// Record every node SVID in `ledger` before handing it out. A revoked
@@ -170,5 +190,44 @@ impl FleetBootstrap for FleetBootstrapService {
                 }))
             }
         }
+    }
+
+    async fn oidc_config(
+        &self,
+        request: Request<OidcConfigRequest>,
+    ) -> Result<Response<OidcConfigResponse>, Status> {
+        let config = self
+            .oidc()?
+            .config(request.get_ref().nonce)
+            .map_err(|e| e.into_status())?;
+        Ok(Response::new(OidcConfigResponse {
+            issuer: config.issuer,
+            client_id: config.client_id,
+            scopes: config.scopes,
+            nonce: config.nonce.unwrap_or_default(),
+        }))
+    }
+
+    async fn oidc_login(
+        &self,
+        request: Request<OidcLoginRequest>,
+    ) -> Result<Response<OidcLoginResponse>, Status> {
+        let oidc = self.oidc()?;
+        let source = request.remote_addr().map(|a| a.ip());
+        let req = request.into_inner();
+        let grant = oidc
+            .login(&req.id_token, &req.nonce, source)
+            .await
+            .map_err(|e| e.into_status())?;
+        Ok(Response::new(OidcLoginResponse {
+            token: grant.token,
+            role: grant.role.name(),
+            namespace: grant.namespace.unwrap_or_default(),
+            expires_at: grant.expires_at,
+            subject: grant.subject,
+            issuer: grant.issuer,
+            token_id: grant.token_id,
+            name: grant.name,
+        }))
     }
 }

@@ -441,7 +441,82 @@ fn node_revoke_fails_without_server() {
         .failure();
 }
 
-// ─── ACL tokens ─────────────────────────────────────────────────────
+// ─── Single sign-on and ACL tokens ──────────────────────────────────
+
+#[test]
+fn server_help_shows_oidc_settings() {
+    ekafleet()
+        .args(["server", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Single sign-on (OIDC)")
+                .and(predicate::str::contains("--oidc-issuer"))
+                .and(predicate::str::contains("--oidc-role-mapping")),
+        );
+}
+
+#[test]
+fn server_oidc_issuer_needs_a_client_id() {
+    ekafleet()
+        .args([
+            "server",
+            "--token",
+            "t",
+            "--oidc-issuer",
+            "https://idp.example",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--oidc-client-id"));
+}
+
+#[test]
+fn server_refuses_bad_oidc_settings_before_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = |extra: &[&str]| {
+        let mut cmd = ekafleet();
+        cmd.args(["server", "--token", "t", "--data-dir"])
+            .arg(dir.path().join("data"))
+            .args(["--listen", "127.0.0.1:0", "--http-listen", "127.0.0.1:0"])
+            .args(["--oidc-client-id", "ekafleet"])
+            .args(extra)
+            .env_remove("EKAFLEET_OIDC_ROLE_MAPPINGS")
+            .timeout(std::time::Duration::from_secs(30));
+        cmd
+    };
+    server(&[
+        "--oidc-issuer",
+        "http://idp.example",
+        "--oidc-role-mapping",
+        "groups=ops:admin",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("https"));
+    server(&[
+        "--oidc-issuer",
+        "https://idp.example",
+        "--oidc-role-mapping",
+        "groups=ops:root",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("admin, operator or viewer"));
+    server(&[
+        "--oidc-issuer",
+        "https://idp.example",
+        "--oidc-role-mapping",
+        "groups=ops:admin",
+        "--oidc-token-ttl",
+        "30d",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("ttl").or(predicate::str::contains("TTL")));
+    // Nothing was started.
+    assert!(!dir.path().join("data/ca-cert.pem").exists());
+}
 
 #[test]
 fn acl_token_revoke_takes_a_token_or_an_id() {

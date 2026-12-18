@@ -224,6 +224,7 @@ pub async fn cmd_dev(
         // A local playground: plain HTTP on the dev token.
         http_tls: server::http_tls::HttpTls::Off,
         flake_webhook_secret_file: None,
+        oidc: None,
     };
 
     server::run(config).await?;
