@@ -1483,3 +1483,50 @@ fn affinities_take_in_and_not_in() {
         assert_eq!(nodes, expect, "affinity {op} {value}");
     }
 }
+
+#[test]
+fn jobs_are_placed_around_fixed_allocations_once_per_node() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("node-1", 1000, 1024, vec![]),
+        make_machine("node-2", 1000, 1024, vec![]),
+        make_machine("node-3", 1000, 1024, vec![]),
+    ]
+    .into();
+    let (name, mut batch) = make_service("etl", 600, 256, 3);
+    batch.scheduling.job_type = JobType::Batch;
+    let services: HashMap<String, ServiceConfig> = [(name, batch.clone())].into();
+    let fixed = |service: &str, machine: &str, cpu: u64| FixedAllocation {
+        service_name: service.into(),
+        machine_name: machine.into(),
+        requirements: ResourceRequirements {
+            cpu,
+            memory: 0,
+            disk: 0,
+            volume_disk: 0,
+            extended: HashMap::new(),
+        },
+    };
+    // node-1 is busy with a service, node-2 already runs the job.
+    let around = [fixed("web", "node-1", 800), fixed("etl", "node-2", 600)];
+    let plan = schedule_around(&services, &machines, &no_pools(), &HashMap::new(), &around);
+    let nodes: Vec<&str> = plan
+        .placements
+        .iter()
+        .map(|p| p.machine_name.as_str())
+        .collect();
+    assert_eq!(nodes, ["node-3"]);
+    assert_eq!(plan.blocked.len(), 2, "{:?}", plan.blocked);
+
+    // A sysbatch job lands on every node that can take it and does not
+    // run it yet.
+    let mut sysbatch = batch;
+    sysbatch.scheduling.job_type = JobType::Sysbatch;
+    let services: HashMap<String, ServiceConfig> = [("etl".to_string(), sysbatch)].into();
+    let plan = schedule_around(&services, &machines, &no_pools(), &HashMap::new(), &around);
+    let nodes: Vec<&str> = plan
+        .placements
+        .iter()
+        .map(|p| p.machine_name.as_str())
+        .collect();
+    assert_eq!(nodes, ["node-3"]);
+}
