@@ -463,7 +463,7 @@ enum Command {
         machine: String,
     },
 
-    /// Dispatch a parameterized batch job
+    /// Dispatch a parameterized batch job (shorthand for `job dispatch`)
     Dispatch {
         /// Service name (must be a parameterized batch job)
         service: String,
@@ -471,6 +471,12 @@ enum Command {
         /// Parameters as KEY=VALUE pairs
         #[arg(trailing_var_arg = true)]
         params: Vec<String>,
+    },
+
+    /// Batch and sysbatch job runs
+    Job {
+        #[command(subcommand)]
+        action: JobAction,
     },
 
     /// Validate fleet configuration without connecting to a server
@@ -689,6 +695,46 @@ enum ContextAction {
     Delete {
         /// The context's name
         name: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum JobAction {
+    /// Dispatch a parameterized job: one run for a batch job, one on every
+    /// eligible node for a sysbatch job
+    Dispatch {
+        /// The job (a parameterized batch or sysbatch service)
+        service: String,
+
+        /// Parameters as KEY=VALUE pairs (DISPATCH_<KEY> in the run)
+        params: Vec<String>,
+
+        /// File the run reads from $DISPATCH_PAYLOAD (at most 16 KiB)
+        #[arg(long)]
+        payload_file: Option<PathBuf>,
+
+        /// Wait until the runs finish; fail unless all succeeded
+        #[arg(long)]
+        follow: bool,
+    },
+    /// List job runs, newest first
+    List {
+        /// Only runs of this job
+        #[arg(long)]
+        service: Option<String>,
+
+        /// The most runs to list
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Show a job run, or every run of a dispatch
+    Status {
+        /// Run id, or dispatch id
+        id: String,
+
+        /// Wait until the runs finish; fail unless all succeeded
+        #[arg(long)]
+        follow: bool,
     },
 }
 
@@ -1424,8 +1470,33 @@ async fn main() -> anyhow::Result<()> {
         Command::Ssh { machine } => commands::cmd_ssh(machine, server).await?,
 
         Command::Dispatch { service, params } => {
-            commands::cmd_dispatch(service, params, server).await?
+            commands::cmd_job_dispatch(service, params, None, false, server, &cli.output).await?
         }
+
+        Command::Job { action } => match action {
+            JobAction::Dispatch {
+                service,
+                params,
+                payload_file,
+                follow,
+            } => {
+                commands::cmd_job_dispatch(
+                    service,
+                    params,
+                    payload_file,
+                    follow,
+                    server,
+                    &cli.output,
+                )
+                .await?
+            }
+            JobAction::List { service, limit } => {
+                commands::cmd_job_list(service, limit, server, &cli.output).await?
+            }
+            JobAction::Status { id, follow } => {
+                commands::cmd_job_status(id, follow, server, &cli.output).await?
+            }
+        },
 
         Command::Completions { shell } => commands::cmd_completions(shell),
 

@@ -654,3 +654,72 @@ fn token_create_checks_the_host_key_before_connecting() {
         .failure()
         .stderr(predicate::str::contains("only apply to --type agent"));
 }
+
+// ─── Job subcommand ─────────────────────────────────────────────────
+
+#[test]
+fn job_subcommands_exist() {
+    ekafleet()
+        .args(["job", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("dispatch")
+                .and(predicate::str::contains("list"))
+                .and(predicate::str::contains("status")),
+        );
+    ekafleet()
+        .args(["job", "dispatch", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("<SERVICE>")
+                .and(predicate::str::contains("--payload-file"))
+                .and(predicate::str::contains("--follow")),
+        );
+    ekafleet()
+        .args(["job", "status", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("<ID>").and(predicate::str::contains("--follow")));
+}
+
+#[test]
+fn job_dispatch_checks_its_parameters_before_connecting() {
+    for (args, problem) in [
+        (&["job", "dispatch", "etl", "table"][..], "is not KEY=VALUE"),
+        (&["job", "dispatch", "etl", "=x"], "has no name"),
+        (&["job", "dispatch", "etl", "a=1", "a=2"], "given twice"),
+        (&["dispatch", "etl", "table"], "is not KEY=VALUE"),
+        (
+            &[
+                "job",
+                "dispatch",
+                "etl",
+                "--payload-file",
+                "/nonexistent/payload",
+            ],
+            "cannot read /nonexistent/payload",
+        ),
+    ] {
+        ekafleet()
+            .args(args)
+            .args(["--server", "127.0.0.1:1"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(problem));
+    }
+}
+
+#[test]
+fn job_status_requires_an_id() {
+    ekafleet().args(["job", "status"]).assert().failure();
+}
+
+#[test]
+fn job_list_fails_without_server() {
+    ekafleet()
+        .args(["job", "list", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure();
+}
