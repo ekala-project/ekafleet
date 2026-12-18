@@ -1598,13 +1598,18 @@ pub async fn cmd_deployment_list(
         println!("No deployments found.");
     } else {
         println!(
-            "{:<36}  {:<20}  {:<12}  {:<10}  STARTED",
-            "DEPLOYMENT ID", "SERVICE", "STATUS", "STRATEGY"
+            "{:<36}  {:<20}  {:<18}  {:<10}  {:<8}  STARTED",
+            "DEPLOYMENT ID", "SERVICE", "STATUS", "STRATEGY", "UPDATED"
         );
         for d in &result.deployments {
             println!(
-                "{:<36}  {:<20}  {:<12}  {:<10}  {}",
-                d.deployment_id, d.service_name, d.status, d.strategy, d.started_at
+                "{:<36}  {:<20}  {:<18}  {:<10}  {:<8}  {}",
+                d.deployment_id,
+                d.service_name,
+                d.status,
+                d.strategy,
+                deployment_progress(d),
+                d.started_at
             );
         }
     }
@@ -1624,20 +1629,47 @@ pub async fn cmd_deployment_status(service: String, server: String) -> anyhow::R
     if result.deployments.is_empty() {
         println!("No deployments for service '{service}'.");
     } else {
-        println!("Deployment history for {service}:");
+        println!("Deployments of {service}, newest first:");
         for d in &result.deployments {
             let completed = if d.completed_at > 0 {
                 d.completed_at.to_string()
             } else {
                 "in progress".to_string()
             };
+            let strategy = if d.strategy.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", d.strategy)
+            };
             println!(
-                "  {} — {} ({}) — {} instances — started {} completed {}",
-                d.deployment_id, d.status, d.strategy, d.instance_count, d.started_at, completed
+                "  {} — {}{strategy} — {} — started {} completed {}",
+                d.deployment_id,
+                d.status,
+                deployment_progress(d),
+                d.started_at,
+                completed
             );
+            if !d.store_path.is_empty() {
+                println!("      version:  {}", d.store_path);
+            }
+            if !d.previous_store_path.is_empty() {
+                println!("      replaces: {}", d.previous_store_path);
+            }
+            if !d.message.is_empty() {
+                println!("      reason:   {}", d.message);
+            }
         }
     }
     Ok(())
+}
+
+/// How far a deployment got: nodes updated of the replicas it updates.
+fn deployment_progress(d: &ekafleet::proto::DeploymentRecord) -> String {
+    match (d.status.as_str(), d.instance_count) {
+        ("superseded", _) => "-".to_string(),
+        ("succeeded", n) => format!("{n}/{n}"),
+        (_, n) => format!("{}/{n}", d.updated_nodes),
+    }
 }
 
 pub async fn cmd_deployment_promote(service: String, server: String) -> anyhow::Result<()> {
