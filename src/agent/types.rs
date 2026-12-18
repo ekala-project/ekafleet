@@ -185,6 +185,12 @@ pub struct AgentConfig {
     pub host_key_file: PathBuf,
     pub mesh: crate::mesh::peers::MeshSettings,
     pub dns: crate::dns::agent::DnsSettings,
+    /// The Raft id of the server on this host (0: none), so the leader
+    /// upgrades server hosts after agent-only ones.
+    pub local_server_id: u64,
+    /// The systemd units `ekafleet upgrade` restarts on this host; empty
+    /// restarts the agent's own unit.
+    pub upgrade_units: Vec<String>,
 }
 
 /// Tracks local desired state as received from server.

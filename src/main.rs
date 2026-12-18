@@ -326,6 +326,16 @@ enum Command {
         /// Run no DNS listeners
         #[arg(long, env = "EKAFLEET_NO_DNS")]
         no_dns: bool,
+
+        /// Raft id of the ekafleet server on this host, if any, so
+        /// `ekafleet upgrade` orders the host with the servers
+        #[arg(long, env = "EKAFLEET_LOCAL_SERVER_ID", default_value_t = 0)]
+        local_server_id: u64,
+
+        /// systemd units `ekafleet upgrade` restarts on this host,
+        /// comma-separated (default: the agent's own unit)
+        #[arg(long, env = "EKAFLEET_UPGRADE_UNITS", value_delimiter = ',')]
+        upgrade_units: Vec<String>,
     },
 
     /// Show desired-vs-actual diff
@@ -645,10 +655,62 @@ enum Command {
         input: std::path::PathBuf,
     },
 
-    /// Orchestrate a rolling upgrade of the ekafleet binary across the fleet
+    /// Roll a new ekafleet build out across the fleet: agent-only hosts
+    /// first, then the servers one at a time, the leader last
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Upgrade {
-        /// Nix store path of the new ekafleet binary
-        store_path: String,
+        #[command(subcommand)]
+        action: Option<UpgradeAction>,
+
+        /// The new build: a store path, or a flake reference such as
+        /// `github:ekala-project/ekafleet`. The leader builds or fetches it.
+        #[arg(required = true)]
+        target: Option<String>,
+
+        /// Build the target and show the plan without upgrading anything
+        #[arg(long)]
+        dry_run: bool,
+
+        /// How many agent-only hosts to upgrade at once (servers always go
+        /// one at a time)
+        #[arg(long, default_value_t = 1)]
+        max_parallel: u32,
+
+        /// Seconds each host has to come back on the new build; a host that
+        /// does not is rolled back and the upgrade halts
+        #[arg(long, default_value_t = 180)]
+        deadline: u64,
+
+        /// Start without asking for confirmation
+        #[arg(long)]
+        auto_approve: bool,
+
+        /// Return once the upgrade has started instead of following it
+        #[arg(long)]
+        detach: bool,
+
+        /// Where to save the pre-upgrade snapshot of the fleet state
+        /// [default: ./ekafleet-pre-upgrade-<unix time>.bin]
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
+
+    /// Roll an upgraded host back unless its upgrade was confirmed (run by
+    /// the agent from a transient systemd timer)
+    #[command(hide = true)]
+    UpgradeGuard {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        expect: String,
+        #[arg(long, default_value_t = 0)]
+        previous_generation: u64,
+        #[arg(long)]
+        marker: PathBuf,
+        #[arg(long)]
+        systemctl: String,
+        #[arg(long, value_delimiter = ',', required = true)]
+        units: Vec<String>,
     },
 
     /// Managed cloud image operations
@@ -920,6 +982,12 @@ enum KeysAction {
 }
 
 #[derive(Subcommand)]
+enum UpgradeAction {
+    /// Show the running or last upgrade
+    Status {},
+}
+
+#[derive(Subcommand)]
 enum RaftAction {
     /// Show the servers, the leader and replication progress
     Status {},
@@ -1188,6 +1256,28 @@ async fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
 
+    // The rollback guard runs from a transient systemd unit as root: it
+    // needs no client context, and a broken config file must not stop it.
+    if let Command::UpgradeGuard {
+        profile,
+        expect,
+        previous_generation,
+        marker,
+        systemctl,
+        units,
+    } = cli.command
+    {
+        return commands::cmd_upgrade_guard(ekafleet::upgrade::GuardArgs {
+            profile,
+            expect,
+            previous_generation,
+            marker,
+            systemctl,
+            units,
+        })
+        .await;
+    }
+
     // Resolve the connection context once (config file + env + CLI flags) and
     // install it process-wide so `connect_server` picks up TLS/auth/namespace.
     let client_cfg = client_config::ClientConfig::load()?;
@@ -1340,6 +1430,8 @@ async fn main() -> anyhow::Result<()> {
             dns_listen,
             dns_upstream,
             no_dns,
+            local_server_id,
+            upgrade_units,
         } => {
             commands::cmd_agent(commands::AgentArgs {
                 join,
@@ -1355,6 +1447,8 @@ async fn main() -> anyhow::Result<()> {
                     listen_port: mesh_port,
                 },
                 dns: commands::dns_settings(dns_listen, dns_upstream, no_dns)?,
+                local_server_id,
+                upgrade_units,
             })
             .await?
         }
@@ -1459,7 +1553,39 @@ async fn main() -> anyhow::Result<()> {
 
         Command::Restore { input } => commands::cmd_restore(input, server).await?,
 
-        Command::Upgrade { store_path } => commands::cmd_upgrade(store_path, server).await?,
+        Command::Upgrade {
+            action: Some(UpgradeAction::Status {}),
+            ..
+        } => commands::cmd_upgrade_status(server, &cli.output).await?,
+
+        Command::Upgrade {
+            action: None,
+            target,
+            dry_run,
+            max_parallel,
+            deadline,
+            auto_approve,
+            detach,
+            snapshot,
+        } => {
+            commands::cmd_upgrade(
+                commands::UpgradeArgs {
+                    target: target.unwrap_or_default(),
+                    dry_run,
+                    max_parallel,
+                    deadline_secs: deadline,
+                    auto_approve,
+                    detach,
+                    snapshot,
+                },
+                server,
+                &cli.output,
+            )
+            .await?
+        }
+
+        // Handled before the client context is loaded.
+        Command::UpgradeGuard { .. } => unreachable!("dispatched earlier"),
 
         Command::Validate { config } => commands::cmd_validate(config).await?,
 

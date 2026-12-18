@@ -18,6 +18,7 @@ mod handlers;
 mod helpers;
 mod latest;
 mod types;
+pub mod upgrade;
 
 pub(crate) use helpers::now_epoch;
 pub use helpers::system_hostname;
@@ -230,6 +231,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
 
     // Pre-allocate strings used in every heartbeat to avoid per-tick allocations
     let version: Arc<str> = Arc::from(env!("CARGO_PKG_VERSION"));
+    let upgrader = Arc::new(upgrade::Upgrader::detect(&config));
 
     // Spawn SPIFFE Workload API socket listener
     let wapi_mgr = workload_mgr.clone();
@@ -259,6 +261,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         images,
         node_identity,
         version,
+        upgrader,
     };
 
     let mut attempt: u32 = 0;
@@ -355,6 +358,22 @@ struct Components {
     images: Arc<images::ImageManager>,
     node_identity: Arc<RwLock<NodeIdentity>>,
     version: Arc<str>,
+    upgrader: Arc<upgrade::Upgrader>,
+}
+
+/// A heartbeat reporting this agent's build and resources.
+fn heartbeat(node_id: &str, version: &str, upgrader: &upgrade::Upgrader) -> AgentMessage {
+    AgentMessage {
+        payload: Some(Payload::Heartbeat(Heartbeat {
+            node_id: node_id.to_string(),
+            timestamp: now_epoch(),
+            available_resources: Some(collect_resources()),
+            pool: String::new(),
+            version: version.to_string(),
+            binary: upgrader.binary().to_string(),
+            upgrade: Some(upgrader.capability()),
+        })),
+    }
 }
 
 impl Components {
@@ -384,6 +403,7 @@ impl Components {
             images,
             node_identity,
             version,
+            upgrader,
         } = self;
         let use_mtls = node_identity.read().await.has_valid_svid();
 
@@ -433,16 +453,7 @@ impl Components {
         let (tx, rx) = mpsc::channel::<AgentMessage>(64);
 
         // Send initial heartbeat
-        tx.send(AgentMessage {
-            payload: Some(Payload::Heartbeat(Heartbeat {
-                node_id: node_id.clone(),
-                timestamp: now_epoch(),
-                available_resources: Some(collect_resources()),
-                pool: String::new(),
-                version: version.to_string(),
-            })),
-        })
-        .await?;
+        tx.send(heartbeat(node_id, version, upgrader)).await?;
 
         // JWT-SVID requests from the Workload API go out on this connection.
         workload_mgr.jwt_broker().set_sender(tx.clone()).await;
@@ -461,6 +472,7 @@ impl Components {
         let heartbeat_tx = tx.clone();
         let hb_node_id: Arc<str> = Arc::from(node_id.as_str());
         let hb_version = version.clone();
+        let hb_upgrader = upgrader.clone();
         let hb_shutdown = shutdown.child_token();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
@@ -469,15 +481,7 @@ impl Components {
                     _ = hb_shutdown.cancelled() => break,
                     _ = interval.tick() => {}
                 }
-                let msg = AgentMessage {
-                    payload: Some(Payload::Heartbeat(Heartbeat {
-                        node_id: hb_node_id.to_string(),
-                        timestamp: now_epoch(),
-                        available_resources: Some(collect_resources()),
-                        pool: String::new(),
-                        version: hb_version.to_string(),
-                    })),
-                };
+                let msg = heartbeat(&hb_node_id, &hb_version, &hb_upgrader);
                 if heartbeat_tx.send(msg).await.is_err() {
                     break;
                 }
@@ -675,13 +679,17 @@ impl Components {
                     .await;
                 }
                 result = inbound.message() => {
+                    use crate::proto::server_message::Payload as ServerPayload;
                     match result? {
-                        Some(msg) => {
-                            if let Some(crate::proto::server_message::Payload::DesiredState(ds)) =
-                                msg.payload
-                            {
-                                fetches.submit(ds);
-                            } else if let Some(payload) = msg.payload {
+                        Some(msg) => match msg.payload {
+                            Some(ServerPayload::DesiredState(ds)) => fetches.submit(ds),
+                            Some(ServerPayload::Upgrade(cmd)) => {
+                                upgrader.spawn_upgrade(client.clone(), cmd, tx.clone());
+                            }
+                            Some(ServerPayload::UpgradeConfirm(cmd)) => {
+                                upgrader.spawn_confirm(cmd, tx.clone());
+                            }
+                            Some(payload) => {
                                 handlers::handle_server_message(
                                     payload,
                                     supervisor,
@@ -703,7 +711,8 @@ impl Components {
                                 )
                                 .await;
                             }
-                        }
+                            None => {}
+                        },
                         None => {
                             anyhow::bail!("server stream ended");
                         }

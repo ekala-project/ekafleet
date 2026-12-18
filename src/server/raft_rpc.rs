@@ -190,6 +190,33 @@ impl RaftInternal for RaftService {
         tracing::info!(%peer, "Staged the fleet key a rotation will switch to");
         Ok(Response::new(crate::proto::StageFleetKeyResponse {}))
     }
+
+    async fn elect(
+        &self,
+        request: Request<crate::proto::ElectRequest>,
+    ) -> Result<Response<crate::proto::ElectResponse>, Status> {
+        let peer = server_peer(&request, &self.domain)?;
+        let raft = self.raft(&request)?;
+        let req = request.into_inner();
+        // Only the current leader may ask, for its current term: a stale
+        // or replayed request starts no election.
+        let (leader, term) = {
+            let m = raft.metrics().borrow().clone();
+            (m.current_leader, m.current_term)
+        };
+        if leader != Some(req.leader_id) || term != req.term || req.leader_id == 0 {
+            return Err(Status::failed_precondition(format!(
+                "this server follows {leader:?} in term {term}, not {} in term {}",
+                req.leader_id, req.term
+            )));
+        }
+        raft.trigger()
+            .elect()
+            .await
+            .map_err(|e| Status::unavailable(format!("cannot start an election: {e}")))?;
+        tracing::info!(%peer, from = req.leader_id, term, "Leader handed over; standing for election");
+        Ok(Response::new(crate::proto::ElectResponse {}))
+    }
 }
 
 /// Dials Raft peers over mTLS with this server's SVID.
@@ -273,6 +300,19 @@ impl GrpcNetwork {
         .await
         .map_err(|_| anyhow::anyhow!("{addr} did not answer"))??;
         Ok(status.into_inner())
+    }
+
+    /// Ask the server at `addr` to stand for election now, on behalf of
+    /// leader `leader_id` in `term`.
+    pub async fn elect(&self, addr: &str, leader_id: NodeId, term: u64) -> anyhow::Result<()> {
+        let channel = self.channel(addr).map_err(anyhow::Error::msg)?;
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            RaftInternalClient::new(channel).elect(crate::proto::ElectRequest { leader_id, term }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{addr} did not answer"))??;
+        Ok(())
     }
 
     /// Stage `key` on the server at `addr` ahead of a rotation.

@@ -1157,6 +1157,10 @@ pub(super) async fn handle_server_message(
                 respond(&tx, cmd.correlation_id, error_message, result).await;
             });
         }
+        // The session hands these to the upgrader, which needs its client.
+        ServerPayload::Upgrade(_) | ServerPayload::UpgradeConfirm(_) => {
+            tracing::warn!("Upgrade message reached the generic handler; ignoring it");
+        }
     }
 }
 
@@ -1204,7 +1208,7 @@ async fn release_volumes(
 }
 
 /// Answer a correlated command; an empty `error_message` is success.
-async fn respond(
+pub(super) async fn respond(
     tx: &mpsc::Sender<AgentMessage>,
     correlation_id: String,
     error_message: String,

@@ -43,6 +43,7 @@ pub mod seal;
 pub mod secrets;
 pub mod state;
 pub mod transit;
+pub mod upgrade;
 pub mod volumes;
 pub mod webhook;
 
@@ -595,6 +596,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     if let Some(agent) = config.embedded_agent {
         spawn_embedded_agent(
             agent,
+            config.node_id,
             grpc_addr,
             agent_ca_pem,
             grpc_config.ca.clone(),
@@ -648,6 +650,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
 /// Start the in-process agent once the gRPC listener accepts connections.
 async fn spawn_embedded_agent(
     agent: EmbeddedAgentConfig,
+    server_id: crate::raft::consensus::NodeId,
     grpc_addr: std::net::SocketAddr,
     ca_cert_pem: String,
     ca: Arc<dyn CaSigner>,
@@ -697,6 +700,10 @@ async fn spawn_embedded_agent(
         host_key_file: crate::attestation::host_key::DEFAULT_HOST_KEY.into(),
         mesh: agent.mesh,
         dns: agent.dns,
+        // Runs in the server's process: an upgrade restarts the server's
+        // own unit, after the agent-only nodes.
+        local_server_id: server_id,
+        upgrade_units: Vec::new(),
     };
     tracing::info!(node = %agent.node_name, server = %server_addr, "Starting embedded agent");
     tokio::spawn(async move {

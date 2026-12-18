@@ -79,6 +79,16 @@ pub(super) async fn process_agent_message(
             state
                 .update_heartbeat(node_id, hb.available_resources)
                 .await;
+            state
+                .update_build(
+                    node_id,
+                    super::state::NodeBuild {
+                        binary: hb.binary,
+                        version: hb.version,
+                        upgrade: hb.upgrade,
+                    },
+                )
+                .await;
         }
         Some(Payload::MeshAdvert(peer)) => {
             mesh.handle_advert(state, node_id, peer, stream_cert).await;
