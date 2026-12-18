@@ -28,8 +28,8 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P1.4 WireGuard keys / gossip | Done | SVID-signed adverts distributed over the control channel; gossip removed |
 | P1.5 Non-NixOS support | Done | Example + unit file + `nix profile` fallback; `standalone-host` VM test without the module |
 | P1.6 Generation retention | Done | `GenerationRetention` + module options; both bounds can be combined |
-| P2.1 Promote/fail RPCs | Done | Pending-canary registry, real promote/fail |
-| P2.2 Blue-green | Done | Green on other nodes, health gate, DNS + ingress switch, warm blue for `keepBlue` |
+| P2.1 Promote/fail RPCs | Done | Rollouts recorded in Raft; promote/fail/status across restarts and leader changes |
+| P2.2 Blue-green | Done | Green on other nodes, health gate, DNS + ingress switch, warm blue for `keepBlue`, blue's resources reserved; VM test |
 | P2.3 Migration failure handling | Done | Destination pre-flight, health gate with revert to the source, Raft-queued discard of left-over copies |
 | P2.4 cgroup enforcement | Done | `to_cgroup_controls` → systemd directives |
 | P2.5 Agent re-adopts units | Done | `adopt_existing_units` at agent startup |
@@ -198,24 +198,41 @@ argument construction and the combined-bound selection.
 
 ### ~~P2.1 `promote_deployment` / `fail_deployment` RPCs are stubs~~ (Done)
 
-Implemented in commit 06ec91a:
-- When a canary is healthy and `autoPromote = false`, `execute_canary` records a
-  `PendingCanary` in `PendingCanaryStore` (`src/server/deployer.rs:44`), held on
-  `FleetState`.
-- `promote_deployment` (`src/server/api.rs:1557`) calls `deployer::promote_canary`
-  (`deployer.rs:472`). If promotion fails, the entry is re-registered so the
-  operator can retry or fail it.
-- `fail_deployment` (`api.rs:1612`) calls `deployer::fail_canary` (`deployer.rs:540`)
-  to roll the canary back.
-- CLI: `ekafleet deployment promote|fail <service>` (`src/main.rs`).
-- Unit tests in `deployer.rs`: `pending_store_insert_take_is_one_shot`, the
-  `promote_*` tests, and `fail_canary_does_not_panic_without_previous_path`.
+Rolling and canary rollouts are durable (`src/server/rollout.rs`, driven by
+`deployer::roll_out`):
+- A rollout starts when the configured version (a native service's
+  `command`) differs from the last good one (`raft.get_deployment`). Its
+  record, Raft KV `rollout/<service>`, holds the version, the one it
+  replaces, the nodes updated so far, and the phase (`in_progress`,
+  `awaiting_promotion`, `promoting`, `failed`, `rolled_back`). Each batch is
+  written to the record before its nodes get the version, and
+  `send_desired_state` gives each node the version the record says.
+- The leader carries it on each cycle and a new leader resumes it, checking
+  the updated nodes first. A canary waits in `awaiting_promotion` across
+  restarts and failovers; `promote_deployment` moves it to `promoting`.
+- `fail_deployment` stops a rollout in any phase (a per-service turn in
+  `rollout::Runs` cancels the gate it waits in), records `rolled_back`, and
+  sends every updated node the previous version, with a `deploy.rolled_back`
+  event and an audit entry. Losing leadership stops every rollout.
+- `deployment status/list` read the records and Raft history
+  (`list_deployments`, `DeploymentRecord.previous_store_path` and
+  `updated_nodes`).
 
-Follow-ups:
-- Pending canaries are in memory only and are lost on server restart.
-- `fail` only acts on a canary awaiting promotion, although the CLI help says
-  "Fail a stuck deployment".
-- There is no RPC-level or VM test.
+Tests: the `rollout` and `deployer` unit tests;
+`a_canary_awaits_promotion_across_a_restart` and
+`failing_a_stuck_rolling_deploy_rolls_it_back` (`tests/workflow_apply.rs`);
+`a_canary_awaiting_promotion_survives_a_leader_failover`
+(`tests/workflow_ha.rs`).
+
+**Remaining**:
+- Container services (no `command`) have no version to roll out: an image
+  change is applied in place.
+- A first deployment, with nothing to roll back to, is made in place
+  without a health gate.
+- The REST `/v1/deployments` endpoints still read the server's in-memory
+  event history.
+- `update.healthCheck` (`taskStates`, `manual`) is parsed but not used: the
+  gate checks health whenever the service declares a probe.
 
 ### P2.2 Blue-green deployment — **Done**
 
@@ -240,8 +257,13 @@ Tests: `blue_green_stages_green_on_other_nodes_then_switches_and_retires_blue`,
 (reconciler), the `bluegreen` unit tests, `blue_green_needs_a_service_without_volumes`.
 Scheduler affinities now evaluate `in`/`not_in`, which they ignored before.
 
-**Remaining**: no VM test of a cutover. While both versions run, the scheduler
-does not count blue's resources on its nodes.
+While both versions run, the scheduler reserves blue's requirements on blue's
+nodes (`bluegreen::reserved`), so neither green nor another service is placed
+into them until blue is retired.
+
+VM test: `nix/tests/blue-green.nix` (green on another node, DNS and ingress
+switch after the health gate, warm blue retired after `keepBlue` and its
+resources freed, `deployment fail` in the keep window switching back).
 
 ### ~~P2.3 Reschedule volume-migration failure handling is thin~~ (Done)
 

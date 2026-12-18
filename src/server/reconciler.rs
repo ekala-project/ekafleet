@@ -4,8 +4,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use super::cloud::instance_tracker::InstanceTracker;
-use super::deployer::{self, DeploymentPlan};
+use super::deployer::{self, DeploymentPlan, Outcome};
 use super::nix;
+use super::rollout::{self, Decision};
 use super::scheduler::{self, CurrentPlacements, Placement};
 use super::state::FleetState;
 use crate::config::{self, CapacityConfig, FleetConfig, MachineConfig};
@@ -162,11 +163,15 @@ pub async fn reconcile(
 
 /// What the scheduler places from: the desired services with runtime
 /// replica overrides, the schedulable machines (static and cloud, minus
-/// draining nodes), and where each instance runs now.
+/// draining nodes), and where each instance runs now. Blue-green services
+/// between versions are confined to their green nodes, and their blue
+/// replicas hold their resources where they run.
 pub struct SchedulingInputs {
     pub services: HashMap<String, config::ServiceConfig>,
     pub machines: HashMap<String, MachineConfig>,
     pub current_placements: CurrentPlacements,
+    pub blue_green: HashMap<String, super::bluegreen::Stage>,
+    pub reserved: scheduler::Reserved,
 }
 
 pub async fn scheduling_inputs(
@@ -224,10 +229,22 @@ pub async fn scheduling_inputs(
         }
     }
 
+    // Green replicas of a blue-green cutover go to nodes blue does not use,
+    // and blue keeps its share of the nodes it runs on.
+    let blue_green = super::bluegreen::stages(desired, raft_state).await;
+    super::bluegreen::constrain(
+        &mut services,
+        &blue_green,
+        &super::bluegreen::records(raft_state).await,
+    );
+    let reserved = super::bluegreen::reserved(&blue_green);
+
     SchedulingInputs {
         services,
         machines,
         current_placements,
+        blue_green,
+        reserved,
     }
 }
 
@@ -240,17 +257,12 @@ pub async fn compute_plan(
     raft_state: &FleetStateMachine,
 ) -> ReconcilePlan {
     let SchedulingInputs {
-        mut services,
+        services,
         machines,
         mut current_placements,
+        blue_green,
+        reserved,
     } = scheduling_inputs(desired, state, instance_tracker, raft_state).await;
-    // Green replicas of a blue-green cutover go to nodes blue does not use.
-    let blue_green = super::bluegreen::stages(desired, raft_state).await;
-    super::bluegreen::constrain(
-        &mut services,
-        &blue_green,
-        &super::bluegreen::records(raft_state).await,
-    );
     // Instances `ekafleet rebalance` asked to move prefer their destination.
     for ((service, instance), node) in raft_state.placement_moves().await {
         current_placements.insert((service, instance), node);
@@ -274,11 +286,12 @@ pub async fn compute_plan(
     state.set_service_requests(service_requests).await;
 
     // Schedule services across all machines (static + cloud)
-    let placement_plan = scheduler::schedule(
+    let placement_plan = scheduler::schedule_around(
         &services,
         &machines,
         &desired.node_pools,
         &current_placements,
+        &reserved,
     );
 
     // Log blocked placements
@@ -696,6 +709,9 @@ async fn send_desired_state(
     let mut nodes: std::collections::BTreeSet<String> =
         state.connected_nodes().await.into_iter().collect();
     nodes.extend(state.assigned_nodes().await);
+    // Which version each node runs: the one its rollout gives it.
+    let rollouts = rollout::records(raft_state).await;
+    let deployments = raft_state.all_deployments().await;
 
     // Node → (service name → spec). Keyed by name so a service that appears
     // in several ops (e.g. update + reschedule) is listed once per node.
@@ -756,11 +772,20 @@ async fn send_desired_state(
             node_spec.store_path = if versioned {
                 cfg.command.clone().unwrap_or_default()
             } else {
-                state
-                    .assigned_store_path(node, service_name)
-                    .await
-                    .unwrap_or_default()
+                rollout::version_on(
+                    rollouts.get(service_name.as_str()),
+                    &rollout::configured(cfg),
+                    deployments
+                        .get(service_name.as_str())
+                        .map(|d| d.store_path.as_str()),
+                    node,
+                )
             };
+            // A native service's version is its command: a node runs the
+            // one it was given, not necessarily the configured one.
+            if node_spec.container_image.is_empty() && !node_spec.store_path.is_empty() {
+                node_spec.command = node_spec.store_path.clone();
+            }
             // Each replica gets its own address in the namespace network.
             if isolated {
                 let holder = namespace_ip_holder(service_name, node);
@@ -1218,6 +1243,7 @@ async fn apply_plan(
     super::bluegreen::publish_hidden(state, raft_state).await;
     send_desired_state(desired, plan, state, raft_state, &keep_previous, &withheld).await?;
     record_undeploys(desired, raft_state).await?;
+    rollout::forget_removed(desired, raft_state).await?;
     super::moves::discard_queued(state, raft_state).await;
 
     // Compute deployment order
@@ -1253,38 +1279,9 @@ async fn apply_plan(
                     Some(cfg) => cfg,
                     None => continue,
                 };
-
-                // Look up previous store_path from Raft state for auto-revert
-                let previous_store_path = raft_state
-                    .get_deployment(service_name)
-                    .await
-                    .map(|d| d.store_path);
-
-                let deploy_plan = DeploymentPlan {
-                    service_name: service_name.clone(),
-                    strategy: service_cfg.scheduling.update.strategy.clone(),
-                    max_parallel: service_cfg.scheduling.update.max_parallel,
-                    placements: op.placements.clone(),
-                    store_path: service_cfg.command.clone().unwrap_or_default(),
-                    auto_revert: service_cfg.scheduling.update.auto_revert,
-                    auto_promote: service_cfg.scheduling.update.auto_promote,
-                    min_healthy_time: Duration::from_secs(
-                        service_cfg.scheduling.update.min_healthy_time_secs,
-                    ),
-                    healthy_deadline: Duration::from_secs(
-                        service_cfg.scheduling.update.healthy_deadline_secs,
-                    ),
-                    progress_deadline: service_cfg
-                        .scheduling
-                        .update
-                        .progress_deadline_secs
-                        .map(Duration::from_secs),
-                    disruption_budget: service_cfg.scheduling.disruption_budget.clone(),
-                    total_replicas: service_cfg.scheduling.replicas,
-                    previous_store_path,
-                    health_checked: health_checked(service_cfg),
-                };
-                let store_path = deploy_plan.store_path.clone();
+                let deploy_plan =
+                    DeploymentPlan::new(service_name, service_cfg, op.placements.clone());
+                let configured = deploy_plan.store_path.clone();
                 // Volumes that moved this cycle: the service must come up
                 // on their destinations, or it moves back.
                 let moves: Vec<(String, String)> = op
@@ -1293,38 +1290,66 @@ async fn apply_plan(
                     .map(|m| (m.source_machine.clone(), m.dest_machine.clone()))
                     .collect();
                 let gate = (!moves.is_empty()).then(|| {
-                    let moved: Vec<Placement> = op
+                    let moved: Vec<String> = op
                         .placements
                         .iter()
                         .filter(|p| moves.iter().any(|(_, dest)| *dest == p.machine_name))
-                        .cloned()
+                        .map(|p| p.machine_name.clone())
                         .collect();
                     let migrate = &service_cfg.scheduling.migrate;
                     (
                         moved,
-                        deploy_plan.health_checked,
                         Duration::from_secs(migrate.min_healthy_time_secs),
                         Duration::from_secs(migrate.healthy_deadline_secs),
                     )
                 });
 
-                let mut result = deployer::execute(state, deploy_plan, events).await;
-                if let (Ok(()), Some((moved, health_checked, min_healthy, deadline))) =
-                    (&result, &gate)
+                // A changed version rolls out under its record; otherwise
+                // the desired state already gave each node its version.
+                let last_good = raft_state
+                    .get_deployment(service_name)
+                    .await
+                    .map(|d| d.store_path);
+                let found = rollout::record(raft_state, service_name).await;
+                if let Some(found) = &found
+                    && rollout::current(Some(found), &configured, last_good.as_deref()).is_none()
                 {
-                    result = deployer::wait_healthy(
+                    rollout::forget(raft_state, service_name, found).await?;
+                }
+                let unchanged = || Ok(last_good.clone().map(|version| (version, None)));
+                // The version to record as the service's deployment, and the
+                // rollout that completed with it.
+                let mut result: Result<
+                    Option<(String, Option<rollout::Record>)>,
+                    deployer::DeployError,
+                > = match rollout::decide(found.as_ref(), &configured, last_good.as_deref()) {
+                    Decision::Converge(version) => Ok(Some((version, None))),
+                    Decision::Start { .. } | Decision::Resume(_) => {
+                        match deployer::roll_out(state, raft_state, events, &deploy_plan).await {
+                            Ok(Outcome::Completed(record)) => {
+                                Ok(Some((record.store_path.clone(), Some(record))))
+                            }
+                            Ok(Outcome::Waiting) => unchanged(),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Decision::Hold(_) => unchanged(),
+                };
+                if let (Ok(_), Some((moved, min_healthy, deadline))) = (&result, &gate)
+                    && let Err(e) = deployer::wait_healthy(
                         state,
                         service_name,
-                        *health_checked,
+                        deploy_plan.health_checked,
                         moved,
+                        None,
                         *min_healthy,
                         *deadline,
                     )
-                    .await;
-                }
-                if let (Err(e), Some(_)) = (&result, &gate)
-                    && !matches!(e, deployer::DeployError::AwaitingPromotion(_))
+                    .await
                 {
+                    result = Err(e);
+                }
+                if let (Err(e), Some(_)) = (&result, &gate) {
                     super::moves::revert(
                         raft_state,
                         events,
@@ -1341,10 +1366,13 @@ async fn apply_plan(
                     continue;
                 }
 
-                match result {
-                    Ok(()) => {
-                        record_deployment(raft_state, service_name, &store_path, &op.placements)
-                            .await?;
+                let recorded = result?;
+                if let Some((version, completed)) = recorded {
+                    record_deployment(raft_state, service_name, &version, &op.placements).await?;
+                    if let Some(completed) = completed {
+                        rollout::finish(raft_state, events, service_name, &completed).await?;
+                    }
+                    if version == configured {
                         super::bluegreen::settle(
                             raft_state,
                             service_name,
@@ -1352,20 +1380,12 @@ async fn apply_plan(
                             &op.placements,
                         )
                         .await?;
-                        if !moves.is_empty() {
-                            let sources: Vec<String> =
-                                moves.iter().map(|(source, _)| source.clone()).collect();
-                            super::moves::release_sources(state, service_name, &sources).await;
-                        }
                     }
-                    Err(deployer::DeployError::AwaitingPromotion(id)) => {
-                        tracing::info!(
-                            service = %service_name,
-                            deployment_id = %id,
-                            "Canary awaiting promotion — skipping remaining services in this tier"
-                        );
-                    }
-                    Err(e) => return Err(e),
+                }
+                if !moves.is_empty() {
+                    let sources: Vec<String> =
+                        moves.iter().map(|(source, _)| source.clone()).collect();
+                    super::moves::release_sources(state, service_name, &sources).await;
                 }
             }
         }
@@ -1945,6 +1965,132 @@ mod tests {
         assert_eq!(placed, ["beta"]);
     }
 
+    /// Blue's replicas keep their share of their nodes until blue is
+    /// retired: nothing else is placed into it meanwhile.
+    #[tokio::test]
+    async fn blue_holds_its_resources_until_it_is_retired() {
+        use super::super::bluegreen;
+        let state = FleetState::new();
+        let mut config = empty_fleet_config();
+        let mut receivers = Vec::new();
+        for node in ["alpha", "beta"] {
+            receivers.push(
+                state
+                    .register_agent(node, "127.0.0.1:5000".into(), "default".into())
+                    .await,
+            );
+            config.machines.insert(
+                node.into(),
+                MachineConfig {
+                    target_host: node.into(),
+                    labels: HashMap::new(),
+                    capacity: CapacityConfig {
+                        cpu: 1000,
+                        memory: 1024,
+                        disk: 0,
+                    },
+                    pool: "default".into(),
+                    reserved: CapacityConfig::default(),
+                    taints: vec![],
+                    extended_resources: HashMap::new(),
+                },
+            );
+        }
+        let cpu = |request| config::ResourceConfig {
+            cpu: Some(config::ResourceValue {
+                request,
+                limit: None,
+            }),
+            ..Default::default()
+        };
+        let mut web = simple_service();
+        web.command = Some("/v1".into());
+        web.resources = cpu(600);
+        web.scheduling.update.strategy = config::UpdateStrategy::BlueGreen;
+        web.scheduling.update.min_healthy_time_secs = 0;
+        web.scheduling.update.keep_blue_secs = 60;
+        let mut extra = simple_service();
+        extra.resources = cpu(600);
+        extra.scheduling.constraints.push(config::Constraint {
+            attribute: "name".into(),
+            op: "=".into(),
+            value: "alpha".into(),
+        });
+        let raft = FleetStateMachine::new();
+        let on_alpha = [Placement {
+            service_name: "web".into(),
+            instance_id: "web-0".into(),
+            machine_name: "alpha".into(),
+        }];
+        record_deployment(&raft, "web", "/v1", &on_alpha)
+            .await
+            .unwrap();
+        bluegreen::settle(&raft, "web", &web, &on_alpha)
+            .await
+            .unwrap();
+
+        // v2 goes to beta while blue keeps alpha's 600m: extra, which only
+        // fits alpha, waits.
+        web.command = Some("/v2".into());
+        config.services.insert("web".into(), web);
+        config.services.insert("extra".into(), extra);
+        raft.apply_config(Command::ApplyConfig {
+            flake_ref: "test".into(),
+            config_json: serde_json::to_string(&config).unwrap(),
+            applied_at: 0,
+            applied_by: "test".into(),
+            rollback_of: None,
+            closures: Default::default(),
+            images: Default::default(),
+            watch: None,
+        })
+        .await
+        .unwrap();
+        let placed = |plan: &ReconcilePlan, service: &str| -> Vec<String> {
+            plan.creates
+                .iter()
+                .chain(&plan.updates)
+                .filter(|op| op.service_name == service)
+                .flat_map(|op| op.placements.iter().map(|p| p.machine_name.clone()))
+                .collect()
+        };
+        let plan = reconcile(&config, &state, None, &raft, None).await.unwrap();
+        assert_eq!(placed(&plan, "web"), ["beta"]);
+        assert!(placed(&plan, "extra").is_empty());
+        let started = bluegreen::record(&raft, "web")
+            .await
+            .and_then(|r| r.cutover)
+            .expect("a cutover")
+            .started;
+
+        // Switched to green: blue still runs, idle, and still holds alpha.
+        let running = vec![crate::proto::ServiceInstance {
+            service_name: "web".into(),
+            instance_id: "web-0".into(),
+            store_path: "/v2".into(),
+            state: crate::proto::ServiceState::ServiceRunning as i32,
+        }];
+        state.update_status("beta", running).await;
+        let driver = bluegreen::Driver {
+            raft: raft.clone(),
+            state: state.clone(),
+            events: super::super::events::EventStore::new(),
+        };
+        let mut healthy = HashMap::new();
+        driver.tick(&mut healthy, started).await;
+        driver.tick(&mut healthy, started + 1).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(!plan.blue_green.is_empty());
+        assert!(placed(&plan, "extra").is_empty());
+
+        // Blue retired: alpha is free for extra.
+        driver.tick(&mut healthy, started + 1 + 60).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(plan.blue_green.is_empty());
+        assert_eq!(placed(&plan, "extra"), ["alpha"]);
+        assert_eq!(placed(&plan, "web"), ["beta"]);
+    }
+
     #[tokio::test]
     async fn a_failed_green_stops_and_blue_keeps_serving_until_the_config_changes() {
         use super::super::bluegreen::{self, Phase};
@@ -2416,7 +2562,7 @@ mod tests {
                                         vec![crate::proto::ServiceInstance {
                                             service_name: "db".into(),
                                             instance_id: "db-0".into(),
-                                            store_path: String::new(),
+                                            store_path: "/bin/svc".into(),
                                             state: crate::proto::ServiceState::ServiceRunning
                                                 as i32,
                                         }],
@@ -2462,9 +2608,10 @@ mod tests {
         ];
         config.services.insert("db".into(), db);
         let raft = FleetStateMachine::new();
+        // Deployed at the configured version: only its volumes move.
         raft.apply_next(crate::raft::state::Command::Deploy {
             service_name: "db".into(),
-            store_path: String::new(),
+            store_path: "/bin/svc".into(),
             placements: vec![crate::raft::state::PlacementRecord {
                 instance_id: "db-0".into(),
                 machine_name: "alpha".into(),

@@ -58,9 +58,15 @@ choose what gets applied.
 
 ## Update Strategies
 
+A rollout starts when an applied configuration changes a service's version
+(its `command`) and the service already has a deployed version. The first
+deployment of a service, with nothing to roll back to, is made in place on
+every node. Rolling and canary rollouts are recorded in Raft (see
+[Rollouts in Progress](#rollouts-in-progress)).
+
 ### Rolling
 
-Updates instances in batches of `maxParallel`. Each batch must pass the health gate before the next batch begins.
+Updates instances in batches of `maxParallel`. Each batch is recorded, sent the new version, and must pass the health gate before the next batch begins. Nodes not yet updated keep running the last good version.
 
 ```nix
 update = {
@@ -74,7 +80,7 @@ update = {
 
 ### Canary
 
-Deploys to a single instance first. After the canary passes health checks, the remaining instances are updated via rolling deployment.
+Deploys to `canary` instances first (at least one). Once they pass the health gate, the rollout waits for `ekafleet deployment promote <service>`; the canaries run the new version and every other instance the last good one. A promoted canary updates the remaining instances in batches of `maxParallel`, as a rolling deployment does.
 
 ```nix
 update = {
@@ -84,6 +90,10 @@ update = {
   autoRevert = true;
 };
 ```
+
+A canary awaiting promotion survives server restarts and leader changes:
+the new leader still holds it, and `deployment promote` and `deployment
+fail` work there.
 
 ### Blue-Green
 
@@ -113,7 +123,7 @@ Blue-green needs `type = "service"` and no volumes, because green starts on othe
 
 ### Auto-promote
 
-Canary deployments can auto-promote when the canary is healthy:
+Canary deployments can auto-promote when the canaries are healthy, without waiting for `deployment promote`:
 
 ```nix
 update = {
@@ -128,16 +138,54 @@ update = {
 
 Between deployment batches, ekafleet waits for:
 
-1. **minHealthyTime** — Instances must be healthy for at least this duration
-2. **healthyDeadline** — Maximum time to wait for instances to become healthy
-3. **progressDeadline** — Overall deployment timeout (if set, the entire deployment fails if not complete within this window)
+1. **minHealthyTime** — Instances must run the new version, healthy, for at least this duration
+2. **healthyDeadline** — Maximum time to wait for a batch to become healthy
+3. **progressDeadline** — How long each phase of a rollout may take (optional): from its start to the canaries' promotion, and from the promotion to the end. A phase that runs past it fails as a batch missing `healthyDeadline` does. Time spent awaiting promotion does not count.
 
-Health check modes:
+An instance passes when its node reports it running the new version and, if
+the service declares a health check, healthy. Without a health check a
+running instance passes.
+
+Health check modes (`update.healthCheck`; parsed, but not applied yet: the
+gate behaves as above whatever the mode):
 - `checks` (default) — Health check endpoints must pass
 - `taskStates` — Only requires the process to be running
 - `manual` — Operator marks healthy via API
 
-If the deadline expires before instances are healthy, the deployment fails. With `autoRevert = true`, ekafleet automatically rolls back to the previous version.
+If the deadline expires before instances are healthy, the rollout fails and
+stops; the instances already updated keep the new version. With `autoRevert =
+true`, they are rolled back to the last good version instead. Either way the
+version is not tried again until the service's configuration changes.
+
+## Rollouts in Progress
+
+Each rolling or canary rollout is a Raft record: the version and the one it
+replaces, the nodes already updated, and its phase. The leader carries it on,
+and a new leader (or a restarted server) picks it up where it stopped,
+checking the updated nodes again first. The desired state each node is sent
+follows the record, so an updated node keeps the new version and the others
+the last good one.
+
+| Status | Meaning |
+|--------|---------|
+| `in_progress` | Updating batches (a canary: its canaries) |
+| `awaiting_promotion` | Canaries healthy; waiting for `deployment promote` |
+| `promoting` | Promoted; updating the remaining batches |
+| `failed` | Missed its deadline without `autoRevert`; updated nodes keep the new version |
+| `rolled_back` | Failed by an operator, or missed its deadline with `autoRevert`; every node runs the last good version |
+| `succeeded` | The service's current deployment |
+| `superseded` | An earlier deployment |
+
+`ekafleet deployment status <service>` and `ekafleet deployment list` show
+rollouts in progress and stopped, blue-green cutovers (`staging`, `switched`,
+`failed`), then each service's deployment history, newest first.
+
+`ekafleet deployment fail <service>` stops a rolling or canary rollout in any
+phase, even mid-batch, and rolls every updated node back to the last good
+version (a `failed` rollout too). It works on whichever server leads, and is
+recorded as a `deploy.rolled_back` event, webhook delivery and audit entry.
+For a blue-green service it switches traffic back to blue and stops green. An
+`apply` waiting for a rollout that is failed reports that it stopped.
 
 ## Disruption Budgets
 
@@ -160,7 +208,11 @@ If `maxParallel` exceeds the disruption budget's allowance, the effective batch 
 
 ## Deployment History
 
-ekafleet tracks per-service deployment history including start time, completion time, strategy, instance count, store path, and outcome (succeeded, failed, rolled back). Query via the REST API:
+Raft keeps each service's current deployment and the versions it replaced,
+which `deployment status` and `deployment list` show with the rollouts in
+progress. The server also keeps a log of deployment events since it started,
+including start time, completion time, strategy, instance count, store path,
+and outcome (succeeded, failed, rolled back). Query it via the REST API:
 
 ```bash
 # All deployments
@@ -202,7 +254,9 @@ Event types:
 |------|------|
 | `config.applied`, `config.rolled_back`, `config.failed` | A new revision is first reconciled |
 | `config.rejected` | Admission rejects an apply |
-| `deploy.started`, `deploy.succeeded`, `deploy.failed`, `deploy.rolled_back` | Per-service deployments |
+| `deploy.started`, `deploy.succeeded`, `deploy.failed`, `deploy.rolled_back` | Per-service rollouts |
+| `deploy.awaiting_promotion`, `deploy.promoted` | A canary rollout waits for, or gets, its promotion |
+| `deploy.bluegreen.staged`, `.switched`, `.failed`, `.retired` | Blue-green cutover steps |
 | `drain.started`, `drain.completed` | A node is drained, and later has no instances left |
 | `node.connected`, `node.left` | Agents connect, or are evicted after missing heartbeats |
 

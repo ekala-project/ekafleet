@@ -37,6 +37,7 @@ pub mod rbac;
 pub mod rebalance;
 pub mod reconciler;
 pub mod rest;
+pub mod rollout;
 pub mod scaling;
 pub mod scheduler;
 pub mod seal;

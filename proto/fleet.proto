@@ -1438,6 +1438,12 @@ message DeploymentRecord {
   string strategy = 6;
   uint32 instance_count = 7;
   string store_path = 8;
+  // Why the deployment failed or was rolled back.
+  string message = 120;
+  // The version a rollout replaces.
+  string previous_store_path = 121;
+  // Nodes sent the new version so far.
+  uint32 updated_nodes = 122;
 }
 
 message PromoteRequest {

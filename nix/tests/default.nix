@@ -16,6 +16,7 @@
   oci-registry = import ./oci-registry.nix { inherit pkgs lib; };
   metrics-alerts = import ./metrics-alerts.nix { inherit pkgs lib; };
   fleet-operations = import ./fleet-operations.nix { inherit pkgs lib; };
+  blue-green = import ./blue-green.nix { inherit pkgs lib; };
   lifecycle = import ./lifecycle.nix { inherit pkgs lib; };
   fleet-module = import ./fleet-module.nix { inherit pkgs lib; };
   ha-cluster = import ./ha-cluster.nix { inherit pkgs lib; };

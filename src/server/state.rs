@@ -44,8 +44,9 @@ pub struct FleetState {
     /// Fired whenever fleet membership changes in a way that may require
     /// rescheduling (node eviction, agent disconnect, service crash).
     reconcile: ReconcileTrigger,
-    /// Canary deployments that are healthy and awaiting manual promotion.
-    pending_canaries: super::deployer::PendingCanaryStore,
+    /// The rollout running on this server for each service, so an
+    /// operator failing it can stop it first.
+    rollouts: super::rollout::Runs,
     /// Node → assigned service names, consulted by the certificate issuer.
     /// Kept in sync with `FleetStateInner::assigned`.
     service_assignments: crate::ca::issuer::ServiceAssignments,
@@ -113,6 +114,14 @@ pub struct NodeReadiness {
     pub disk_available_mb: u64,
 }
 
+/// A replica as its node last reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaStatus {
+    pub store_path: String,
+    pub state: ServiceState,
+    pub health: HealthStatus,
+}
+
 struct AgentServiceInfo {
     instance_id: String,
     store_path: String,
@@ -139,7 +148,7 @@ impl FleetState {
                 hidden: Default::default(),
             })),
             reconcile: ReconcileTrigger::new(),
-            pending_canaries: super::deployer::PendingCanaryStore::new(),
+            rollouts: super::rollout::Runs::default(),
             service_assignments: crate::ca::issuer::ServiceAssignments::new(),
             cache_public_key: Arc::default(),
             trust_domain: Arc::default(),
@@ -268,6 +277,10 @@ impl FleetState {
                 .and_then(|ds| ds.services.iter_mut().find(|s| s.name == cmd.service_name))
             {
                 svc.store_path = cmd.store_path.clone();
+                // As the agent does: a native service runs its version.
+                if svc.container_image.is_empty() && !cmd.store_path.is_empty() {
+                    svc.command = cmd.store_path.clone();
+                }
             }
         }
         let msg = ServerMessage {
@@ -276,9 +289,30 @@ impl FleetState {
         self.send_to_agent(node_id, msg).await
     }
 
-    /// Handle to the registry of canary deployments awaiting manual promotion.
-    pub fn pending_canaries(&self) -> super::deployer::PendingCanaryStore {
-        self.pending_canaries.clone()
+    /// The rollouts running on this server.
+    pub fn rollouts(&self) -> &super::rollout::Runs {
+        &self.rollouts
+    }
+
+    /// Where `service` runs, by node: the version each replica reports
+    /// running, its state and its health.
+    pub async fn replicas(&self, service: &str) -> HashMap<String, ReplicaStatus> {
+        let state = self.inner.read().await;
+        state
+            .nodes
+            .iter()
+            .filter_map(|(node, info)| {
+                let svc = info.services.get(service)?;
+                Some((
+                    node.to_string(),
+                    ReplicaStatus {
+                        store_path: svc.store_path.clone(),
+                        state: svc.state,
+                        health: svc.health,
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Replace the per-service resource-request table. Called each reconcile with

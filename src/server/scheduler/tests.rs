@@ -1483,3 +1483,67 @@ fn affinities_take_in_and_not_in() {
         assert_eq!(nodes, expect, "affinity {op} {value}");
     }
 }
+
+#[test]
+fn reserved_resources_count_against_their_node() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("alpha", 1000, 1024, vec![]),
+        make_machine("beta", 1000, 1024, vec![]),
+    ]
+    .into();
+    let services: HashMap<String, ServiceConfig> = [make_service("extra", 600, 128, 1)].into();
+    let blue = ResourceRequirements::from_config(&make_service("web", 600, 128, 1).1.resources);
+
+    // Blue holds 600m on alpha: extra goes to beta.
+    let reserved: Reserved = [("alpha".to_string(), vec![blue.clone()])].into();
+    let plan = schedule_around(
+        &services,
+        &machines,
+        &no_pools(),
+        &HashMap::new(),
+        &reserved,
+    );
+    assert_eq!(plan.placements.len(), 1);
+    assert_eq!(plan.placements[0].machine_name, "beta");
+
+    // Blue on alpha, green's share on beta: extra fits nowhere.
+    let reserved: Reserved = [
+        ("alpha".to_string(), vec![blue.clone()]),
+        ("beta".to_string(), vec![blue]),
+    ]
+    .into();
+    let plan = schedule_around(
+        &services,
+        &machines,
+        &no_pools(),
+        &HashMap::new(),
+        &reserved,
+    );
+    assert!(plan.placements.is_empty());
+    assert_eq!(plan.blocked.len(), 1);
+
+    // Without reservations it is placed as usual.
+    let plan = schedule(&services, &machines, &no_pools(), &HashMap::new());
+    assert_eq!(plan.placements.len(), 1);
+}
+
+#[test]
+fn reserved_resources_are_not_preempted() {
+    let machines: HashMap<String, MachineConfig> =
+        [make_machine("alpha", 1000, 1024, vec![])].into();
+    let (name, mut urgent) = make_service("urgent", 600, 128, 1);
+    urgent.scheduling.priority = 100;
+    let services: HashMap<String, ServiceConfig> = [(name, urgent)].into();
+    let blue = ResourceRequirements::from_config(&make_service("web", 600, 128, 1).1.resources);
+    let reserved: Reserved = [("alpha".to_string(), vec![blue])].into();
+
+    let plan = schedule_around(
+        &services,
+        &machines,
+        &no_pools(),
+        &HashMap::new(),
+        &reserved,
+    );
+    assert!(plan.placements.is_empty());
+    assert!(plan.preemptions.is_empty());
+}

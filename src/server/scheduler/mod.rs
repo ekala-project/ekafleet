@@ -19,6 +19,11 @@ use scoring::{compute_score, find_preemption_candidate};
 /// Used to provide data-locality scoring for Stateful jobs.
 pub type CurrentPlacements = HashMap<(String, String), String>;
 
+/// Resources held on nodes by replicas the scheduler does not place, keyed
+/// by node: blue's replicas while a blue-green cutover runs. They count
+/// against the node's capacity but cannot be preempted or spread against.
+pub type Reserved = HashMap<String, Vec<ResourceRequirements>>;
+
 /// Result of scheduling: which services go to which machines.
 #[derive(Debug, Clone)]
 pub struct PlacementPlan {
@@ -173,6 +178,18 @@ impl Candidate {
         self.assigned_services.retain(|s| s != service_name);
     }
 
+    /// Count resources held by a replica this scheduling run does not
+    /// place. Unlike [`Self::allocate`] it assigns no service, so the
+    /// replica is neither preempted nor seen by spread or anti-affinity.
+    fn reserve(&mut self, reqs: &ResourceRequirements) {
+        self.allocated_cpu += reqs.cpu;
+        self.allocated_memory += reqs.memory;
+        self.allocated_disk += self.disk_for(reqs);
+        for (key, val) in &reqs.extended {
+            *self.allocated_extended.entry(key.clone()).or_insert(0) += val;
+        }
+    }
+
     /// Check if this candidate has enough resources for the given requirements.
     fn has_resources_for(&self, reqs: &ResourceRequirements) -> bool {
         self.available_cpu() >= reqs.cpu
@@ -192,6 +209,24 @@ pub fn schedule(
     machines: &HashMap<String, MachineConfig>,
     node_pools: &HashMap<String, NodePoolConfig>,
     current_placements: &CurrentPlacements,
+) -> PlacementPlan {
+    schedule_around(
+        services,
+        machines,
+        node_pools,
+        current_placements,
+        &Reserved::new(),
+    )
+}
+
+/// Schedule all services across available machines, around the resources
+/// `reserved` already holds on them.
+pub fn schedule_around(
+    services: &HashMap<String, ServiceConfig>,
+    machines: &HashMap<String, MachineConfig>,
+    node_pools: &HashMap<String, NodePoolConfig>,
+    current_placements: &CurrentPlacements,
+    reserved: &Reserved,
 ) -> PlacementPlan {
     let mut candidates: Vec<Candidate> = machines
         .iter()
@@ -228,6 +263,11 @@ pub fn schedule(
     // equal scores always resolve the same way and instances don't move
     // around between reconciliations.
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    for candidate in &mut candidates {
+        for reqs in reserved.get(&candidate.name).into_iter().flatten() {
+            candidate.reserve(reqs);
+        }
+    }
 
     // Pre-compute pool algorithms for quick lookup
     let pool_algorithms: HashMap<String, &SchedulerAlgorithm> = node_pools

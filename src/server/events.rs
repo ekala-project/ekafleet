@@ -245,6 +245,22 @@ impl EventStore {
         history.push_back(record);
     }
 
+    /// Remember a deployment started elsewhere (by an earlier leader, or
+    /// before a restart) so its completion is recorded against it.
+    pub async fn track_deploy(&self, record: DeployRecord) {
+        let mut history = self.deploy_history.write().await;
+        if history
+            .iter()
+            .any(|r| r.deployment_id == record.deployment_id)
+        {
+            return;
+        }
+        if history.len() >= MAX_DEPLOY_HISTORY {
+            history.pop_front();
+        }
+        history.push_back(record);
+    }
+
     /// Record the completion of a deployment.
     pub async fn record_deploy_complete(
         &self,

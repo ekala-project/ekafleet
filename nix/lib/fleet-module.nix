@@ -487,6 +487,7 @@ let
     canary = mkOption {
       type = types.ints.unsigned;
       default = 0;
+      description = "canary: instances updated (at least one) before the rollout awaits `ekafleet deployment promote`.";
     };
     minHealthyTime = mkOption {
       type = types.ints.unsigned;
@@ -507,6 +508,7 @@ let
     progressDeadline = mkOption {
       type = types.nullOr types.ints.unsigned;
       default = null;
+      description = "Seconds each phase of a rolling or canary rollout may take: from its start to the canaries' promotion, and from the promotion to the end.";
     };
     healthCheck = mkOption {
       type = types.enum [

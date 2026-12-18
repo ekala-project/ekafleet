@@ -13,9 +13,11 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ekafleet::proto::agent_message::Payload;
@@ -215,13 +217,18 @@ fn commit(flake: &Path) {
     }
 }
 
-/// A joined agent that reports every service it is told to run as healthy
-/// and forwards the `web` command of each `DesiredState` it receives.
+/// A joined agent that runs every service it is told to, at the version
+/// (store path) its desired state or a later deploy gives it, and reports
+/// it running and healthy, except the versions marked `broken`, which it
+/// reports failed. It forwards the `web` spec of each `DesiredState` and
+/// deploy it receives.
 struct Agent {
     /// Each `web` spec received, with the `DesiredState`'s cache key.
     commands: mpsc::UnboundedReceiver<(ServiceSpec, String)>,
     /// Fleet key and secret updates, in the order received.
     secrets: mpsc::UnboundedReceiver<ServerPayload>,
+    /// Versions that never come up.
+    broken: Arc<Mutex<HashSet<String>>>,
 }
 
 async fn join_agent(server: &Server, dir: &Path, agent_dir: &Path) -> Identity {
@@ -271,35 +278,65 @@ async fn connect_agent(server: &Server, dir: &Path, identity: Identity) -> Agent
 
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let (secrets_tx, secrets) = mpsc::unbounded_channel();
+    let broken: Arc<Mutex<HashSet<String>>> = Default::default();
+    let is_broken = broken.clone();
     tokio::spawn(async move {
-        let mut services: Vec<String> = Vec::new();
+        let mut services: Vec<ServiceSpec> = Vec::new();
+        let mut cache_key = String::new();
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
                 msg = inbound.message() => {
                     let Ok(Some(msg)) = msg else { return };
-                    if let Some(p @ (ServerPayload::FleetKey(_) | ServerPayload::Secret(_))) = msg.payload {
-                        let _ = secrets_tx.send(p);
-                    } else if let Some(ServerPayload::DesiredState(ds)) = msg.payload {
-                        services = ds.services.iter().map(|s| s.name.clone()).collect();
-                        if let Some(web) = ds.services.iter().find(|s| s.name == "web") {
-                            let _ = commands_tx.send((web.clone(), ds.cache_public_key.clone()));
+                    match msg.payload {
+                        Some(p @ (ServerPayload::FleetKey(_) | ServerPayload::Secret(_))) => {
+                            let _ = secrets_tx.send(p);
                         }
+                        Some(ServerPayload::DesiredState(ds)) => {
+                            services = ds.services.clone();
+                            cache_key = ds.cache_public_key.clone();
+                            if let Some(web) = ds.services.iter().find(|s| s.name == "web") {
+                                let _ = commands_tx.send((web.clone(), cache_key.clone()));
+                            }
+                        }
+                        // As the agent does: a native service runs the
+                        // version deployed.
+                        Some(ServerPayload::Deploy(cmd)) => {
+                            if let Some(spec) = services.iter_mut().find(|s| s.name == cmd.service_name) {
+                                spec.store_path = cmd.store_path.clone();
+                                if spec.container_image.is_empty() && !cmd.store_path.is_empty() {
+                                    spec.command = cmd.store_path.clone();
+                                }
+                                if spec.name == "web" {
+                                    let _ = commands_tx.send((spec.clone(), cache_key.clone()));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 _ = tick.tick() => {
+                    let broken = is_broken.lock().unwrap().clone();
+                    let up = |spec: &ServiceSpec| !broken.contains(&spec.store_path);
                     let report = AgentMessage {
                         payload: Some(Payload::Health(HealthReport {
                             node_id: NODE.into(),
                             services: services
                                 .iter()
-                                .map(|name| ServiceHealth {
-                                    service_name: name.clone(),
-                                    instance_id: format!("{name}-0"),
-                                    status: HealthStatus::Healthy as i32,
-                                    readiness: HealthStatus::Healthy as i32,
-                                    message: String::new(),
-                                    checked_at: 0,
+                                .map(|spec| {
+                                    let health = if up(spec) {
+                                        HealthStatus::Healthy
+                                    } else {
+                                        HealthStatus::Unhealthy
+                                    };
+                                    ServiceHealth {
+                                        service_name: spec.name.clone(),
+                                        instance_id: format!("{}-0", spec.name),
+                                        status: health as i32,
+                                        readiness: health as i32,
+                                        message: String::new(),
+                                        checked_at: 0,
+                                    }
                                 })
                                 .collect(),
                         })),
@@ -309,11 +346,15 @@ async fn connect_agent(server: &Server, dir: &Path, identity: Identity) -> Agent
                             node_id: NODE.into(),
                             running_services: services
                                 .iter()
-                                .map(|name| ServiceInstance {
-                                    service_name: name.clone(),
-                                    instance_id: format!("{name}-0"),
-                                    store_path: String::new(),
-                                    state: ServiceState::ServiceRunning as i32,
+                                .map(|spec| ServiceInstance {
+                                    service_name: spec.name.clone(),
+                                    instance_id: format!("{}-0", spec.name),
+                                    store_path: spec.store_path.clone(),
+                                    state: if up(spec) {
+                                        ServiceState::ServiceRunning
+                                    } else {
+                                        ServiceState::ServiceFailed
+                                    } as i32,
                                 })
                                 .collect(),
                             current_system_path: String::new(),
@@ -326,7 +367,11 @@ async fn connect_agent(server: &Server, dir: &Path, identity: Identity) -> Agent
             }
         }
     });
-    Agent { commands, secrets }
+    Agent {
+        commands,
+        secrets,
+        broken,
+    }
 }
 
 impl Agent {
@@ -1007,6 +1052,9 @@ async fn apply_builds_closures_and_serves_them_to_the_assigned_agent() {
     );
     assert!(spec.store_paths.iter().all(|p| !Path::new(p).exists()));
 
+    // Specs received so far include `web` as the version still running
+    // while /bin/plain rolled out.
+    while agent.commands.try_recv().is_ok() {}
     let rollback = admin
         .rollback(RollbackRequest { to_revision: 1 })
         .await
@@ -1411,4 +1459,261 @@ async fn static_secrets_are_set_scoped_and_pushed_to_the_assigned_agent() {
             break;
         }
     }
+}
+
+/// `web` (with `command`) rolled out with `update`.
+fn write_web(flake: &Path, command: &str, update: serde_json::Value) {
+    let mut update_config = serde_json::json!({ "minHealthyTime": 0, "healthyDeadline": 300 });
+    update_config
+        .as_object_mut()
+        .unwrap()
+        .extend(update.as_object().unwrap().clone());
+    write_fleet_services(
+        flake,
+        serde_json::json!({
+            "web": {
+                "command": command,
+                "resources": { "cpu": { "request": 100 }, "memory": { "request": 64 } },
+                "scheduling": { "replicas": 1, "update": update_config }
+            }
+        }),
+    );
+}
+
+/// `web`'s deployments, newest first, as `deployment status` lists them.
+async fn deployments(client: &mut Client) -> Vec<ekafleet::proto::DeploymentRecord> {
+    client
+        .list_deployments(ListDeploymentsRequest {
+            service: "web".into(),
+            limit: 10,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .deployments
+}
+
+/// Wait until `web`'s newest deployment has `status`, and return it.
+async fn wait_deployment(client: &mut Client, status: &str) -> ekafleet::proto::DeploymentRecord {
+    for _ in 0..300 {
+        if let Some(first) = deployments(client).await.into_iter().next()
+            && first.status == status
+        {
+            return first;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "web's deployment never became {status}: {:?}",
+        deployments(client).await
+    );
+}
+
+async fn web_events(client: &mut Client) -> Vec<String> {
+    client
+        .events(EventsRequest {
+            service: "web".into(),
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .events
+        .into_iter()
+        .map(|e| e.message)
+        .collect()
+}
+
+/// A canary awaiting promotion is kept in Raft: after a crash the server
+/// still runs the canary version on its node, and promotes it; a later
+/// canary failed by an operator rolls back to the promoted version.
+#[tokio::test]
+async fn a_canary_awaits_promotion_across_a_restart() {
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let flake = dir.path().join("fleet");
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let identity = join_agent(&server, dir.path(), &dir.path().join("agent")).await;
+    let mut agent = connect_agent(&server, dir.path(), identity.clone()).await;
+    let canary = || serde_json::json!({ "strategy": "canary", "canary": 1 });
+
+    // The first deployment is made in place.
+    write_web(&flake, "/bin/v1", canary());
+    commit(&flake);
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    agent.expect_command("/bin/v1").await;
+    assert_eq!(
+        wait_deployment(&mut admin, "succeeded").await.store_path,
+        "/bin/v1"
+    );
+
+    // The next goes to the canary, which then waits.
+    write_web(&flake, "/bin/v2", canary());
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    agent.expect_command("/bin/v2").await;
+    let waiting = wait_deployment(&mut admin, "awaiting_promotion").await;
+    assert_eq!(
+        (
+            waiting.store_path.as_str(),
+            waiting.previous_store_path.as_str(),
+            waiting.strategy.as_str(),
+            waiting.updated_nodes,
+        ),
+        ("/bin/v2", "/bin/v1", "canary", 1)
+    );
+
+    // A restarted server keeps the canary where it is.
+    drop(agent);
+    server.crash();
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let mut agent = connect_agent(&server, dir.path(), identity.clone()).await;
+    agent.expect_command("/bin/v2").await;
+    let still = wait_deployment(&mut admin, "awaiting_promotion").await;
+    assert_eq!(still.deployment_id, waiting.deployment_id);
+
+    let promoted = admin
+        .promote_deployment(ekafleet::proto::PromoteRequest {
+            service_name: "web".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(promoted.success, "{}", promoted.message);
+    let done = wait_deployment(&mut admin, "succeeded").await;
+    assert_eq!(done.store_path, "/bin/v2");
+    assert_eq!(done.previous_store_path, "/bin/v1");
+    let events = web_events(&mut admin).await;
+    for want in ["promoted", "Succeeded"] {
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains(&waiting.deployment_id) && e.contains(want)),
+            "{want}: {events:?}"
+        );
+    }
+    // Promoting again finds nothing to promote.
+    let again = admin
+        .promote_deployment(ekafleet::proto::PromoteRequest {
+            service_name: "web".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!again.success);
+
+    // A canary failed by an operator goes back to the version it replaced
+    // and stays there.
+    write_web(&flake, "/bin/v3", canary());
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    agent.expect_command("/bin/v3").await;
+    let canary_v3 = wait_deployment(&mut admin, "awaiting_promotion").await;
+    let failed = admin
+        .fail_deployment(ekafleet::proto::FailDeploymentRequest {
+            service_name: "web".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(failed.success, "{}", failed.message);
+    agent.expect_command("/bin/v2").await;
+    let rolled_back = wait_deployment(&mut admin, "rolled_back").await;
+    assert_eq!(rolled_back.deployment_id, canary_v3.deployment_id);
+    assert_eq!(rolled_back.message, "failed by an operator");
+    assert!(rolled_back.completed_at > 0);
+    assert!(
+        web_events(&mut admin)
+            .await
+            .iter()
+            .any(|e| e.contains(&canary_v3.deployment_id) && e.contains("RolledBack")),
+    );
+    // Later cycles keep it rolled back.
+    drop(agent);
+    let mut agent = connect_agent(&server, dir.path(), identity).await;
+    agent.expect_command("/bin/v2").await;
+}
+
+/// `deployment fail` on a rolling deploy stuck in its health gate stops
+/// it and rolls the updated replica back.
+#[tokio::test]
+async fn failing_a_stuck_rolling_deploy_rolls_it_back() {
+    if !nix_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let flake = dir.path().join("fleet");
+    let server = start(dir.path()).await;
+    let mut admin = client(&server, dir.path(), ADMIN_TOKEN).await;
+    let identity = join_agent(&server, dir.path(), &dir.path().join("agent")).await;
+    let mut agent = connect_agent(&server, dir.path(), identity).await;
+
+    write_web(&flake, "/bin/v1", serde_json::json!({}));
+    commit(&flake);
+    let (status, _, messages) = apply(&mut admin, &flake).await;
+    assert_eq!(status, ApplyStatus::ApplySucceeded, "{messages:?}");
+    agent.expect_command("/bin/v1").await;
+
+    // v2 never comes up: the rollout waits in its health gate.
+    agent.broken.lock().unwrap().insert("/bin/v2".into());
+    write_web(&flake, "/bin/v2", serde_json::json!({}));
+    let applying = {
+        let mut admin = admin.clone();
+        let flake = flake.clone();
+        tokio::spawn(async move { apply(&mut admin, &flake).await })
+    };
+    agent.expect_command("/bin/v2").await;
+    let stuck = wait_deployment(&mut admin, "in_progress").await;
+    assert_eq!((stuck.updated_nodes, stuck.instance_count), (1, 1));
+    assert_eq!(stuck.strategy, "rolling");
+
+    let failed = admin
+        .fail_deployment(ekafleet::proto::FailDeploymentRequest {
+            service_name: "web".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(failed.success, "{}", failed.message);
+    agent.expect_command("/bin/v1").await;
+    // The apply waiting for the rollout reports it stopped.
+    let (status, _, messages) = applying.await.unwrap();
+    assert_eq!(status, ApplyStatus::ApplyFailed, "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m.contains("stopped")),
+        "{messages:?}"
+    );
+
+    let rolled_back = wait_deployment(&mut admin, "rolled_back").await;
+    assert_eq!(rolled_back.deployment_id, stuck.deployment_id);
+    let current = deployments(&mut admin).await;
+    assert_eq!(current[1].status, "succeeded");
+    assert_eq!(current[1].store_path, "/bin/v1");
+    assert!(
+        web_events(&mut admin)
+            .await
+            .iter()
+            .any(|e| e.contains(&stuck.deployment_id) && e.contains("RolledBack")),
+    );
+
+    // Failing it again is refused, as is failing a service at rest.
+    let again = admin
+        .fail_deployment(ekafleet::proto::FailDeploymentRequest {
+            service_name: "web".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!again.success);
+    assert!(
+        again.message.contains("already rolled back"),
+        "{}",
+        again.message
+    );
 }

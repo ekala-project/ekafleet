@@ -1850,31 +1850,141 @@ impl FleetControl for FleetControlService {
         require_permission(&request, Permission::Read)?;
         let visible = self.visible_services(&request).await;
         let req = request.into_inner();
-        let _limit = if req.limit == 0 {
+        let limit = if req.limit == 0 {
             20
         } else {
             req.limit as usize
         };
+        let shown = |service: &str| {
+            (req.service.is_empty() || req.service == service)
+                && visible.as_ref().is_none_or(|v| v.contains(service))
+        };
+        let config = self
+            .raft_state
+            .current_config()
+            .await
+            .and_then(|r| r.config().ok());
+        let strategy_of = |service: &str| {
+            config
+                .as_ref()
+                .and_then(|c| c.services.get(service))
+                .map(|cfg| super::rollout::strategy_name(&cfg.scheduling.update.strategy))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let command = |value: &serde_json::Value| {
+            value
+                .get("command")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .to_string()
+        };
 
-        // Deployment history is stored in EventStore which is not on
-        // FleetControlService. Return data from Raft state deployments.
-        let deployments = self.raft_state.all_deployments().await;
-        let records: Vec<_> = deployments
-            .values()
-            .filter(|d| req.service.is_empty() || d.service_name == req.service)
-            .filter(|d| visible.as_ref().is_none_or(|v| v.contains(&d.service_name)))
-            .map(|d| crate::proto::DeploymentRecord {
-                deployment_id: format!("{}-gen{}", d.service_name, d.generation),
+        // Rollouts and cutovers in progress or stopped, then what each
+        // service runs, then the versions it ran before.
+        let mut active = Vec::new();
+        for (service, record) in super::rollout::records(&self.raft_state).await {
+            if !shown(&service) {
+                continue;
+            }
+            active.push(crate::proto::DeploymentRecord {
+                deployment_id: record.deployment_id.clone(),
+                service_name: service.clone(),
+                started_at: record.started,
+                completed_at: if record.phase.finished() {
+                    record.since
+                } else {
+                    0
+                },
+                status: record.phase.as_str().to_string(),
+                strategy: super::rollout::strategy_name(&record.strategy).to_string(),
+                instance_count: record.instances,
+                store_path: record.store_path.clone(),
+                message: record.reason.clone(),
+                previous_store_path: record.previous_store_path.clone(),
+                updated_nodes: record.deployed.len() as u32,
+            });
+        }
+        for (service, record) in super::bluegreen::records(&self.raft_state).await {
+            let Some(cutover) = record.cutover.as_ref().filter(|_| shown(&service)) else {
+                continue;
+            };
+            let status = match cutover.phase {
+                super::bluegreen::Phase::Staging => "staging",
+                super::bluegreen::Phase::Live => "switched",
+                super::bluegreen::Phase::Failed => "failed",
+            };
+            active.push(crate::proto::DeploymentRecord {
+                deployment_id: format!("{service}-bg{}", cutover.started),
+                service_name: service.clone(),
+                started_at: cutover.started,
+                completed_at: if cutover.phase == super::bluegreen::Phase::Failed {
+                    cutover.since
+                } else {
+                    0
+                },
+                status: status.to_string(),
+                strategy: "blue-green".to_string(),
+                instance_count: cutover.placements.len() as u32,
+                store_path: command(&cutover.config),
+                message: cutover.reason.clone(),
+                previous_store_path: command(&record.live),
+                updated_nodes: cutover.placements.len() as u32,
+            });
+        }
+        active.sort_by_key(|d| std::cmp::Reverse(d.started_at));
+
+        let mut done = Vec::new();
+        for d in self.raft_state.all_deployments().await.into_values() {
+            if !shown(&d.service_name) {
+                continue;
+            }
+            let id = |generation: u64| format!("{}-gen{generation}", d.service_name);
+            done.push(crate::proto::DeploymentRecord {
+                deployment_id: id(d.generation),
                 service_name: d.service_name.clone(),
                 started_at: d.deployed_at,
                 completed_at: d.deployed_at,
                 status: "succeeded".to_string(),
-                strategy: "rolling".to_string(),
+                strategy: strategy_of(&d.service_name),
                 instance_count: d.placements.len() as u32,
                 store_path: d.store_path.clone(),
-            })
-            .collect();
+                message: String::new(),
+                previous_store_path: d
+                    .history
+                    .last()
+                    .map(|r| r.store_path.clone())
+                    .unwrap_or_default(),
+                updated_nodes: d.placements.len() as u32,
+            });
+            for (i, revision) in d.history.iter().enumerate() {
+                done.push(crate::proto::DeploymentRecord {
+                    deployment_id: id(revision.generation),
+                    service_name: d.service_name.clone(),
+                    started_at: revision.deployed_at,
+                    completed_at: revision.deployed_at,
+                    status: "superseded".to_string(),
+                    strategy: String::new(),
+                    instance_count: 0,
+                    store_path: revision.store_path.clone(),
+                    message: String::new(),
+                    previous_store_path: i
+                        .checked_sub(1)
+                        .map(|p| d.history[p].store_path.clone())
+                        .unwrap_or_default(),
+                    updated_nodes: 0,
+                });
+            }
+        }
+        // Newest first; a service's current deployment before the ones it
+        // superseded in the same second.
+        done.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| (a.status != "succeeded").cmp(&(b.status != "succeeded")))
+        });
 
+        let records = active.into_iter().chain(done).take(limit).collect();
         Ok(Response::new(ListDeploymentsResponse {
             deployments: records,
         }))
@@ -1885,73 +1995,51 @@ impl FleetControl for FleetControlService {
         request: Request<PromoteRequest>,
     ) -> Result<Response<PromoteResponse>, Status> {
         require_permission(&request, Permission::Deploy)?;
-        self.require_service_access(&request, &request.get_ref().service_name)
-            .await?;
+        let service = request.get_ref().service_name.clone();
+        self.require_service_access(&request, &service).await?;
+        tracing::info!(service = %service, "Promote deployment requested");
+
+        let result = match self.service_config(&service).await {
+            Some(cfg) => {
+                let events = Some(&self.event_store);
+                match super::bluegreen::promote(
+                    &self.raft_state,
+                    &self.state,
+                    events,
+                    &service,
+                    &cfg,
+                )
+                .await
+                {
+                    Some(result) => result,
+                    None => super::rollout::promote(
+                        &self.raft_state,
+                        &self.state,
+                        events,
+                        &service,
+                        &cfg,
+                    )
+                    .await
+                    .unwrap_or_else(|| {
+                        Err(format!("'{service}' has no deployment awaiting promotion"))
+                    }),
+                }
+            }
+            None => Err(format!("'{service}' is not in the applied configuration")),
+        };
+        let (success, message, outcome) = match result {
+            Ok(message) => (true, message, super::audit::AuditOutcome::Success),
+            Err(message) => (false, message, super::audit::AuditOutcome::Failed),
+        };
         self.audit(
             &request,
             super::audit::AuditAction::Apply,
-            &request.get_ref().service_name,
-            "promote deployment",
-            super::audit::AuditOutcome::Success,
+            &service,
+            &format!("promote deployment: {message}"),
+            outcome,
         )
         .await;
-        let req = request.into_inner();
-        tracing::info!(service = %req.service_name, "Promote deployment requested");
-
-        if let Some(cfg) = self.service_config(&req.service_name).await
-            && let Some(result) = super::bluegreen::promote(
-                &self.raft_state,
-                &self.state,
-                Some(&self.event_store),
-                &req.service_name,
-                &cfg,
-            )
-            .await
-        {
-            let (success, message) = match result {
-                Ok(message) => (true, message),
-                Err(message) => (false, message),
-            };
-            return Ok(Response::new(PromoteResponse { success, message }));
-        }
-
-        let pending = match self.state.pending_canaries().take(&req.service_name).await {
-            Some(p) => p,
-            None => {
-                return Ok(Response::new(PromoteResponse {
-                    success: false,
-                    message: format!(
-                        "No canary deployment awaiting promotion for '{}'",
-                        req.service_name
-                    ),
-                }));
-            }
-        };
-
-        match crate::server::deployer::promote_canary(
-            &self.state,
-            &pending,
-            Some(&self.event_store),
-        )
-        .await
-        {
-            Ok(()) => Ok(Response::new(PromoteResponse {
-                success: true,
-                message: format!(
-                    "Canary deployment for '{}' promoted to full rollout",
-                    req.service_name
-                ),
-            })),
-            Err(e) => {
-                // Re-register the pending canary so the operator can retry or
-                // fail it, rather than silently losing the deployment.
-                self.state.pending_canaries().insert(pending).await;
-                Ok(Response::new(PromoteResponse {
-                    success: false,
-                    message: format!("Promotion of '{}' failed: {e}", req.service_name),
-                }))
-            }
-        }
+        Ok(Response::new(PromoteResponse { success, message }))
     }
 
     async fn fail_deployment(
@@ -1959,56 +2047,36 @@ impl FleetControl for FleetControlService {
         request: Request<FailDeploymentRequest>,
     ) -> Result<Response<FailDeploymentResponse>, Status> {
         require_permission(&request, Permission::Deploy)?;
-        self.require_service_access(&request, &request.get_ref().service_name)
-            .await?;
+        let service = request.get_ref().service_name.clone();
+        self.require_service_access(&request, &service).await?;
+        tracing::info!(service = %service, "Fail deployment requested");
+
+        let events = Some(&self.event_store);
+        let result =
+            match super::bluegreen::fail(&self.raft_state, &self.state, events, &service).await {
+                Some(result) => Some(result),
+                None => match self.service_config(&service).await {
+                    Some(cfg) => {
+                        super::rollout::fail(&self.raft_state, &self.state, events, &service, &cfg)
+                            .await
+                    }
+                    None => None,
+                },
+            }
+            .unwrap_or_else(|| Err(format!("'{service}' has no deployment in progress")));
+        let (success, message, outcome) = match result {
+            Ok(message) => (true, message, super::audit::AuditOutcome::Success),
+            Err(message) => (false, message, super::audit::AuditOutcome::Failed),
+        };
         self.audit(
             &request,
             super::audit::AuditAction::Rollback,
-            &request.get_ref().service_name,
-            "fail deployment",
-            super::audit::AuditOutcome::Success,
+            &service,
+            &format!("fail deployment: {message}"),
+            outcome,
         )
         .await;
-        let req = request.into_inner();
-        tracing::info!(service = %req.service_name, "Fail deployment requested");
-
-        if let Some(result) = super::bluegreen::fail(
-            &self.raft_state,
-            &self.state,
-            Some(&self.event_store),
-            &req.service_name,
-        )
-        .await
-        {
-            let (success, message) = match result {
-                Ok(message) => (true, message),
-                Err(message) => (false, message),
-            };
-            return Ok(Response::new(FailDeploymentResponse { success, message }));
-        }
-
-        let pending = match self.state.pending_canaries().take(&req.service_name).await {
-            Some(p) => p,
-            None => {
-                return Ok(Response::new(FailDeploymentResponse {
-                    success: false,
-                    message: format!(
-                        "No canary deployment awaiting promotion for '{}'",
-                        req.service_name
-                    ),
-                }));
-            }
-        };
-
-        crate::server::deployer::fail_canary(&self.state, &pending, Some(&self.event_store)).await;
-
-        Ok(Response::new(FailDeploymentResponse {
-            success: true,
-            message: format!(
-                "Deployment for '{}' marked as failed — canary rolled back",
-                req.service_name
-            ),
-        }))
+        Ok(Response::new(FailDeploymentResponse { success, message }))
     }
 
     async fn create_acl_token(
@@ -2791,6 +2859,8 @@ pub async fn serve_grpc(
             leader_tasks(term);
         },
         move || {
+            // Rollouts carry on under the next leader, from their records.
+            stop_state.rollouts().halt();
             // Agents reconnect to the new leader.
             let state = stop_state.clone();
             tokio::spawn(async move { state.disconnect_agents().await });

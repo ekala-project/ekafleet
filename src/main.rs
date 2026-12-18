@@ -768,17 +768,20 @@ enum DeploymentAction {
         #[arg(long, default_value = "20")]
         limit: u32,
     },
-    /// Show deployment history for a service
+    /// Show a service's deployment in progress and its history
     Status {
         /// Service name
         service: String,
     },
-    /// Promote a canary deployment
+    /// Promote a canary awaiting promotion to the remaining replicas; for
+    /// blue-green, switch traffic to healthy green now, or retire blue now
     Promote {
         /// Service name
         service: String,
     },
-    /// Fail a stuck deployment (triggers rollback)
+    /// Stop a rolling or canary deployment in any phase and roll its updated
+    /// replicas back to the last good version; for blue-green, switch
+    /// traffic back to blue and stop green
     Fail {
         /// Service name
         service: String,
