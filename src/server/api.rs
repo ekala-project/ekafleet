@@ -2085,18 +2085,43 @@ impl FleetControl for FleetControlService {
         request: Request<RevokeAclTokenRequest>,
     ) -> Result<Response<RevokeAclTokenResponse>, Status> {
         require_fleet_permission(&request, Permission::ManageTokens)?;
-        let token = request.get_ref().token.clone();
-        tracing::info!(token_prefix = %&token[..8.min(token.len())], "ACL token revoke requested");
-
-        let revoked = self
-            .token_store
-            .revoke(&token)
-            .await
-            .map_err(super::membership::write_failed)?;
+        let req = request.get_ref();
+        let (id, revoked) = match (req.token.is_empty(), req.id.is_empty()) {
+            (false, true) => {
+                let id = super::rbac::token_id(&req.token);
+                tracing::info!(token_id = %id, "ACL token revoke requested");
+                let revoked = self
+                    .token_store
+                    .revoke(&req.token)
+                    .await
+                    .map_err(super::membership::write_failed)?;
+                (id, revoked)
+            }
+            (true, false) => {
+                let id = req.id.clone();
+                tracing::info!(token_id = %id, "ACL token revoke by ID requested");
+                let outcome = self
+                    .token_store
+                    .revoke_id(&id)
+                    .await
+                    .map_err(super::membership::write_failed)?;
+                if outcome == super::rbac::RevokeById::Ambiguous {
+                    return Err(Status::failed_precondition(format!(
+                        "more than one token has ID {id}; revoke it by the token itself"
+                    )));
+                }
+                (id, outcome == super::rbac::RevokeById::Revoked)
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "give either the token or its ID, not both",
+                ));
+            }
+        };
         self.audit(
             &request,
             super::audit::AuditAction::TokenRevoke,
-            &super::rbac::token_id(&token),
+            &id,
             "revoke ACL token",
             if revoked {
                 super::audit::AuditOutcome::Success
@@ -2116,13 +2141,20 @@ impl FleetControl for FleetControlService {
         let tokens = self.token_store.list().await;
         let infos = tokens
             .into_iter()
-            .map(
-                |(description, role, namespace)| crate::proto::AclTokenInfo {
-                    description,
-                    role: format!("{role:?}").to_lowercase(),
-                    namespace: namespace.unwrap_or_default(),
-                },
-            )
+            .map(|t| {
+                let (oidc_issuer, oidc_subject) =
+                    t.oidc.map(|o| (o.issuer, o.subject)).unwrap_or_default();
+                crate::proto::AclTokenInfo {
+                    description: t.description,
+                    role: t.role.name(),
+                    namespace: t.namespace.unwrap_or_default(),
+                    id: t.id,
+                    created_at: t.created_at,
+                    expires_at: t.expires_at.unwrap_or(0),
+                    oidc_issuer,
+                    oidc_subject,
+                }
+            })
             .collect();
         Ok(Response::new(ListAclTokensResponse { tokens: infos }))
     }
@@ -2742,6 +2774,7 @@ pub async fn serve_grpc(
     let identity = tls.identity.clone();
     let stop_state = service.state.clone();
     let term_pipeline = service.apply_pipeline();
+    let term_tokens = service.token_store.clone();
     let term_gcroots = service
         .binary_cache
         .is_some()
@@ -2771,6 +2804,8 @@ pub async fn serve_grpc(
                     }
                 });
             }
+            // Logins mint a token each; drop them once they expire.
+            term_tokens.spawn_pruning(term.clone());
             term_pipeline
                 .flake_watcher
                 .spawn(term_pipeline.clone(), term.clone());

@@ -2273,36 +2273,97 @@ pub async fn cmd_secret_revoke(
     Ok(())
 }
 
-pub async fn cmd_acl_token_revoke(token: String, server: String) -> anyhow::Result<()> {
+/// `ekafleet acl token revoke`: by the token itself, or by its ID.
+pub async fn cmd_acl_token_revoke(
+    token: Option<String>,
+    id: Option<String>,
+    server: String,
+) -> anyhow::Result<()> {
     let mut client = connect_server(&server).await?;
-    let resp = client
-        .revoke_acl_token(ekafleet::proto::RevokeAclTokenRequest {
-            token: token.clone(),
-        })
-        .await?;
-    let result = resp.into_inner();
+    let request = match (token, id) {
+        (Some(token), None) => ekafleet::proto::RevokeAclTokenRequest {
+            token,
+            id: String::new(),
+        },
+        (None, Some(id)) => ekafleet::proto::RevokeAclTokenRequest {
+            token: String::new(),
+            id,
+        },
+        _ => anyhow::bail!("give either a token or --id"),
+    };
+    let result = client.revoke_acl_token(request).await?.into_inner();
     if result.success {
         println!("Token revoked.");
     } else {
-        anyhow::bail!("Failed to revoke token");
+        anyhow::bail!("no such token");
     }
     Ok(())
 }
 
-pub async fn cmd_acl_token_list(server: String) -> anyhow::Result<()> {
-    let mut client = connect_server(&server).await?;
-    let resp = client
-        .list_acl_tokens(ekafleet::proto::ListAclTokensRequest {})
-        .await?;
-    let result = resp.into_inner();
+/// When a token expires, for listings.
+fn token_expiry(expires_at: u64) -> String {
+    if expires_at == 0 {
+        "never".to_string()
+    } else {
+        format_unix_time(expires_at)
+    }
+}
 
+pub async fn cmd_acl_token_list(server: String, output: &OutputFormat) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let result = client
+        .list_acl_tokens(ekafleet::proto::ListAclTokensRequest {})
+        .await?
+        .into_inner();
+
+    if let OutputFormat::Json = output {
+        let tokens: Vec<_> = result
+            .tokens
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "role": t.role,
+                    "namespace": (!t.namespace.is_empty()).then_some(&t.namespace),
+                    "description": t.description,
+                    "createdAt": t.created_at,
+                    "expiresAt": (t.expires_at != 0).then_some(t.expires_at),
+                    "oidc": (!t.oidc_subject.is_empty()).then(|| serde_json::json!({
+                        "issuer": t.oidc_issuer,
+                        "subject": t.oidc_subject,
+                    })),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&tokens)?);
+        return Ok(());
+    }
     if result.tokens.is_empty() {
         println!("No tokens registered.");
-    } else {
-        println!("{:<12}  DESCRIPTION", "ROLE");
-        for token in &result.tokens {
-            println!("{:<12}  {}", token.role, token.description);
+        return Ok(());
+    }
+    println!(
+        "{:<18}  {:<9}  {:<16}  {:<20}  DESCRIPTION",
+        "ID", "ROLE", "NAMESPACE", "EXPIRES"
+    );
+    for token in &result.tokens {
+        let namespace = if token.namespace.is_empty() {
+            "*"
+        } else {
+            &token.namespace
+        };
+        let mut description = token.description.clone();
+        if !token.oidc_subject.is_empty() {
+            description.push_str(&format!(" (subject {})", token.oidc_subject));
         }
+        println!(
+            "{:<18}  {:<9}  {:<16}  {:<20}  {}",
+            token.id,
+            token.role,
+            namespace,
+            token_expiry(token.expires_at),
+            description
+        );
     }
     Ok(())
 }

@@ -1043,12 +1043,24 @@ enum AclTokenAction {
         #[arg(long, default_value = "")]
         namespace: String,
     },
-    /// Revoke an ACL token
+    /// Revoke an ACL token, by the token itself or by its ID
     Revoke {
         /// Token to revoke
-        token: String,
+        // Its own ID: the global `--token` (the caller's credential) is
+        // also named `token`, and must not be shadowed here.
+        #[arg(
+            id = "revoked_token",
+            value_name = "TOKEN",
+            required_unless_present = "id",
+            conflicts_with = "id"
+        )]
+        token: Option<String>,
+        /// Revoke by ID (`token:` and 12 hex digits, as `acl token list`
+        /// shows it), e.g. a token an OIDC login minted
+        #[arg(long)]
+        id: Option<String>,
     },
-    /// List all ACL tokens
+    /// List the ACL tokens that have not expired
     List {},
 }
 
@@ -1687,10 +1699,12 @@ async fn main() -> anyhow::Result<()> {
                     description,
                     namespace,
                 } => commands::cmd_acl_token_create(role, description, namespace, server).await?,
-                AclTokenAction::Revoke { token } => {
-                    commands::cmd_acl_token_revoke(token, server).await?
+                AclTokenAction::Revoke { token, id } => {
+                    commands::cmd_acl_token_revoke(token, id, server).await?
                 }
-                AclTokenAction::List {} => commands::cmd_acl_token_list(server).await?,
+                AclTokenAction::List {} => {
+                    commands::cmd_acl_token_list(server, &cli.output).await?
+                }
             },
         },
 

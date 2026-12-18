@@ -1529,6 +1529,8 @@ message CreateACLTokenResponse {
 
 message RevokeACLTokenRequest {
   string token = 1;
+  // Revoke by ID (as `acl token list` shows it) instead of the token.
+  string id = 150;
 }
 
 message RevokeACLTokenResponse {
@@ -1545,6 +1547,14 @@ message ACLTokenInfo {
   string description = 1;
   string role = 2;
   string namespace = 3;
+  // `token:` and the first 12 hex digits of the token's SHA-256.
+  string id = 150;
+  // Unix seconds; `expires_at` is 0 for a token that never expires.
+  uint64 created_at = 151;
+  uint64 expires_at = 152;
+  // For a token minted by an OIDC login: who signed in.
+  string oidc_issuer = 153;
+  string oidc_subject = 154;
 }
 
 // --- NixOS Generation Management ---

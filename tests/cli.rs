@@ -441,6 +441,46 @@ fn node_revoke_fails_without_server() {
         .failure();
 }
 
+// ─── ACL tokens ─────────────────────────────────────────────────────
+
+#[test]
+fn acl_token_revoke_takes_a_token_or_an_id() {
+    ekafleet()
+        .args(["acl", "token", "revoke"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("<TOKEN>"));
+    ekafleet()
+        .args(["acl", "token", "revoke", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--id"));
+    ekafleet()
+        .args([
+            "acl",
+            "token",
+            "revoke",
+            "secret",
+            "--id",
+            "token:000000000000",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn acl_token_revoke_keeps_the_global_token_flag() {
+    // The token being revoked must not shadow the caller's `--token`.
+    let dir = tempfile::tempdir().unwrap();
+    with_config(&dir.path().join("config.json"))
+        .args(["acl", "token", "revoke", "--id", "token:000000000000"])
+        .args(["--token", "admin", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unexpected argument").not());
+}
+
 // ─── Scale subcommand ───────────────────────────────────────────────
 
 #[test]
