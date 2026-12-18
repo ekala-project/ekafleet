@@ -47,6 +47,9 @@ pub struct Controller {
     updates: broadcast::Sender<ReconcileUpdate>,
     /// Departed nodes are removed from the mesh after each cycle.
     mesh: Option<super::mesh::MeshRegistry>,
+    /// Instances last found unplaceable, (service, instance) → reason;
+    /// each is announced once per reason.
+    unplaced: std::sync::Arc<std::sync::Mutex<HashMap<(String, String), String>>>,
 }
 
 impl Controller {
@@ -69,6 +72,7 @@ impl Controller {
             trigger,
             updates: broadcast::channel(64).0,
             mesh: None,
+            unplaced: Default::default(),
         }
     }
 
@@ -208,6 +212,44 @@ impl Controller {
             .await;
     }
 
+    /// Emit `placement.blocked` for each instance newly found unplaceable,
+    /// or unplaceable for a new reason.
+    async fn announce_unplaced(&self, unplaced: &[super::scheduler::BlockedPlacement]) {
+        let fresh: Vec<_> = {
+            let mut known = self.unplaced.lock().unwrap_or_else(|e| e.into_inner());
+            let now: HashMap<_, _> = unplaced
+                .iter()
+                .map(|b| {
+                    (
+                        (b.service_name.clone(), b.instance_id.clone()),
+                        b.reason.clone(),
+                    )
+                })
+                .collect();
+            let fresh = unplaced
+                .iter()
+                .filter(|b| {
+                    known.get(&(b.service_name.clone(), b.instance_id.clone())) != Some(&b.reason)
+                })
+                .cloned()
+                .collect();
+            *known = now;
+            fresh
+        };
+        for b in fresh {
+            self.events
+                .emit_kind(
+                    "placement.blocked",
+                    EventLevel::Warning,
+                    EventCategory::Scheduling,
+                    Some(&b.service_name),
+                    None,
+                    &format!("{} cannot be placed: {}", b.instance_id, b.reason),
+                )
+                .await;
+        }
+    }
+
     /// Emit `drain.completed` once for each draining node that no longer
     /// runs any instance. `drained` remembers the nodes announced.
     async fn announce_drained(&self, drained: &mut std::collections::HashSet<String>) {
@@ -293,7 +335,8 @@ impl Controller {
                         )
                         .await;
                 }
-                let message = if plan.has_changes {
+                self.announce_unplaced(&plan.unplaced).await;
+                let mut message = if plan.has_changes {
                     format!(
                         "Revision {}: {} creates, {} updates, {} destroys, {} reschedules",
                         revision.revision,
@@ -305,6 +348,12 @@ impl Controller {
                 } else {
                     format!("Revision {}: no changes", revision.revision)
                 };
+                for b in &plan.unplaced {
+                    message.push_str(&format!(
+                        "; {} cannot be placed: {}",
+                        b.instance_id, b.reason
+                    ));
+                }
                 ReconcileUpdate {
                     revision: revision.revision,
                     status: ApplyStatus::ApplySucceeded,
@@ -397,5 +446,70 @@ impl Controller {
             self.grpc_addr.clone(),
             ca_cert_pem.to_string(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::scheduler::BlockedPlacement;
+
+    fn blocked(instance: &str, reason: &str) -> BlockedPlacement {
+        BlockedPlacement {
+            service_name: "db".into(),
+            instance_id: instance.into(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Each unplaceable instance is announced once per reason, and again
+    /// if it becomes unplaceable after having been placed.
+    #[tokio::test]
+    async fn unplaced_instances_are_announced_once_per_reason() {
+        let raft = FleetStateMachine::new();
+        let events = EventStore::new();
+        let controller = Controller::new(
+            FleetState::new(),
+            raft.clone(),
+            InstanceTracker::new(raft),
+            JoinTokenStore::new(),
+            events.clone(),
+            "127.0.0.1:7400",
+        );
+        let announced = || async {
+            events
+                .query(Some(EventCategory::Scheduling), Some("db"), 100)
+                .await
+                .into_iter()
+                .filter(|e| e.kind == "placement.blocked")
+                .map(|e| e.message)
+                .collect::<Vec<_>>()
+        };
+
+        let no_zfs = blocked(
+            "db-0",
+            "no feasible machines; alpha has no zfs parent dataset",
+        );
+        controller
+            .announce_unplaced(std::slice::from_ref(&no_zfs))
+            .await;
+        controller
+            .announce_unplaced(std::slice::from_ref(&no_zfs))
+            .await;
+        assert_eq!(
+            announced().await,
+            vec!["db-0 cannot be placed: no feasible machines; alpha has no zfs parent dataset"]
+        );
+
+        let full = blocked(
+            "db-0",
+            "no feasible machines; alpha has 0 MB of 100 MB zfs capacity left, the zfs volumes need 64 MB",
+        );
+        controller.announce_unplaced(&[full]).await;
+        assert_eq!(announced().await.len(), 2);
+
+        controller.announce_unplaced(&[]).await;
+        controller.announce_unplaced(&[no_zfs]).await;
+        assert_eq!(announced().await.len(), 3);
     }
 }

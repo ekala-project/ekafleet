@@ -724,6 +724,12 @@ impl FleetControl for FleetControlService {
 
         let mut warnings = admission.warnings;
         warnings.extend(super::secrets::missing_secret_warnings(&desired, &self.raft_state).await);
+        warnings.extend(plan.unplaced.iter().map(|b| {
+            format!(
+                "service '{}': {} cannot be placed: {}",
+                b.service_name, b.instance_id, b.reason
+            )
+        }));
         Ok(Response::new(PlanResponse {
             operations,
             has_changes: plan.has_changes,
