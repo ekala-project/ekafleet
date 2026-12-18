@@ -14,6 +14,7 @@ pub mod templates;
 
 pub mod bootstrap;
 pub mod closures;
+pub mod crls;
 mod handlers;
 mod helpers;
 mod latest;
@@ -74,6 +75,9 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
     let node_id = config.node_name.clone();
     tracing::info!(node_id = %node_id, "Agent identity established");
 
+    // The fleet's CRLs as last received, enforced from the start.
+    let crls = crls::AgentCrls::load(&config.data_dir, config.ca_cert_pem.as_deref()).await;
+
     // Establish the node identity: a persisted node SVID for this name, or
     // a fresh one obtained with the join token.
     let mut identity = NodeIdentity::new(&config.data_dir);
@@ -105,6 +109,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
                 bootstrap::join_any(
                     &servers,
                     ca_pem,
+                    crls.set(),
                     &node_id,
                     join_token,
                     host_key.as_ref(),
@@ -186,11 +191,10 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         dns.resolver().set_domain(domain).await;
     }
     let wg_manager = WireguardManager::new("wg-fleet", config.mesh.listen_port);
-    let peer_manager = Arc::new(RwLock::new(PeerManager::new(
-        wg_manager,
-        config.mesh.clone(),
-        &servers[0],
-    )));
+    let peer_manager = Arc::new(RwLock::new(
+        PeerManager::new(wg_manager, config.mesh.clone(), &servers[0])
+            .with_crls(crls.set().clone()),
+    ));
     let policy_enforcer = Arc::new(PolicyEnforcer::new());
     {
         // Egress rules name unit cgroups, which a restart replaces.
@@ -207,10 +211,10 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         });
     }
     let netns_manager = Arc::new(netns::NamespaceNetworkManager::new());
-    let volumes = Arc::new(storage::VolumeManager::new(
-        &config.data_dir,
-        config.ca_cert_pem.clone(),
-    ));
+    let volumes = Arc::new(
+        storage::VolumeManager::new(&config.data_dir, config.ca_cert_pem.clone())
+            .with_crls(crls.set().clone()),
+    );
     let images = Arc::new(images::ImageManager::new(
         &config.data_dir,
         Path::new(crate::secrets::AGENT_SECRETS_DIR),
@@ -259,6 +263,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         images,
         node_identity,
         version,
+        crls,
     };
 
     let mut attempt: u32 = 0;
@@ -355,6 +360,7 @@ struct Components {
     images: Arc<images::ImageManager>,
     node_identity: Arc<RwLock<NodeIdentity>>,
     version: Arc<str>,
+    crls: crls::AgentCrls,
 }
 
 impl Components {
@@ -384,30 +390,31 @@ impl Components {
             images,
             node_identity,
             version,
+            crls,
         } = self;
         let use_mtls = node_identity.read().await.has_valid_svid();
 
         let channel = if let Some(ca_pem) = &config.ca_cert_pem {
-            let endpoint = format!("https://{server}");
-            let mut tls_config = bootstrap::tls_config(server, ca_pem);
-            if use_mtls {
-                let ni = node_identity.read().await;
-                if let (Some(cert), Some(key)) = (&ni.cert_pem, &ni.key_pem) {
+            let svid = match &*node_identity.read().await {
+                NodeIdentity {
+                    cert_pem: Some(cert),
+                    key_pem: Some(key),
+                    ..
+                } if use_mtls => {
                     tracing::info!("Using node SVID for mTLS authentication");
-                    tls_config = tls_config.identity(tonic::transport::Identity::from_pem(
-                        cert.as_bytes(),
-                        key.as_bytes(),
-                    ));
+                    Some((cert.clone(), key.clone()))
                 }
-            }
-
-            tonic::transport::Endpoint::from_shared(endpoint)?
-                .tls_config(tls_config)?
-                .http2_keep_alive_interval(Duration::from_secs(20))
-                .keep_alive_timeout(Duration::from_secs(10))
-                .tcp_keepalive(Some(Duration::from_secs(60)))
-                .connect()
-                .await?
+                _ => None,
+            };
+            let svid = svid
+                .as_ref()
+                .map(|(cert, key)| (cert.as_str(), key.as_str()));
+            bootstrap::connect_control(server, ca_pem, crls.set(), svid, |e| {
+                e.http2_keep_alive_interval(Duration::from_secs(20))
+                    .keep_alive_timeout(Duration::from_secs(10))
+                    .tcp_keepalive(Some(Duration::from_secs(60)))
+            })
+            .await?
         } else {
             // Plaintext fallback (development only)
             tracing::warn!("Connecting without TLS — use --ca-cert in production");
@@ -669,6 +676,7 @@ impl Components {
                         netns_manager,
                         volumes,
                         images,
+                        crls,
                         &tx,
                         node_id,
                     )
@@ -698,6 +706,7 @@ impl Components {
                                     netns_manager,
                                     volumes,
                                     images,
+                                    crls,
                                     &tx,
                                     node_id,
                                 )

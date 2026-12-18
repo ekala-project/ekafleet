@@ -28,6 +28,7 @@ use tonic::{Request, Response, Status};
 use zeroize::Zeroizing;
 
 use super::identity::ServerIdentity;
+use crate::ca::crl::{CrlServerVerifier, CrlSet, ServerCheck};
 use crate::proto::RaftMessage;
 use crate::proto::raft_internal_client::RaftInternalClient;
 use crate::proto::raft_internal_server::RaftInternal;
@@ -200,12 +201,18 @@ pub struct GrpcNetwork {
 
 impl GrpcNetwork {
     /// Present `identity` (renewals apply to new connections) and accept
-    /// peers holding a server SVID of `domain` issued under `ca_pem`.
-    pub fn new(identity: ServerIdentity, ca_pem: &str, domain: &str) -> anyhow::Result<Self> {
+    /// peers holding a server SVID of `domain` issued under `ca_pem` and
+    /// not revoked by `crls`.
+    pub fn new(
+        identity: ServerIdentity,
+        ca_pem: &str,
+        domain: &str,
+        crls: CrlSet,
+    ) -> anyhow::Result<Self> {
         let roots = super::federation::roots_from_pem(ca_pem)
             .map_err(|e| anyhow::anyhow!("fleet CA PEM: {e}"))?;
-        let tls =
-            Self::verifying(Arc::new(roots), domain)?.with_client_cert_resolver(Arc::new(identity));
+        let tls = Self::verifying(Arc::new(roots), domain, crls)?
+            .with_client_cert_resolver(Arc::new(identity));
         Ok(Self::from_config(tls))
     }
 
@@ -213,9 +220,17 @@ impl GrpcNetwork {
     fn verifying(
         roots: Arc<rustls::RootCertStore>,
         domain: &str,
+        crls: CrlSet,
     ) -> anyhow::Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>>
     {
-        let verifier = super::federation::PeerServerVerifier::new(roots, domain);
+        let domain = domain.to_string();
+        let verifier = CrlServerVerifier::new(
+            roots,
+            Some(crls),
+            ServerCheck::Custom(Box::new(move |cert| {
+                super::federation::is_server_of(cert, &domain)
+            })),
+        );
         Ok(
             rustls::ClientConfig::builder_with_provider(crate::tls::provider())
                 .with_safe_default_protocol_versions()?
@@ -433,6 +448,11 @@ mod tests {
 
     /// Serve `RaftInternal` on the production TLS listener setup.
     async fn serve(ca: &Arc<dyn CaSigner>, id: &str) -> Server {
+        serve_with(ca, id, CrlSet::new()).await
+    }
+
+    /// [`serve`], enforcing `crls` on client certificates.
+    async fn serve_with(ca: &Arc<dyn CaSigner>, id: &str, crls: CrlSet) -> Server {
         let (pem, chain, expires_at) = ca.issue_server_svid(id).await.unwrap();
         let identity = ServerIdentity::from_pem(
             zeroize::Zeroizing::new(String::from_utf8(pem).unwrap()),
@@ -442,6 +462,7 @@ mod tests {
         let tls = super::super::api::TlsConfig {
             identity: identity.clone(),
             ca_cert_pem: String::from_utf8(chain).unwrap(),
+            crls,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -509,8 +530,13 @@ mod tests {
                 &[3; 32],
             ));
             storage.initialize().await.unwrap();
-            let network =
-                GrpcNetwork::new(server.identity.clone(), &server.ca_pem, DOMAIN).unwrap();
+            let network = GrpcNetwork::new(
+                server.identity.clone(),
+                &server.ca_pem,
+                DOMAIN,
+                CrlSet::new(),
+            )
+            .unwrap();
             let raft = consensus::boot(
                 &server.state,
                 storage,
@@ -565,8 +591,13 @@ mod tests {
             assert_eq!(value.as_deref(), Some(&b"replicated"[..]));
         }
         // Peers report the cluster to each other's server SVIDs.
-        let network =
-            GrpcNetwork::new(servers[0].identity.clone(), &servers[0].ca_pem, DOMAIN).unwrap();
+        let network = GrpcNetwork::new(
+            servers[0].identity.clone(),
+            &servers[0].ca_pem,
+            DOMAIN,
+            CrlSet::new(),
+        )
+        .unwrap();
         let status = network.status(&servers[1].addr.to_string()).await.unwrap();
         assert_eq!(status.node_id, 2);
         assert_eq!(status.leader_id, leader);
@@ -591,7 +622,8 @@ mod tests {
             secret_store: Arc::new(tokio::sync::RwLock::new(
                 crate::secrets::store::SecretStore::new(&[1; 32]),
             )),
-            network: GrpcNetwork::new(stale.identity.clone(), &stale.ca_pem, DOMAIN).unwrap(),
+            network: GrpcNetwork::new(stale.identity.clone(), &stale.ca_pem, DOMAIN, CrlSet::new())
+                .unwrap(),
             state: super::super::state::FleetState::new(),
             data_dir: stale.data_dir.path().to_path_buf(),
             domain: DOMAIN.into(),
@@ -614,8 +646,13 @@ mod tests {
 
         // The next rotation is staged on both servers before it commits, so
         // the other server adopts its own copy even with the leader gone.
-        let leader_network =
-            GrpcNetwork::new(rotated.identity.clone(), &rotated.ca_pem, DOMAIN).unwrap();
+        let leader_network = GrpcNetwork::new(
+            rotated.identity.clone(),
+            &rotated.ca_pem,
+            DOMAIN,
+            CrlSet::new(),
+        )
+        .unwrap();
         super::super::fleetkey::stage_on_peers(&rotated.state, &leader_network, &[4; 32])
             .await
             .unwrap();
@@ -685,7 +722,7 @@ mod tests {
 
         // No client certificate, with or without a bearer token.
         for bearer in [None, Some("admin-token")] {
-            let tls = GrpcNetwork::verifying(roots.clone(), DOMAIN)
+            let tls = GrpcNetwork::verifying(roots.clone(), DOMAIN, CrlSet::new())
                 .unwrap()
                 .with_no_client_auth();
             let status = vote(&server, tls, bearer).await;
@@ -706,11 +743,76 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         let key = rustls::pki_types::PrivateKeyDer::try_from(csr.keypair.serialize_der()).unwrap();
-        let tls = GrpcNetwork::verifying(roots, DOMAIN)
+        let tls = GrpcNetwork::verifying(roots, DOMAIN, CrlSet::new())
             .unwrap()
             .with_client_auth_cert(chain, key)
             .unwrap();
         let status = vote(&server, tls, Some("admin-token")).await;
         assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+    }
+
+    #[tokio::test]
+    async fn revoked_certificates_are_refused_on_both_ends() {
+        use crate::ca::crl::{CRL_VALIDITY, RevokedSerial, root_ders, serial_hex};
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca = signer(ca_dir.path()).await;
+        let server_crls = CrlSet::new();
+        let server = serve_with(&ca, "s1", server_crls.clone()).await;
+        let anchors = root_ders(&server.ca_pem);
+        let roots = Arc::new(super::super::federation::roots_from_pem(&server.ca_pem).unwrap());
+        let revoking = |cert: rustls::pki_types::CertificateDer<'static>| {
+            let ca = ca.clone();
+            async move {
+                ca.sign_crls(
+                    &[RevokedSerial {
+                        serial: serial_hex(&cert).unwrap(),
+                        revoked_at: 1,
+                    }],
+                    CRL_VALIDITY,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.crl_der, c.issuer_cert_der))
+                .collect::<Vec<_>>()
+            }
+        };
+
+        // An agent SVID reaches the server (which refuses it the RPC).
+        let csr = crate::ca::csr::generate_node_csr(None, "node-1").unwrap();
+        let (cert, _chain, _) = ca
+            .sign_csr(
+                &csr.csr_der,
+                &crate::ca::SvidSubject::Agent("node-1".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let chain = crate::ca::pki::pem_certs(&mut cert.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(csr.keypair.serialize_der()).unwrap();
+        let client = |crls: CrlSet| {
+            GrpcNetwork::verifying(roots.clone(), DOMAIN, crls)
+                .unwrap()
+                .with_client_auth_cert(chain.clone(), key.clone_key())
+                .unwrap()
+        };
+        let status = vote(&server, client(CrlSet::new()), Some("admin-token")).await;
+        assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+
+        // The client refuses a server whose certificate is revoked.
+        let client_crls = CrlSet::new();
+        let server_leaf = server.identity.certified_key().cert[0].clone();
+        assert!(client_crls.replace(&revoking(server_leaf).await, &anchors));
+        let status = vote(&server, client(client_crls), Some("admin-token")).await;
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+
+        // The server refuses a revoked client certificate in the handshake
+        // (a TLS 1.3 client learns of it on its first read).
+        assert!(server_crls.replace(&revoking(chain[0].clone()).await, &anchors));
+        let status = vote(&server, client(CrlSet::new()), Some("admin-token")).await;
+        assert_eq!(status.code(), tonic::Code::Unknown, "{status}");
+        assert_eq!(status.message(), "transport error", "{status}");
     }
 }

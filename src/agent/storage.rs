@@ -55,6 +55,8 @@ pub struct VolumeManager {
     snapshots: PathBuf,
     /// CA bundle that peers' node SVIDs chain to (volume transfers).
     ca_pem: Option<String>,
+    /// CRLs peers' node SVIDs are checked against (volume transfers).
+    crls: crate::ca::crl::CrlSet,
     holds: Mutex<HashMap<String, Instant>>,
     /// Services whose volumes just arrived from another node and must not
     /// be reclaimed before their assignment here does.
@@ -69,6 +71,7 @@ impl VolumeManager {
             base: volumes_dir(data_dir),
             snapshots: data_dir.join("volume-snapshots"),
             ca_pem,
+            crls: crate::ca::crl::CrlSet::new(),
             holds: Mutex::new(HashMap::new()),
             protected: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
@@ -76,8 +79,18 @@ impl VolumeManager {
         }
     }
 
+    /// Check peers' node SVIDs against `crls` too.
+    pub fn with_crls(mut self, crls: crate::ca::crl::CrlSet) -> Self {
+        self.crls = crls;
+        self
+    }
+
     pub fn ca_pem(&self) -> Option<&str> {
         self.ca_pem.as_deref()
+    }
+
+    pub fn crls(&self) -> &crate::ca::crl::CrlSet {
+        &self.crls
     }
 
     /// The directory holding all of a service's volumes.

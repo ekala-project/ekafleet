@@ -59,6 +59,7 @@ pub(super) async fn fetch_service_closures(
 async fn apply_ingress(
     update: &crate::proto::IngressUpdate,
     secret_injector: &Arc<RwLock<SecretInjector>>,
+    crls: &crate::ca::crl::CrlSet,
 ) {
     use crate::proxy::tls::{CertDir, PROXY_GROUP, TLS_DIR, group_id};
     let scope = crate::secrets::FLEET_SCOPE;
@@ -101,7 +102,10 @@ async fn apply_ingress(
     if let Err(e) = certs.retain(&tls.keys().cloned().collect()).await {
         tracing::warn!(error = %e, "Cannot remove unused route certificates");
     }
-    let routes = crate::proxy::routes::RoutesFile::from_update(update, &tls);
+    // The proxy verifies mTLS callers' fleet SVIDs; it enforces the CRLs
+    // that come with the routes.
+    let routes = crate::proxy::routes::RoutesFile::from_update(update, &tls)
+        .with_crls(&crls.snapshot().lists());
     let path = std::path::Path::new(crate::proxy::routes::ROUTES_FILE);
     match routes.write(path).await {
         Ok(true) => tracing::info!(routes = routes.routes.len(), "Ingress routes updated"),
@@ -239,6 +243,7 @@ pub(super) async fn handle_server_message(
     netns_manager: &Arc<NamespaceNetworkManager>,
     volumes: &Arc<VolumeManager>,
     images: &Arc<ImageManager>,
+    crls: &super::crls::AgentCrls,
     tx: &mpsc::Sender<AgentMessage>,
     node_id: &str,
 ) {
@@ -534,7 +539,7 @@ pub(super) async fn handle_server_message(
                 Ok(true) => {
                     let ingress = local_state.read().await.ingress.clone();
                     if let Some(ingress) = ingress {
-                        apply_ingress(&ingress, secret_injector).await;
+                        apply_ingress(&ingress, secret_injector, crls.set()).await;
                     }
                 }
                 Ok(false) => {}
@@ -1110,7 +1115,7 @@ pub(super) async fn handle_server_message(
         }
         ServerPayload::Ingress(update) => {
             local_state.write().await.ingress = Some(update.clone());
-            apply_ingress(&update, secret_injector).await;
+            apply_ingress(&update, secret_injector, crls.set()).await;
         }
         ServerPayload::VolumeSnapshotCommand(cmd) => {
             let tx = tx.clone();

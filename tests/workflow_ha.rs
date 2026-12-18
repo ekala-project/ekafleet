@@ -176,6 +176,7 @@ async fn join(server: &Server, node: &str, token: &str) -> anyhow::Result<()> {
     ekafleet::agent::bootstrap::join(
         &server.grpc.to_string(),
         &server.ca_pem(),
+        &ekafleet::ca::crl::CrlSet::new(),
         node,
         token,
         None,

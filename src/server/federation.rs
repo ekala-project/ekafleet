@@ -262,21 +262,10 @@ impl ClientCertVerifier for PeerClientVerifier {
 /// CA and carries a server SVID of its trust domain (SVIDs have no DNS
 /// names to check).
 #[derive(Debug)]
-pub(crate) struct PeerServerVerifier {
+struct PeerServerVerifier {
     roots: Arc<RootCertStore>,
     trust_domain: String,
     provider: Arc<CryptoProvider>,
-}
-
-impl PeerServerVerifier {
-    /// Accept server SVIDs of `trust_domain` chaining to `roots`.
-    pub(crate) fn new(roots: Arc<RootCertStore>, trust_domain: &str) -> Self {
-        Self {
-            roots,
-            trust_domain: trust_domain.to_string(),
-            provider: provider(),
-        }
-    }
 }
 
 impl ServerCertVerifier for PeerServerVerifier {

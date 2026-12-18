@@ -43,6 +43,10 @@ pub struct PeerManager {
     /// The control-plane address (`ip:port`), used to pick the advertised
     /// address when none is configured.
     server_addr: String,
+    /// CRLs a peer's signing certificate must not be revoked by.
+    crls: crate::ca::crl::CrlSet,
+    /// The last peer list from the server, re-checked when the CRLs change.
+    received: Vec<WireguardPeer>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +68,25 @@ impl PeerManager {
             trust_domain: String::new(),
             pending: None,
             server_addr: server_addr.to_string(),
+            crls: crate::ca::crl::CrlSet::new(),
+            received: Vec::new(),
         }
+    }
+
+    /// Refuse peers whose advertisement is signed with a certificate
+    /// `crls` revokes.
+    pub fn with_crls(mut self, crls: crate::ca::crl::CrlSet) -> Self {
+        self.crls = crls;
+        self
+    }
+
+    /// Apply the last peer list again, after the CRLs changed: peers whose
+    /// certificate is now revoked are removed.
+    pub async fn recheck(&mut self) -> Result<(), WgError> {
+        if self.wg.mesh_ip().is_none() {
+            return Ok(());
+        }
+        self.apply_update(self.received.clone()).await
     }
 
     /// Bring the mesh interface up for the server's `assignment` and return
@@ -155,16 +177,19 @@ impl PeerManager {
             self.pending = Some(updates);
             return Ok(());
         }
+        self.received.clone_from(&updates);
         // Only accept advertisements whose WireGuard key is cryptographically
         // bound to the advertising node's SVID identity, and that route only
         // that node's own mesh address. Unsigned, forged, or over-broad
         // advertisements are dropped so a substituted key or a wide
-        // allowed-ips range cannot capture another node's traffic.
+        // allowed-ips range cannot capture another node's traffic, and so
+        // are those signed with a revoked certificate.
         let updates: Vec<WireguardPeer> = updates
             .into_iter()
             .filter(|peer| {
                 let verified = super::advert::verify_advert(peer, &self.trust_domain)
                     .map_err(|e| e.to_string())
+                    .and_then(|()| self.check_not_revoked(peer))
                     .and_then(|()| self.check_allowed_ip(&peer.allowed_ip));
                 match verified {
                     Ok(()) => true,
@@ -301,6 +326,18 @@ impl PeerManager {
             ));
         }
         Ok(parsed)
+    }
+
+    /// The advertisement's signing certificate must not be revoked.
+    fn check_not_revoked(&self, peer: &WireguardPeer) -> Result<(), String> {
+        let revoked = crate::ca::pki::pem_certs(&mut peer.signing_cert_pem.as_bytes())
+            .next()
+            .and_then(Result::ok)
+            .is_some_and(|der| self.crls.revokes(&der));
+        if revoked {
+            return Err("its signing certificate is revoked".into());
+        }
+        Ok(())
     }
 
     /// A peer may route exactly one address, inside the mesh network.
@@ -448,5 +485,78 @@ mod tests {
         };
         assert!(pm.activate("a", &assignment, None).await.unwrap().is_none());
         assert!(pm.wireguard().mesh_ip().is_none());
+    }
+
+    #[tokio::test]
+    async fn adverts_signed_with_a_revoked_certificate_are_refused() {
+        use crate::ca::crl::{CRL_VALIDITY, CrlSet, RevokedSerial, serial_hex};
+        let ca = crate::ca::root::RootCa::new("fleet.test");
+        ca.initialize(None, None).await.unwrap();
+        let roots = crate::ca::crl::root_ders(&ca.root_certificate_pem().await.unwrap());
+        let advert = |name: &'static str| {
+            let ca = &ca;
+            async move {
+                let csr = crate::ca::csr::generate_node_csr(None, name).unwrap();
+                let (cert, _, _) = ca
+                    .sign_csr(
+                        &csr.csr_der,
+                        &crate::ca::SvidSubject::Agent(name.into()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let (public_key, endpoint, allowed_ip) = ("key", "10.0.0.5:51820", "10.100.0.5/32");
+                WireguardPeer {
+                    node_id: name.into(),
+                    public_key: public_key.into(),
+                    endpoint: endpoint.into(),
+                    allowed_ip: allowed_ip.into(),
+                    signature: super::super::advert::sign_advert(
+                        name,
+                        public_key,
+                        endpoint,
+                        allowed_ip,
+                        &csr.keypair.serialize_der(),
+                    )
+                    .unwrap(),
+                    signing_cert_pem: String::from_utf8(cert).unwrap(),
+                    routed_ips: Vec::new(),
+                }
+            }
+        };
+        let (bad, good) = (advert("bad").await, advert("good").await);
+        let crls = CrlSet::new();
+        let pm = PeerManager::new(
+            WireguardManager::new("wg-test", 51820),
+            MeshSettings::default(),
+            "127.0.0.1:7400",
+        )
+        .with_crls(crls.clone());
+        assert!(pm.check_not_revoked(&bad).is_ok());
+
+        let leaf = crate::ca::pki::pem_certs(&mut bad.signing_cert_pem.as_bytes())
+            .next()
+            .unwrap()
+            .unwrap();
+        let signed = ca
+            .sign_crls(
+                &[RevokedSerial {
+                    serial: serial_hex(&leaf).unwrap(),
+                    revoked_at: 1,
+                }],
+                CRL_VALIDITY,
+            )
+            .await
+            .unwrap();
+        let lists: Vec<_> = signed
+            .into_iter()
+            .map(|c| (c.crl_der, c.issuer_cert_der))
+            .collect();
+        // The manager shares the agent's set: a CRL update takes effect
+        // without rebuilding it.
+        assert!(crls.replace(&lists, &roots));
+        assert!(super::super::advert::verify_advert(&bad, "fleet.test").is_ok());
+        assert!(pm.check_not_revoked(&bad).is_err());
+        assert!(pm.check_not_revoked(&good).is_ok());
     }
 }

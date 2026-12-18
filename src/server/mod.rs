@@ -37,6 +37,7 @@ pub mod rbac;
 pub mod rebalance;
 pub mod reconciler;
 pub mod rest;
+pub mod revocation;
 pub mod scaling;
 pub mod scheduler;
 pub mod seal;
@@ -295,6 +296,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let tls = api::TlsConfig {
         identity: server_identity.clone(),
         ca_cert_pem: String::from_utf8(ca_chain_pem)?,
+        crls: crate::ca::crl::CrlSet::new(),
     };
     let client_ca = tls.ca_cert_pem.clone();
 
@@ -371,8 +373,12 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // one-member cluster.
     let raft_state = FleetStateMachine::new();
     let (members, advertise) = initial_members(&config)?;
-    let network =
-        raft_rpc::GrpcNetwork::new(server_identity.clone(), &tls.ca_cert_pem, &config.domain)?;
+    let network = raft_rpc::GrpcNetwork::new(
+        server_identity.clone(),
+        &tls.ca_cert_pem,
+        &config.domain,
+        tls.crls.clone(),
+    )?;
     let raft = crate::raft::consensus::boot(
         &raft_state,
         raft_storage.clone(),
@@ -468,6 +474,12 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         files.spawn_reload(http_tls::RELOAD_CHECK, shutdown.clone());
     }
     server_identity.spawn_renewal(ca.clone(), server_id.clone(), shutdown.child_token());
+    revocation::spawn_crl_sync(
+        raft_state.clone(),
+        tls.crls.clone(),
+        revocation::root_ders(&trust_bundle_pem),
+        shutdown.child_token(),
+    );
 
     let agent_ca_pem = trust_bundle_pem.clone();
 

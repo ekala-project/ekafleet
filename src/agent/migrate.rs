@@ -17,16 +17,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::RootCertStore;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::storage::VolumeManager;
 use super::types::NodeIdentity;
+use crate::ca::crl::{CrlClientVerifier, CrlServerVerifier, CrlSet, ServerCheck};
 use crate::proxy::mtls::SpiffeAuthorizer;
 
 /// TCP port of every agent's volume transfer listener (mesh only).
@@ -101,10 +101,9 @@ async fn material(
     })
 }
 
-fn server_config(m: Material) -> Result<rustls::ServerConfig, TransferError> {
+fn server_config(m: Material, crls: &CrlSet) -> Result<rustls::ServerConfig, TransferError> {
     let tls = |e: rustls::Error| TransferError::Tls(e.to_string());
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(m.roots, provider())
-        .build()
+    let verifier = CrlClientVerifier::new(m.roots, crls.clone(), true)
         .map_err(|e| TransferError::Tls(e.to_string()))?;
     rustls::ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
@@ -114,13 +113,20 @@ fn server_config(m: Material) -> Result<rustls::ServerConfig, TransferError> {
         .map_err(tls)
 }
 
-fn client_config(m: Material, expected: &str) -> Result<rustls::ClientConfig, TransferError> {
+/// Accepts only a server certificate that chains to the fleet CA, is not
+/// revoked by `crls`, and carries exactly the SPIFFE ID `expected` (SVIDs
+/// have no DNS names to check).
+fn client_config(
+    m: Material,
+    crls: &CrlSet,
+    expected: &str,
+) -> Result<rustls::ClientConfig, TransferError> {
     let tls = |e: rustls::Error| TransferError::Tls(e.to_string());
-    let verifier = SpiffeServerVerifier {
-        roots: m.roots,
-        expected: expected.to_string(),
-        provider: provider(),
-    };
+    let verifier = CrlServerVerifier::new(
+        m.roots,
+        Some(crls.clone()),
+        ServerCheck::SpiffeId(expected.to_string()),
+    );
     rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(tls)?
@@ -128,75 +134,6 @@ fn client_config(m: Material, expected: &str) -> Result<rustls::ClientConfig, Tr
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(m.chain, m.key)
         .map_err(tls)
-}
-
-/// Accepts a server certificate that chains to the fleet CA and carries
-/// exactly the expected SPIFFE ID (SVIDs have no DNS names to check).
-#[derive(Debug)]
-struct SpiffeServerVerifier {
-    roots: Arc<RootCertStore>,
-    expected: String,
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for SpiffeServerVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        let cert = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        rustls::client::verify_server_cert_signed_by_trust_anchor(
-            &cert,
-            &self.roots,
-            intermediates,
-            now,
-            self.provider.signature_verification_algorithms.all,
-        )?;
-        match SpiffeAuthorizer::extract_spiffe_id_from_der(end_entity.as_ref()) {
-            Some(id) if id == self.expected => Ok(ServerCertVerified::assertion()),
-            _ => Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            )),
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
 }
 
 /// Serve granted volume pulls on `listen` until `stop`.
@@ -228,7 +165,7 @@ async fn serve_one(
     volumes: &VolumeManager,
     identity: &RwLock<NodeIdentity>,
 ) -> Result<(), TransferError> {
-    let config = server_config(material(identity, volumes.ca_pem()).await?)?;
+    let config = server_config(material(identity, volumes.ca_pem()).await?, volumes.crls())?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let tls = tokio::time::timeout(STALL_TIMEOUT, acceptor.accept(tcp))
         .await
@@ -299,7 +236,11 @@ pub async fn pull(
     service: &str,
 ) -> Result<u64, TransferError> {
     crate::secrets::validate_name("service", service).map_err(TransferError::Protocol)?;
-    let config = client_config(material(identity, volumes.ca_pem()).await?, source_id)?;
+    let config = client_config(
+        material(identity, volumes.ca_pem()).await?,
+        volumes.crls(),
+        source_id,
+    )?;
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let tcp = tokio::time::timeout(STALL_TIMEOUT, tokio::net::TcpStream::connect(source_addr))
         .await
@@ -494,6 +435,11 @@ mod tests {
 
     /// A node with an SVID for `name` issued by `ca`.
     async fn node(ca: &RootCa, name: &str) -> Node {
+        node_with(ca, name, crate::ca::crl::CrlSet::new()).await
+    }
+
+    /// [`node`], enforcing `crls` on its transfers.
+    async fn node_with(ca: &RootCa, name: &str, crls: crate::ca::crl::CrlSet) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let csr = crate::ca::csr::generate_node_csr(None, name).unwrap();
         let (cert, chain, _) = ca
@@ -511,10 +457,9 @@ mod tests {
             String::from_utf8(chain).unwrap()
         ));
         identity.key_pem = Some(zeroize::Zeroizing::new(csr.keypair.serialize_pem()));
-        let volumes = Arc::new(VolumeManager::new(
-            dir.path(),
-            ca.root_certificate_pem().await,
-        ));
+        let volumes = Arc::new(
+            VolumeManager::new(dir.path(), ca.root_certificate_pem().await).with_crls(crls),
+        );
         Node {
             volumes,
             identity: Arc::new(RwLock::new(identity)),
@@ -643,6 +588,73 @@ mod tests {
         );
         // The grant is still there for the real B.
         assert!(a.volumes.take_export("db", &b_id));
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn revoked_peers_are_refused_on_both_ends() {
+        use crate::ca::crl::{CRL_VALIDITY, CrlSet, RevokedSerial, serial_hex};
+        let ca = ca("fleet.test").await;
+        let roots = crate::ca::crl::root_ders(&ca.root_certificate_pem().await.unwrap());
+        let (a_crls, b_crls) = (CrlSet::new(), CrlSet::new());
+        let a = node_with(&ca, "a", a_crls.clone()).await;
+        let b = node_with(&ca, "b", b_crls.clone()).await;
+        let leaf = |node: &Node| {
+            let pem = node.identity.try_read().unwrap().cert_pem.clone().unwrap();
+            crate::ca::pki::pem_certs(&mut pem.as_bytes())
+                .next()
+                .unwrap()
+                .unwrap()
+        };
+        let revoking = |node: &Node| {
+            let serial = serial_hex(&leaf(node)).unwrap();
+            let ca = &ca;
+            async move {
+                ca.sign_crls(
+                    &[RevokedSerial {
+                        serial,
+                        revoked_at: 1,
+                    }],
+                    CRL_VALIDITY,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|c| (c.crl_der, c.issuer_cert_der))
+                .collect::<Vec<_>>()
+            }
+        };
+        std::fs::create_dir_all(a.volumes.service_dir("db").join("data")).unwrap();
+        a.volumes.grant_export("db", &b.id, Duration::from_secs(60));
+        let stop = CancellationToken::new();
+        let addr = listen(&a, &stop).await;
+
+        // The source refuses a destination whose SVID is revoked.
+        assert!(a_crls.replace(&revoking(&b).await, &roots));
+        let err = pull(&b.volumes, &b.identity, &addr, &a.id, "db")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransferError::Io(_) | TransferError::Tls(_)),
+            "{err}"
+        );
+        assert!(a_crls.replace(&[], &roots));
+
+        // The destination refuses a source whose SVID is revoked.
+        assert!(b_crls.replace(&revoking(&a).await, &roots));
+        let err = pull(&b.volumes, &b.identity, &addr, &a.id, "db")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransferError::Io(_) | TransferError::Tls(_)),
+            "{err}"
+        );
+        assert!(b_crls.replace(&[], &roots));
+
+        // Neither refused: the grant was never used, and the pull works.
+        pull(&b.volumes, &b.identity, &addr, &a.id, "db")
+            .await
+            .unwrap();
         stop.cancel();
     }
 }

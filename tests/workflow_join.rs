@@ -269,6 +269,7 @@ async fn joined_agent_streams_over_mtls_and_renews_its_svid() {
     ekafleet::agent::bootstrap::join(
         &server.grpc.to_string(),
         &server.ca_pem,
+        &ekafleet::ca::crl::CrlSet::new(),
         "web-1",
         &token,
         None,
@@ -417,6 +418,7 @@ async fn try_join(
     ekafleet::agent::bootstrap::join(
         &server.grpc.to_string(),
         &server.ca_pem,
+        &ekafleet::ca::crl::CrlSet::new(),
         "web-1",
         token,
         host_key,

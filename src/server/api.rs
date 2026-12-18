@@ -2419,12 +2419,16 @@ pub struct TlsConfig {
     pub identity: super::identity::ServerIdentity,
     /// CA certificate PEM (for client verification in mTLS)
     pub ca_cert_pem: String,
+    /// CRLs client certificates are checked against, kept current from
+    /// the replicated state.
+    pub crls: crate::ca::crl::CrlSet,
 }
 
 /// rustls configuration of the gRPC listener: the server SVID is resolved
 /// on every handshake (so renewals apply to new connections), and client
-/// certificates are optional but must chain to the fleet CA when presented.
-pub(super) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
+/// certificates are optional but must chain to the fleet CA, and not be
+/// revoked by its CRLs, when presented.
+pub(crate) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
     let provider = crate::tls::provider();
     let mut roots = rustls::RootCertStore::empty();
     for cert in crate::ca::pki::pem_certs(&mut tls.ca_cert_pem.as_bytes()) {
@@ -2433,12 +2437,8 @@ pub(super) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerC
     if roots.is_empty() {
         anyhow::bail!("the fleet CA PEM holds no certificate");
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        provider.clone(),
-    )
-    .allow_unauthenticated()
-    .build()?;
+    let verifier =
+        crate::ca::crl::CrlClientVerifier::new(Arc::new(roots), tls.crls.clone(), false)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
@@ -2454,7 +2454,7 @@ type GrpcTlsStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
 
 /// Accept connections on `listener` and complete their TLS handshakes
 /// concurrently, yielding established streams until `shutdown`.
-pub(super) fn grpc_incoming(
+pub(crate) fn grpc_incoming(
     listener: tokio::net::TcpListener,
     config: rustls::ServerConfig,
     shutdown: tokio_util::sync::CancellationToken,
@@ -2563,6 +2563,7 @@ pub async fn serve_grpc(
     let service_token_store = token_store.clone();
     let service_token_store_for_audit = token_store.clone();
     let interceptor_domain = domain.clone();
+    let interceptor_revocations = raft_state.clone();
     #[allow(clippy::result_large_err)]
     let interceptor = move |mut req: Request<()>| -> Result<Request<()>, Status> {
         // Strip any client-supplied authentication markers. These are internal
@@ -2606,6 +2607,19 @@ pub async fn serve_grpc(
                         "SPIFFE ID {spiffe_id} is not authorized for the control plane"
                     ))
                 })?;
+            // The replicated revocation records take effect before every
+            // server has re-signed its CRL, and also cover SVIDs issued
+            // before serials were recorded (refused by node name).
+            let revocations = interceptor_revocations.revocations();
+            if revocations.revokes_cert(leaf)
+                || peer
+                    .agent_name(&interceptor_domain)
+                    .is_some_and(|node| revocations.node_revoked(node))
+            {
+                return Err(Status::permission_denied(format!(
+                    "the certificate of {spiffe_id} is revoked"
+                )));
+            }
             let role = peer.role;
             req.extensions_mut().insert(role);
             req.extensions_mut().insert(peer);
@@ -2664,6 +2678,7 @@ pub async fn serve_grpc(
         tls.identity.clone(),
         &tls.ca_cert_pem,
         &domain,
+        tls.crls.clone(),
     )?);
     let service = match binary_cache {
         Some(cache) => service.with_binary_cache(cache),

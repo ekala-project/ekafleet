@@ -63,6 +63,50 @@ pub struct SignedCrl {
     pub next_update: u64,
 }
 
+/// A CRL and the certificate of the intermediate that signed it, as kept
+/// in files (the agent's copy, the ingress proxy's routes): base64 DER.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StoredCrl {
+    #[serde(with = "base64_der")]
+    pub crl: Vec<u8>,
+    #[serde(with = "base64_der")]
+    pub issuer: Vec<u8>,
+}
+
+impl StoredCrl {
+    pub fn from_lists(lists: &[(Vec<u8>, Vec<u8>)]) -> Vec<Self> {
+        lists
+            .iter()
+            .map(|(crl, issuer)| Self {
+                crl: crl.clone(),
+                issuer: issuer.clone(),
+            })
+            .collect()
+    }
+
+    pub fn to_lists(stored: &[Self]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        stored
+            .iter()
+            .map(|s| (s.crl.clone(), s.issuer.clone()))
+            .collect()
+    }
+}
+
+mod base64_der {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(d)?;
+        STANDARD.decode(text).map_err(serde::de::Error::custom)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CrlError {
     #[error("unparsable: {0}")]
@@ -71,6 +115,13 @@ pub enum CrlError {
     Untrusted(String),
     #[error("bad CRL signature: {0}")]
     Signature(String),
+}
+
+/// The certificates in `pem` (the fleet roots CRL issuers chain to).
+pub fn root_ders(pem: &str) -> Vec<CertificateDer<'static>> {
+    crate::ca::pki::pem_certs(&mut pem.as_bytes())
+        .filter_map(Result::ok)
+        .collect()
 }
 
 /// Hex of `cert_der`'s serial number (the DER INTEGER content bytes).
