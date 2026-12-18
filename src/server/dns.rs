@@ -318,6 +318,7 @@ impl DnsPublisher {
                 payload: Some(ServerPayload::Dns(DnsUpdate {
                     records: snapshot.clone(),
                 })),
+                ..Default::default()
             };
             if self.state.send_to_agent(&node, msg).await {
                 sent.insert(node, (snapshot, Instant::now()));

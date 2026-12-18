@@ -195,6 +195,7 @@ impl MeshRegistry {
             let update = self.peers_for(&node_id).await;
             let msg = ServerMessage {
                 payload: Some(ServerPayload::Peers(update)),
+                ..Default::default()
             };
             state.send_to_agent(&node_id, msg).await;
         }

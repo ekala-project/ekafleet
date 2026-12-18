@@ -140,6 +140,7 @@ impl FleetControlService {
                 volume_name: req.volume_name.clone(),
                 snapshot_id: req.snapshot_id.clone(),
             })),
+            ..Default::default()
         };
         let resp = self
             .state

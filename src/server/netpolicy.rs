@@ -205,6 +205,7 @@ impl PolicyPublisher {
             }
             let msg = ServerMessage {
                 payload: Some(ServerPayload::Policy(policy.clone())),
+                ..Default::default()
             };
             if self.state.send_to_agent(&node, msg).await {
                 sent.insert(node, (policy, Instant::now()));

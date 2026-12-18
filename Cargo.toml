@@ -51,6 +51,15 @@ base64 = "0.22"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
+# OpenTelemetry: opt-in OTLP export of tracing spans. 0.30 is the release
+# line built on tonic 0.13 / prost 0.13, the versions used above.
+# `internal-logs` reports failed exports as log lines.
+opentelemetry = { version = "0.30", default-features = false, features = ["trace", "internal-logs"] }
+opentelemetry_sdk = { version = "0.30", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime", "internal-logs"] }
+opentelemetry-otlp = { version = "0.30", default-features = false, features = ["trace", "grpc-tonic", "http-proto", "internal-logs"] }
+opentelemetry-http = { version = "0.30", default-features = false }
+tracing-opentelemetry = { version = "0.31", default-features = false }
+
 # Error handling
 anyhow = "1"
 thiserror = "2"
@@ -96,6 +105,8 @@ assert_cmd = "2"
 predicates = "3"
 reqwest = { version = "0.12", features = ["rustls-tls"], default-features = false }
 tokio-stream = "0.1"
+# The trace service of the OTLP collector stub in tests/workflow_otlp.rs.
+opentelemetry-proto = { version = "0.30", default-features = false, features = ["gen-tonic", "trace"] }
 
 [build-dependencies]
 tonic-build = "0.13"

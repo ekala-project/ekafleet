@@ -30,6 +30,7 @@ use std::time::Duration;
 use tokio::sync::{RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 use crate::agent::health::HealthChecker;
 use crate::dns::agent::AgentDns;
@@ -603,20 +604,25 @@ impl Components {
         // Service closures are fetched off the message loop (a fetch can
         // take minutes); a desired state is applied once its closures are
         // here, and a newer one waiting for the fetch replaces an older one.
-        let mut fetches = latest::Latest::new(|mut ds: crate::proto::DesiredState| {
-            let client = &client;
-            async move {
-                let previous = local_state.read().await.desired_services.clone();
-                ds.services = handlers::fetch_service_closures(
-                    client,
-                    std::mem::take(&mut ds.services),
-                    &ds.cache_public_key,
-                    &previous,
-                )
-                .await;
-                ds
-            }
-        });
+        // Each desired state carries the span of the message that brought
+        // it, through the fetch and until it is applied.
+        let mut fetches = latest::Latest::new(
+            |(mut ds, span): (crate::proto::DesiredState, tracing::Span)| {
+                let client = &client;
+                let fetch = async move {
+                    let previous = local_state.read().await.desired_services.clone();
+                    ds.services = handlers::fetch_service_closures(
+                        client,
+                        std::mem::take(&mut ds.services),
+                        &ds.cache_public_key,
+                        &previous,
+                    )
+                    .await;
+                    ds
+                };
+                async move { (fetch.instrument(span.clone()).await, span) }
+            },
+        );
 
         // Process incoming server messages until stream ends or shutdown
         loop {
@@ -652,7 +658,7 @@ impl Components {
                     )
                     .await;
                 }
-                ds = fetches.next() => {
+                (ds, span) = fetches.next() => {
                     handlers::handle_server_message(
                         crate::proto::server_message::Payload::DesiredState(ds),
                         supervisor,
@@ -672,15 +678,17 @@ impl Components {
                         &tx,
                         node_id,
                     )
+                    .instrument(span)
                     .await;
                 }
                 result = inbound.message() => {
                     match result? {
                         Some(msg) => {
+                            let span = handlers::message_span(&msg);
                             if let Some(crate::proto::server_message::Payload::DesiredState(ds)) =
                                 msg.payload
                             {
-                                fetches.submit(ds);
+                                fetches.submit((ds, span));
                             } else if let Some(payload) = msg.payload {
                                 handlers::handle_server_message(
                                     payload,
@@ -701,6 +709,7 @@ impl Components {
                                     &tx,
                                     node_id,
                                 )
+                                .instrument(span)
                                 .await;
                             }
                         }

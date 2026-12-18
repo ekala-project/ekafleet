@@ -38,6 +38,7 @@ impl FleetControlService {
                         dry_run: req.dry_run,
                     },
                 )),
+                ..Default::default()
             };
             let state = self.state.clone();
             let nid = node_id.clone();
@@ -136,6 +137,7 @@ impl FleetControlService {
                             correlation_id: correlation_id.clone(),
                         },
                     )),
+                    ..Default::default()
                 };
                 let state = self.state.clone();
                 let nid = node_id.clone();
@@ -235,6 +237,7 @@ impl FleetControlService {
                         correlation_id: correlation_id.clone(),
                     },
                 )),
+                ..Default::default()
             };
             let state = self.state.clone();
             let nid = node_id.clone();
@@ -301,6 +304,7 @@ impl FleetControlService {
                     service_name: req.service_name.clone(),
                 },
             )),
+            ..Default::default()
         };
 
         let resp = self
@@ -345,6 +349,7 @@ impl FleetControlService {
                     correlation_id: correlation_id.clone(),
                 },
             )),
+            ..Default::default()
         };
 
         let resp = self
@@ -386,6 +391,7 @@ impl FleetControlService {
                     action: req.action.clone(),
                 },
             )),
+            ..Default::default()
         };
 
         let resp = self
@@ -437,6 +443,7 @@ impl FleetControlService {
                     gen_b: req.gen_b,
                 },
             )),
+            ..Default::default()
         };
 
         let resp = self

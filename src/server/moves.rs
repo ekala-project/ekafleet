@@ -262,6 +262,7 @@ pub(super) async fn release_sources(state: &FleetState, service: &str, sources: 
                     release: true,
                 },
             )),
+            ..Default::default()
         };
         match state
             .send_command(node, command, correlation_id, Duration::from_secs(60))
@@ -305,6 +306,7 @@ pub(super) async fn discard_queued(state: &FleetState, raft: &FleetStateMachine)
                         release: false,
                     },
                 )),
+                ..Default::default()
             };
             match state
                 .send_command(node, command, correlation_id, Duration::from_secs(60))
