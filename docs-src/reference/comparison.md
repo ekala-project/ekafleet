@@ -180,14 +180,14 @@ ekafleet is a single binary that consolidates capabilities from 10+ separate too
 
 | Feature | ekafleet | Kubernetes | Nomad | Notes |
 |---------|----------|------------|-------|-------|
-| Persistent volumes | **Yes** | **Yes** (PV/PVC) | **Yes** (host_volume, CSI) | Local directory-based volumes |
-| Volume provisioning | **Yes** | **Yes** (StorageClass) | **Yes** (CSI) | Automatic directory creation |
-| Volume snapshots | **Yes** | **Yes** (VolumeSnapshot) | No | cp -a with reflink=auto |
-| Data migration on reschedule | **Yes** | **Yes** (StatefulSet) | *Partial* (CSI) | rsync over SSH |
+| Persistent volumes | **Yes** | **Yes** (PV/PVC) | **Yes** (host_volume, CSI) | Node directories, ZFS datasets, NFS exports |
+| Volume provisioning | **Yes** | **Yes** (StorageClass) | **Yes** (CSI) | Directory, dataset with quota, or export subdirectory on first use |
+| Volume snapshots | **Yes** | **Yes** (VolumeSnapshot) | No | cp -a with reflink=auto (local), ZFS snapshots (zfs) |
+| Data migration on reschedule | **Yes** | **Yes** (StatefulSet) | *Partial* (CSI) | tar or `zfs send` stream over the mesh (node-SVID mTLS); NFS needs none |
 | Reclaim policies | **Yes** | **Yes** (Retain/Delete) | No | Configurable data retention |
-| Storage classes | **Yes** | **Yes** | **Yes** | local, nfs, zfs |
+| Storage classes | **Yes** | **Yes** | **Yes** | `local`, `zfs`, named NFS classes |
 | Volume recovery on restart | **Yes** | **Yes** | No | Scans data directory on agent startup |
-| CSI drivers | **Yes** | **Yes** | **Yes** | StorageDriver trait with local + NFS drivers |
+| CSI drivers | No | **Yes** | **Yes** | Built-in local, zfs and NFS backends only |
 | Dynamic provisioning | **Yes** | **Yes** | **Yes** | Auto-provision on first schedule |
 
 ## High Availability & Clustering
@@ -217,7 +217,7 @@ ekafleet is a single binary that consolidates capabilities from 10+ separate too
 | Dev mode (local testing) | **Yes** | **Yes** (minikube/kind) | **Yes** (-dev) | Single-process, no TLS/WireGuard |
 | Watch / event streaming | **Yes** (SSE) | **Yes** (watch) | **Yes** (event stream) | Real-time state change notifications |
 | Custom resource definitions | **Yes** | **Yes** (CRD) | No | Script hooks at lifecycle points |
-| Plugin system | **Yes** | **Yes** (CSI, CNI, CRI) | **Yes** (task drivers) | Script hooks + StorageDriver trait |
+| Plugin system | **Yes** | **Yes** (CSI, CNI, CRI) | **Yes** (task drivers) | Script hooks |
 | Admission webhooks | **Yes** | **Yes** | No | External webhook + built-in policy engine |
 
 ## Deployment & Runtime Model

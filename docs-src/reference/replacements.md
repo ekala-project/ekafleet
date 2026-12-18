@@ -22,7 +22,7 @@ ekafleet consolidates many separate tools into a single binary.
 | **Alertmanager** | Alert evaluation | `alerting` (built-in threshold rules + webhook delivery) |
 | **consul-template** | Config rendering | `template` (built-in with fleet context) |
 | **Kubernetes Dashboard** | Fleet visibility | REST API + SSE streaming |
-| **rsync / Velero** | Data migration, backup | `storage` (volume snapshots, rsync-based migration) |
+| **rsync / Velero** | Data migration, backup | `storage` (volume snapshots, tar / `zfs send` migration over the mesh) |
 
 ## Key Differences
 

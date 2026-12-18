@@ -229,16 +229,16 @@ An ineligible node continues running its existing services but does not receive 
 
 When a `stateful` service is rescheduled to a different machine, its volume data is migrated automatically:
 
-1. **Pre-flight.** Each destination must be connected, schedulable, not draining, heartbeating (within 30s) and, when it reports free disk, have room for the service's declared volume sizes. Otherwise nothing is stopped: the service stays where it is and a `migration.preflight_failed` event says why.
-2. **Copy.** The source stops the service and grants the destination one pull (`ExportVolumesCommand`); the destination pulls a tar stream over the mesh, authenticated with node SVIDs (`MigrateVolumeCommand`). The copy is made, not moved: the source keeps its data.
+1. **Pre-flight.** Each destination must be connected, schedulable, not draining, heartbeating (within 30s) and, when it reports free disk, have room for the service's declared `local` volume sizes. For `zfs` volumes it must have a usable zfs parent dataset with room for their quotas. Otherwise nothing is stopped: the service stays where it is and a `migration.preflight_failed` event says why.
+2. **Copy.** The source stops the service and grants the destination one pull (`ExportVolumesCommand`); the destination pulls over the mesh, authenticated with node SVIDs (`MigrateVolumeCommand`): a tar stream of the `local` volumes and a `zfs send` stream of each `zfs` volume, incremental when both nodes still share the last move's snapshot. The copy is made, not moved: the source keeps its data.
 3. **Gate.** The service starts on the destination and must be healthy (running, without probes) for `minHealthyTime` within `healthyDeadline`.
 4. **Revert.** If it does not come up, it moves back to its source nodes, which still hold their copy, and a `migration.reverted` event is recorded. It stays there for 15 minutes before the scheduler may move it again. The source keeps its copy for `healthyDeadline + minHealthyTime` plus 15 minutes after the export, so it is still there to move back to.
 
-Copies a move leaves behind are deleted with a `DiscardVolumesCommand`: a partial copy when one of several pulls fails, or the destination's copy after a revert. The queue lives in Raft, so it survives a leader change. A node deletes a copy only when it is connected and no longer assigned the service. Snapshots are kept.
+Copies a move leaves behind are deleted with a `DiscardVolumesCommand`: a partial copy when one of several pulls fails, or the destination's copy after a revert. The queue lives in Raft, so it survives a leader change. A node deletes a copy only when it is connected and no longer assigned the service. Snapshots of `local` volumes are kept; a discarded `zfs` copy is destroyed with its snapshots.
 
 Migration respects the service's `migrate` config for pacing and health gates (`maxParallel`, `minHealthyTime`, `healthyDeadline`). Disable automatic migration by setting `migrateOnReschedule = false` in the service's `migrate` block.
 
-Migration is skipped automatically for volumes with `storageClass = "nfs"` and `accessMode = "ReadWriteMany"`, since the data is already accessible from any node.
+NFS volumes are never migrated: every node mounts the same directory of the export, so a service with only NFS volumes starts on its new node at once. See [Storage & Volumes](./storage.md).
 
 > **Note:** Only services with `type = "stateful"` trigger automatic migration. Services with `type = "service"` are treated as stateless and do not migrate volume data on reschedule.
 

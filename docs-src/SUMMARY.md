@@ -23,6 +23,7 @@
 - [System Activation](./operations/system-activation.md)
 - [Scheduling](./operations/scheduling.md)
 - [Scaling](./operations/scaling.md)
+- [Storage & Volumes](./operations/storage.md)
 - [Cloud Providers](./operations/cloud-providers.md)
 - [DNS & Service Discovery](./operations/dns.md)
 - [High Availability](./operations/high-availability.md)
