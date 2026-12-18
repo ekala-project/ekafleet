@@ -343,6 +343,87 @@ fn validate_autoscale(name: &str, service: &ServiceConfig, errors: &mut Vec<Stri
     }
 }
 
+/// Environment variables a dispatched run gets besides its parameters.
+const RESERVED_DISPATCH_PARAMS: &[&str] = &["INSTANCE_ID", "PARENT_JOB", "PAYLOAD"];
+
+/// Whether `name` can be a dispatch parameter: it becomes the environment
+/// variable `DISPATCH_<NAME>` (upper-cased).
+fn valid_dispatch_param(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.len() <= 64
+}
+
+/// The batch-job options: only batch and sysbatch services take them, and
+/// those run to completion, so options of long-running services do not
+/// apply to them.
+fn validate_job(name: &str, service: &ServiceConfig, errors: &mut Vec<String>) {
+    let scheduling = &service.scheduling;
+    let is_job = scheduling.job_type.is_job();
+    let mut error = |e: String| errors.push(format!("service '{name}' {e}"));
+    if !is_job {
+        if scheduling.periodic.is_some() {
+            error("has periodic config but is not batch/sysbatch type".into());
+        }
+        if scheduling.parameterized.is_some() {
+            error("has parameterized config but is not batch/sysbatch type".into());
+        }
+        return;
+    }
+    if scheduling.restart_attempts > scheduling::MAX_RESTART_ATTEMPTS {
+        error(format!(
+            "restartAttempts must be at most {}",
+            scheduling::MAX_RESTART_ATTEMPTS
+        ));
+    }
+    if scheduling.update.strategy != UpdateStrategy::Rolling || scheduling.update.canary > 0 {
+        error("is a batch job: canary and blue-green updates do not apply".into());
+    }
+    if service.ports.values().any(|p| {
+        p.health_check.is_some()
+            || p.liveness.is_some()
+            || p.readiness.is_some()
+            || p.startup.is_some()
+    }) {
+        error("is a batch job: health probes do not apply".into());
+    }
+    if let Some(periodic) = &scheduling.periodic {
+        if let Err(e) = periodic.schedule() {
+            error(format!("periodic: {e}"));
+        }
+        if scheduling.parameterized.is_some() {
+            error("cannot be both periodic and parameterized".into());
+        }
+    }
+    if let Some(params) = &scheduling.parameterized {
+        let mut seen = std::collections::HashSet::new();
+        for param in params.required_params.iter().chain(&params.optional_params) {
+            if !valid_dispatch_param(param) {
+                error(format!(
+                    "parameterized: invalid parameter name '{param}' (letters, digits and \
+                     '_', not starting with a digit)"
+                ));
+                continue;
+            }
+            let upper = param.to_ascii_uppercase();
+            if RESERVED_DISPATCH_PARAMS.contains(&upper.as_str()) {
+                error(format!(
+                    "parameterized: parameter name '{param}' is reserved"
+                ));
+            }
+            if !seen.insert(upper) {
+                error(format!(
+                    "parameterized: parameter '{param}' is declared twice (names are \
+                     case-insensitive)"
+                ));
+            }
+        }
+    }
+}
+
 fn validate_namespaces_and_admission(config: &FleetConfig, errors: &mut Vec<String>) {
     for name in config.namespaces.keys() {
         if let Err(e) = validate_namespace_name(name) {
@@ -2224,17 +2305,8 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
         }
     }
 
-    // Validate periodic is only on batch/sysbatch types
     for (name, service) in &config.services {
-        if service.scheduling.periodic.is_some()
-            && service.scheduling.job_type != JobType::Batch
-            && service.scheduling.job_type != JobType::Sysbatch
-        {
-            errors.push(format!(
-                "service '{}' has periodic config but is not batch/sysbatch type",
-                name
-            ));
-        }
+        validate_job(name, service, &mut errors);
     }
 
     if errors.is_empty() {
@@ -2325,6 +2397,7 @@ mod nix_module_tests {
                         },
                         "parameterized": null, "periodic": null,
                         "pool": "default", "priority": 50, "replicas": 3,
+                        "restartAttempts": 3,
                         "reschedule": {
                             "attempts": null, "delayFunction": "exponential",
                             "delaySecs": 30, "intervalSecs": 86400, "maxDelaySecs": 3600
@@ -2364,6 +2437,106 @@ mod nix_module_tests {
         assert_eq!(svc.scheduling.job_type, JobType::Service);
         assert_eq!(svc.scheduling.update.strategy, UpdateStrategy::Rolling);
         assert_eq!(svc.ports["http"].port, 8080);
+    }
+
+    #[test]
+    fn job_options_are_validated() {
+        let config = |services: serde_json::Value| -> FleetConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "domain": "fleet.test",
+                "services": services,
+            }))
+            .unwrap()
+        };
+        let ok = config(serde_json::json!({
+            "nightly": {"command": "/bin/n", "scheduling": {
+                "type": "batch", "restartAttempts": 0,
+                "periodic": {"cron": "30 2 * * MON-FRI", "timeZone": "Europe/Berlin"},
+            }},
+            "etl": {"command": "/bin/e", "scheduling": {
+                "type": "sysbatch",
+                "parameterized": {"requiredParams": ["table"], "optionalParams": ["dry_run"]},
+            }},
+        }));
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        let periodic = ok.services["nightly"].scheduling.periodic.as_ref().unwrap();
+        assert!(
+            periodic.prohibit_overlap,
+            "overlap is prohibited by default"
+        );
+        assert_eq!(ok.services["etl"].scheduling.restart_attempts, 3);
+
+        let bad = config(serde_json::json!({
+            "web": {"command": "/bin/w", "scheduling": {
+                "periodic": {"cron": "* * * * *"},
+                "parameterized": {},
+            }},
+            "cron": {"command": "/bin/c", "scheduling": {
+                "type": "batch", "restartAttempts": 101,
+                "periodic": {"cron": "0 * * * * *", "timeZone": "Mars/Olympus"},
+            }},
+            "both": {"command": "/bin/b", "scheduling": {
+                "type": "batch",
+                "periodic": {"cron": "@hourly"},
+                "parameterized": {"requiredParams": ["a-b", "PAYLOAD", "x"], "optionalParams": ["X"]},
+                "update": {"strategy": "blue-green"},
+            }},
+            "probed": {"command": "/bin/p", "scheduling": {"type": "batch"},
+                "ports": {"http": {"port": 80, "liveness": {}}}},
+        }));
+        let errors = validate(&bad).unwrap_err().join("\n");
+        for expected in [
+            "'web' has periodic config but is not batch/sysbatch",
+            "'web' has parameterized config but is not batch/sysbatch",
+            "'cron' restartAttempts must be at most 100",
+            "unknown time zone 'Mars/Olympus'",
+            "'both' cannot be both periodic and parameterized",
+            "invalid parameter name 'a-b'",
+            "parameter name 'PAYLOAD' is reserved",
+            "parameter 'X' is declared twice",
+            "'both' is a batch job: canary and blue-green updates do not apply",
+            "'probed' is a batch job: health probes do not apply",
+        ] {
+            assert!(errors.contains(expected), "{expected}: {errors}");
+        }
+        let six_fields = config(serde_json::json!({
+            "c": {"command": "/bin/c", "scheduling": {
+                "type": "batch", "periodic": {"cron": "0 * * * * *"},
+            }},
+        }));
+        let errors = validate(&six_fields).unwrap_err().join("\n");
+        assert!(errors.contains("invalid cron expression"), "{errors}");
+    }
+
+    #[test]
+    fn cron_ticks_follow_the_time_zone() {
+        // 2026-03-28 12:00:00 UTC, the day before Berlin moves to summer time.
+        let saturday_noon = 1_774_699_200;
+        let utc = CronSchedule::new("30 2 * * *", "UTC").unwrap();
+        let next = utc.next_after(saturday_noon).unwrap();
+        assert_eq!(
+            next,
+            saturday_noon + 14 * 3600 + 30 * 60,
+            "02:30 UTC Sunday"
+        );
+
+        // 02:30 does not exist in Berlin on 2026-03-29: clocks jump from
+        // 02:00 CET to 03:00 CEST, and the tick runs at 03:00 CEST, which
+        // is 01:00 UTC.
+        let berlin = CronSchedule::new("30 2 * * *", "Europe/Berlin").unwrap();
+        let next = berlin.next_after(saturday_noon).unwrap();
+        assert_eq!(next, saturday_noon + 13 * 3600);
+        // The day after, 02:30 CEST is 00:30 UTC.
+        assert_eq!(berlin.next_after(next).unwrap(), next + 86400 - 1800);
+        // A plain day in winter: 02:30 CET is 01:30 UTC.
+        let jan_1 = 1_767_225_600; // 2026-01-01 00:00 UTC
+        assert_eq!(berlin.next_after(jan_1).unwrap(), jan_1 + 3600 + 1800);
+
+        // Every minute: strictly after, on the minute.
+        let every = CronSchedule::new("* * * * *", "UTC").unwrap();
+        assert_eq!(every.next_after(jan_1), Some(jan_1 + 60));
+        assert_eq!(every.next_after(jan_1 + 1), Some(jan_1 + 60));
     }
 
     #[test]

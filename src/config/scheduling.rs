@@ -38,6 +38,11 @@ pub struct SchedulingConfig {
     /// Periodic/cron schedule for batch jobs.
     #[serde(default)]
     pub periodic: Option<PeriodicConfig>,
+    /// Batch and sysbatch only: how many times systemd restarts a failed
+    /// run before the run is recorded as failed. A run executes at most
+    /// `restartAttempts + 1` times.
+    #[serde(default = "default_job_restart_attempts")]
+    pub restart_attempts: u32,
     /// Inter-service affinity: prefer or avoid co-location with other services.
     #[serde(default)]
     pub service_affinity: Vec<ServiceAffinityConfig>,
@@ -115,6 +120,7 @@ impl Default for SchedulingConfig {
             reschedule: RescheduleConfig::default(),
             migrate: MigrateConfig::default(),
             periodic: None,
+            restart_attempts: default_job_restart_attempts(),
             service_affinity: Vec::new(),
             disruption_budget: None,
             parameterized: None,
@@ -132,6 +138,12 @@ pub(crate) fn default_job_type() -> JobType {
 pub(crate) fn default_priority() -> u32 {
     50
 }
+pub(crate) fn default_job_restart_attempts() -> u32 {
+    3
+}
+
+/// The most `restartAttempts` a job may ask for.
+pub const MAX_RESTART_ATTEMPTS: u32 = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -141,6 +153,14 @@ pub enum JobType {
     System,
     Batch,
     Sysbatch,
+}
+
+impl JobType {
+    /// Batch and sysbatch services run to completion instead of being kept
+    /// running.
+    pub fn is_job(&self) -> bool {
+        matches!(self, Self::Batch | Self::Sysbatch)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,22 +446,34 @@ impl Default for MigrateConfig {
 }
 
 /// Periodic/cron schedule for batch jobs.
+///
+/// The leader starts a new run at each tick of `cron`, a standard
+/// five-field cron expression (minute, hour, day of month, month, day of
+/// week) evaluated in `timeZone`. Ticks missed while no server led are not
+/// caught up.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct PeriodicConfig {
     pub cron: String,
+    /// IANA time zone the expression is evaluated in, e.g. `Europe/Berlin`.
     #[serde(default = "default_timezone")]
     pub time_zone: String,
-    #[serde(default)]
-    pub concurrency_policy: ConcurrencyPolicy,
+    /// Skip a tick while a run of the job is still pending or running.
+    #[serde(default = "default_prohibit_overlap")]
+    pub prohibit_overlap: bool,
+    /// Finished successful runs kept in the job history.
     #[serde(default = "default_successful_history")]
     pub successful_jobs_history_limit: u32,
+    /// Finished failed runs kept in the job history.
     #[serde(default = "default_failed_history")]
     pub failed_jobs_history_limit: u32,
 }
 
 fn default_timezone() -> String {
     "UTC".to_string()
+}
+fn default_prohibit_overlap() -> bool {
+    true
 }
 fn default_successful_history() -> u32 {
     3
@@ -450,13 +482,43 @@ fn default_failed_history() -> u32 {
     1
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub enum ConcurrencyPolicy {
-    #[default]
-    Allow,
-    Forbid,
-    Replace,
+impl PeriodicConfig {
+    /// The parsed schedule, or why `cron` or `timeZone` is invalid.
+    pub fn schedule(&self) -> Result<CronSchedule, String> {
+        CronSchedule::new(&self.cron, &self.time_zone)
+    }
+}
+
+/// A five-field cron expression in a time zone.
+#[derive(Debug, Clone)]
+pub struct CronSchedule {
+    cron: croner::Cron,
+    tz: jiff::tz::TimeZone,
+}
+
+impl CronSchedule {
+    pub fn new(expression: &str, time_zone: &str) -> Result<Self, String> {
+        // Zones come from the tz database bundled into the binary, so every
+        // server reads a schedule the same way, whatever its host has.
+        let tz = jiff::tz::TimeZone::get(time_zone)
+            .map_err(|_| format!("unknown time zone '{time_zone}'"))?;
+        let cron = croner::parser::CronParser::builder()
+            .seconds(croner::parser::Seconds::Disallowed)
+            .year(croner::parser::Year::Disallowed)
+            .build()
+            .parse(expression)
+            .map_err(|e| format!("invalid cron expression '{expression}': {e}"))?;
+        Ok(Self { cron, tz })
+    }
+
+    /// The first tick strictly after `unix` (seconds since the epoch).
+    pub fn next_after(&self, unix: u64) -> Option<u64> {
+        let after = jiff::Timestamp::from_second(i64::try_from(unix).ok()?)
+            .ok()?
+            .to_zoned_datetime(self.tz.clone());
+        let next = self.cron.find_next_occurrence(&after, false).ok()?;
+        u64::try_from(next.timestamp().as_second()).ok()
+    }
 }
 
 /// Inter-service affinity/anti-affinity.

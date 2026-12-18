@@ -64,6 +64,10 @@ derive_more = { version = "1", features = ["deref", "display", "from", "into", "
 # Time (required by rcgen for certificate validity)
 time = "0.3"
 
+# Periodic jobs: cron expressions evaluated in IANA time zones (bundled tzdb)
+croner = { version = "5", default-features = false, features = ["std", "jiff"] }
+jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
 # Cryptography & TLS
 ring = "0.17"
 rcgen = { version = "0.13", features = ["x509-parser"] }
