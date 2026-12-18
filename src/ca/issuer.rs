@@ -43,6 +43,61 @@ impl ServiceAssignments {
     }
 }
 
+/// The record of issued X.509-SVIDs (the replicated state): each SVID is
+/// recorded before it is handed out, so it can be revoked, and a revoked
+/// node is issued none.
+#[tonic::async_trait]
+pub trait SvidLedger: Send + Sync + 'static {
+    /// Whether `node` is revoked (and has not re-joined since).
+    fn node_revoked(&self, node: &str) -> bool;
+
+    /// Record `cert` (PEM, leaf first), issued for `spiffe_path` to or
+    /// through `node`. `rejoin` is the digest of the join token a node SVID
+    /// was issued against. Returns whether the SVID is valid: `false` when
+    /// it was recorded as revoked (its node is revoked).
+    async fn record(
+        &self,
+        cert: &[u8],
+        spiffe_path: &str,
+        node: &str,
+        rejoin: Option<String>,
+    ) -> Result<bool, String>;
+}
+
+/// Sign `csr_der` for `subject`, issued to or through `node`, and record
+/// it in `ledger` before returning it. Fails closed: a revoked node, an
+/// SVID born revoked, or one that could not be recorded is not returned.
+pub async fn sign_recorded(
+    ca: &dyn CaSigner,
+    ledger: Option<&dyn SvidLedger>,
+    csr_der: &[u8],
+    subject: &SvidSubject,
+    node: &str,
+    rejoin: Option<String>,
+) -> Result<(Vec<u8>, Vec<u8>, u64), CaError> {
+    let revoked = || {
+        CaError::Revoked(format!(
+            "node '{node}' is revoked; it must re-join with a new join token"
+        ))
+    };
+    // A re-join is decided by the ledger, against the join token.
+    if rejoin.is_none() && ledger.is_some_and(|l| l.node_revoked(node)) {
+        return Err(revoked());
+    }
+    let issued = ca.sign_csr(csr_der, subject, None).await?;
+    if let Some(ledger) = ledger {
+        match ledger
+            .record(&issued.0, &subject.spiffe_path(), node, rejoin)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Err(revoked()),
+            Err(e) => return Err(CaError::Unrecorded(e)),
+        }
+    }
+    Ok(issued)
+}
+
 /// Certificate issuance service.
 /// Validates CSRs, checks service assignment, and delegates to a `CaSigner`
 /// implementation for signing.
@@ -50,6 +105,8 @@ impl ServiceAssignments {
 pub struct CertIssuer {
     ca: Arc<dyn CaSigner>,
     assignments: ServiceAssignments,
+    /// Where issued SVIDs are recorded; without one (tests) none are.
+    ledger: Option<Arc<dyn SvidLedger>>,
     /// Per-node bound on JWT-SVID signing. The agent caches a token per
     /// audience set, so only a workload asking for ever new audiences
     /// reaches it.
@@ -71,6 +128,7 @@ impl CertIssuer {
         Self {
             ca,
             assignments,
+            ledger: None,
             jwt_limits: crate::proxy::ratelimit::RateLimiter::new(
                 crate::proxy::ratelimit::RateLimitConfig {
                     requests_per_second: JWT_SVID_PER_SECOND,
@@ -78,6 +136,28 @@ impl CertIssuer {
                 },
             ),
         }
+    }
+
+    /// Record every X.509-SVID in `ledger` before handing it out, and
+    /// refuse revoked nodes.
+    pub fn with_ledger(mut self, ledger: Arc<dyn SvidLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
+    }
+
+    /// Refuse a revoked node anything.
+    fn check_not_revoked(&self, node_id: &str) -> Result<(), CaError> {
+        if self
+            .ledger
+            .as_ref()
+            .is_some_and(|l| l.node_revoked(node_id))
+        {
+            tracing::warn!(node_id = %node_id, "SVID request from a revoked node refused");
+            return Err(CaError::Revoked(format!(
+                "node '{node_id}' is revoked; it must re-join with a new join token"
+            )));
+        }
+        Ok(())
     }
 
     /// Replace the full set of services assigned to a node. Only assigned
@@ -121,6 +201,7 @@ impl CertIssuer {
         }
         let subject = SvidSubject::Service(service_name.to_string());
         subject.validate()?;
+        self.check_not_revoked(node_id)?;
 
         if !self.is_assigned(node_id, service_name).await {
             tracing::warn!(
@@ -133,7 +214,15 @@ impl CertIssuer {
             )));
         }
 
-        self.ca.sign_csr(csr_der, &subject, None).await
+        sign_recorded(
+            self.ca.as_ref(),
+            self.ledger.as_deref(),
+            csr_der,
+            &subject,
+            node_id,
+            None,
+        )
+        .await
     }
 
     /// Renew the node SVID of the authenticated node `node_id` from its CSR.
@@ -149,7 +238,16 @@ impl CertIssuer {
         }
         let subject = SvidSubject::Agent(node_id.to_string());
         subject.validate()?;
-        self.ca.sign_csr(csr_der, &subject, None).await
+        self.check_not_revoked(node_id)?;
+        sign_recorded(
+            self.ca.as_ref(),
+            self.ledger.as_deref(),
+            csr_der,
+            &subject,
+            node_id,
+            None,
+        )
+        .await
     }
 
     /// Issue a JWT-SVID for `service_name` on behalf of the authenticated
@@ -164,6 +262,7 @@ impl CertIssuer {
         let subject = SvidSubject::Service(service_name.to_string());
         subject.validate()?;
         super::validate_jwt_audience(audience)?;
+        self.check_not_revoked(node_id)?;
         if !self.is_assigned(node_id, service_name).await {
             tracing::warn!(
                 node_id = %node_id,
@@ -470,5 +569,116 @@ mod tests {
             .issue_jwt_svid("node-1", "web", &["later".into()])
             .await
             .unwrap();
+    }
+
+    fn leaf_der(pem: &[u8]) -> Vec<u8> {
+        crate::ca::pki::pem_certs(&mut &pem[..])
+            .next()
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn issued_svids_are_recorded_and_revoked_nodes_refused() {
+        let sm = crate::raft::state::FleetStateMachine::new();
+        let issuer = test_issuer().await.with_ledger(Arc::new(sm.clone()));
+        issuer
+            .update_assignments("node-1", vec!["web".to_string()])
+            .await;
+        let (web, _, _) = issuer
+            .process_request("node-1", "web", &csr("web"))
+            .await
+            .unwrap();
+        let node_csr = crate::ca::csr::generate_node_csr(None, "node-1").unwrap();
+        let (node, _, _) = issuer
+            .issue_node_svid("node-1", &node_csr.csr_der)
+            .await
+            .unwrap();
+        let issued = sm.issued_svids_of("node-1").await;
+        assert_eq!(issued.len(), 2);
+        assert!(issued.values().any(|r| r.spiffe_path == "service/web"));
+        assert!(issued.values().any(|r| r.spiffe_path == "agent/node-1"));
+
+        assert_eq!(sm.revoke_node("node-1", "test", "admin").await.unwrap(), 2);
+        let revocations = sm.revocations();
+        assert!(revocations.revokes_cert(&leaf_der(&web)));
+        assert!(revocations.revokes_cert(&leaf_der(&node)));
+
+        // Nothing more for the revoked node: X.509 or JWT.
+        assert!(matches!(
+            issuer.process_request("node-1", "web", &csr("web")).await,
+            Err(CaError::Revoked(_))
+        ));
+        assert!(matches!(
+            issuer.issue_node_svid("node-1", &node_csr.csr_der).await,
+            Err(CaError::Revoked(_))
+        ));
+        assert!(matches!(
+            issuer
+                .issue_jwt_svid("node-1", "web", &["aud".to_string()])
+                .await,
+            Err(CaError::Revoked(_))
+        ));
+        // Other nodes are unaffected.
+        issuer
+            .update_assignments("node-2", vec!["web".to_string()])
+            .await;
+        issuer
+            .process_request("node-2", "web", &csr("web"))
+            .await
+            .unwrap();
+    }
+
+    /// A ledger whose `record` answers `outcome` (the node is not revoked
+    /// when asked up front: it is revoked meanwhile).
+    struct Ledger {
+        outcome: Result<bool, String>,
+    }
+
+    #[tonic::async_trait]
+    impl SvidLedger for Ledger {
+        fn node_revoked(&self, _: &str) -> bool {
+            false
+        }
+        async fn record(
+            &self,
+            _: &[u8],
+            _: &str,
+            _: &str,
+            _: Option<String>,
+        ) -> Result<bool, String> {
+            self.outcome.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn svids_born_revoked_or_unrecorded_are_not_handed_out() {
+        let ca = RootCa::new("test.internal");
+        ca.initialize(None, None).await.unwrap();
+        let (jwt, _) = crate::ca::jwt::JwtSigner::generate().unwrap();
+        let ca = DirectCaSigner::new(ca, jwt);
+        let subject = SvidSubject::Agent("node-1".into());
+        let node_csr = crate::ca::csr::generate_node_csr(None, "node-1").unwrap();
+        let sign = |outcome: Result<bool, String>| {
+            let (ca, subject, csr) = (&ca, &subject, &node_csr.csr_der);
+            async move {
+                let ledger = Ledger { outcome };
+                sign_recorded(ca, Some(&ledger), csr, subject, "node-1", None).await
+            }
+        };
+        assert!(sign(Ok(true)).await.is_ok());
+        assert!(matches!(sign(Ok(false)).await, Err(CaError::Revoked(_))));
+        assert!(matches!(
+            sign(Err("no leader".into())).await,
+            Err(CaError::Unrecorded(_))
+        ));
+        // Without a ledger (tests, `ekafleet dev` embedders) nothing is
+        // recorded.
+        assert!(
+            sign_recorded(&ca, None, &node_csr.csr_der, &subject, "node-1", None)
+                .await
+                .is_ok()
+        );
     }
 }

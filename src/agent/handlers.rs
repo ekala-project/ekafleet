@@ -248,6 +248,39 @@ pub(super) async fn handle_server_message(
     node_id: &str,
 ) {
     match payload {
+        ServerPayload::CrlUpdate(update) => {
+            let lists: Vec<(Vec<u8>, Vec<u8>)> = update
+                .crls
+                .into_iter()
+                .map(|l| (l.crl_der, l.issuer_cert_der))
+                .collect();
+            let changed = match crls.update(&lists).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    // Enforced in memory all the same.
+                    tracing::error!(error = %e, "Cannot persist the fleet's CRLs");
+                    true
+                }
+            };
+            if changed {
+                tracing::info!(
+                    crls = crls.set().snapshot().lists().len(),
+                    "Updated the fleet's CRLs"
+                );
+                // Peers and ingress callers presenting revoked certificates
+                // are dropped.
+                if let Err(e) = peer_manager.write().await.recheck().await {
+                    tracing::error!(error = %e, "Cannot re-apply mesh peers after a CRL update");
+                }
+                let ingress = local_state.read().await.ingress.clone();
+                if let Some(ingress) = ingress {
+                    apply_ingress(&ingress, secret_injector, crls.set()).await;
+                }
+            }
+            if update.revoked {
+                tracing::error!("The server revoked this node");
+            }
+        }
         ServerPayload::DesiredState(ds) => {
             if let Err(e) = images.set_signature_policy(&ds.signature_policy_json) {
                 tracing::error!(error = %e, "Refusing to pull images until the signature policy is fixed");

@@ -118,6 +118,39 @@ impl NodeIdentity {
         self.cert_pem.is_some() && self.key_pem.is_some() && super::now_epoch() < self.expires_at
     }
 
+    /// Whether a CRL of `crls` revokes the loaded node SVID.
+    pub fn revoked_by(&self, crls: &crate::ca::crl::CrlSet) -> bool {
+        self.leaf_der().is_some_and(|der| crls.revokes(&der))
+    }
+
+    /// The loaded node SVID's leaf certificate, DER.
+    pub fn leaf_der(&self) -> Option<Vec<u8>> {
+        let pem = self.cert_pem.as_deref()?;
+        crate::ca::pki::pem_certs(&mut pem.as_bytes())
+            .next()?
+            .ok()
+            .map(|c| c.to_vec())
+    }
+
+    /// Set the revoked node SVID aside (as `*.revoked`, for inspection)
+    /// and forget it, so the next start joins with a join token.
+    pub(crate) async fn discard_revoked(&mut self) -> std::io::Result<()> {
+        for path in [self.cert_path(), self.key_path()] {
+            let mut aside = path.clone().into_os_string();
+            aside.push(".revoked");
+            match tokio::fs::rename(&path, &aside).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        tracing::warn!(spiffe_id = ?self.spiffe_id, "Set the revoked node SVID aside");
+        self.cert_pem = None;
+        self.key_pem = None;
+        self.expires_at = 0;
+        Ok(())
+    }
+
     /// Whether the SVID is past half its lifetime and should be renewed.
     pub(super) fn needs_renewal(&self) -> bool {
         let lifetime = self.expires_at.saturating_sub(self.not_before);

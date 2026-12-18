@@ -135,10 +135,21 @@ async fn a_revoked_node_gets_only_born_revoked_svids_until_it_rejoins() {
             .await
             .unwrap()
     );
+    // Nor a node SVID naming a token that was never used to join.
+    assert!(
+        !sm.record_svid(node_svid("08", "n1"), Some("t-n1".into()))
+            .await
+            .unwrap()
+    );
     assert!(sm.revocations().node_revoked("n1"));
-    assert_eq!(sm.revocations().serials.len(), 5);
+    assert_eq!(sm.revocations().serials.len(), 6);
 
     // Re-joining with a token created after the revocation lifts it.
+    sm.apply_next(Command::JoinTokenConsume {
+        hash: "t-n1".into(),
+    })
+    .await
+    .unwrap();
     assert!(
         sm.record_svid(node_svid("06", "n1"), Some("t-n1".into()))
             .await
@@ -147,7 +158,7 @@ async fn a_revoked_node_gets_only_born_revoked_svids_until_it_rejoins() {
     assert!(!sm.revocations().node_revoked("n1"));
     assert!(sm.record_svid(node_svid("07", "n1"), None).await.unwrap());
     // Earlier serials stay revoked.
-    assert_eq!(sm.revocations().serials.len(), 5);
+    assert_eq!(sm.revocations().serials.len(), 6);
     assert!(sm.revocations().serials.contains_key("01"));
 }
 

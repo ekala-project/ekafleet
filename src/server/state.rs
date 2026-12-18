@@ -401,6 +401,17 @@ impl FleetState {
         self.reconcile.trigger();
     }
 
+    /// End `node_id`'s control stream (its outbound channel is dropped).
+    /// Returns whether it was connected.
+    pub async fn disconnect_agent(&self, node_id: &str) -> bool {
+        let dropped = self.inner.write().await.nodes.remove(node_id).is_some();
+        if dropped {
+            tracing::info!(node_id, "Disconnected agent");
+            self.reconcile.trigger();
+        }
+        dropped
+    }
+
     /// End every agent's control stream (their outbound channels are
     /// dropped), as when this server stops leading: the agents reconnect to
     /// the new leader.

@@ -747,6 +747,15 @@ enum NodeAction {
         /// Node ID
         node: String,
     },
+    /// Revoke every SVID of a node and refuse it new ones until it
+    /// re-joins with a new join token (admin)
+    Revoke {
+        /// Node ID
+        node: String,
+        /// Why, recorded with the revocation and in the audit log
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1484,6 +1493,9 @@ async fn main() -> anyhow::Result<()> {
             NodeAction::Status { node } => commands::cmd_node_status(node, server).await?,
             NodeAction::Cordon { node } => commands::cmd_node_cordon(node, server).await?,
             NodeAction::Uncordon { node } => commands::cmd_node_uncordon(node, server).await?,
+            NodeAction::Revoke { node, reason } => {
+                commands::cmd_node_revoke(node, reason, server).await?
+            }
         },
 
         Command::Top { mode } => match mode {

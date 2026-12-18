@@ -25,6 +25,43 @@ service RaftInternal {
   // Hold a fleet key the leader is about to rotate to; the leader commits
   // the rotation only once a majority of the servers hold it.
   rpc StageFleetKey(StageFleetKeyRequest) returns (StageFleetKeyResponse);
+  // CRLs a follower's intermediates signed, for the leader to replicate.
+  rpc PublishCrls(PublishCrlsRequest) returns (PublishCrlsResponse);
+  // Record the node SVID a follower issued its embedded agent, before the
+  // agent uses it.
+  rpc RecordSvid(RecordSvidRequest) returns (RecordSvidResponse);
+}
+
+// A CRL and the intermediate CA certificate that signed it (both DER).
+message RevocationList {
+  bytes crl_der = 1;
+  bytes issuer_cert_der = 2;
+}
+
+message PublishCrlsRequest {
+  repeated RevocationList crls = 1;
+}
+
+message PublishCrlsResponse {}
+
+message RecordSvidRequest {
+  // PEM of the issued node SVID (leaf first).
+  bytes certificate = 1;
+  string node = 2;
+}
+
+message RecordSvidResponse {
+  // False when it was recorded as revoked: the node is revoked.
+  bool valid = 1;
+}
+
+// The fleet's CRLs, one per intermediate CA that may have valid leaves.
+// Each update replaces the previous set.
+message CrlUpdate {
+  repeated RevocationList crls = 1;
+  // This node is revoked: the server ends the stream after this message,
+  // and the agent sets its node SVID aside.
+  bool revoked = 2;
 }
 
 message StageFleetKeyRequest {
@@ -208,6 +245,21 @@ service FleetControl {
   rpc RaftAddMember(RaftAddMemberRequest) returns (RaftStatusResponse);
   // Remove a server from the cluster. Admin only.
   rpc RaftRemoveMember(RaftRemoveMemberRequest) returns (RaftStatusResponse);
+  // Revoke every unexpired SVID of a node (and of workloads issued through
+  // it) and refuse it more until it re-joins with a join token. Admin only.
+  rpc RevokeNode(RevokeNodeRequest) returns (RevokeNodeResponse);
+}
+
+message RevokeNodeRequest {
+  string node = 1;
+  string reason = 2;
+}
+
+message RevokeNodeResponse {
+  // Certificates revoked (the node's own and its workloads').
+  uint32 revoked_certificates = 1;
+  // Whether the node was revoked already.
+  bool already_revoked = 2;
 }
 
 message RaftAddMemberRequest {
@@ -457,6 +509,7 @@ message ServerMessage {
     VolumeSnapshotCommand volume_snapshot_command = 24;
     IngressUpdate ingress = 25;
     DiscardVolumesCommand discard_volumes_command = 26;
+    CrlUpdate crl_update = 150;
   }
 }
 

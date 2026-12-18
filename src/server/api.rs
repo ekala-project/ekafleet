@@ -295,7 +295,7 @@ impl FleetControlService {
     }
 
     /// The principal that issued `request`, as recorded in the audit log.
-    fn actor<T>(request: &Request<T>) -> String {
+    pub(super) fn actor<T>(request: &Request<T>) -> String {
         request
             .extensions()
             .get::<super::rbac::TokenIdentity>()
@@ -522,6 +522,15 @@ impl FleetControl for FleetControlService {
             );
             let _ = self.state.send_to_agent(&node_id, bundle_msg).await;
         }
+
+        // The fleet's CRLs, which the agent's verifiers enforce.
+        let _ = self
+            .state
+            .send_to_agent(
+                &node_id,
+                super::revocation::crl_update(&self.raft_state.revocations(), false),
+            )
+            .await;
 
         // Push per-agent derived encryption key (for secret decryption).
         // The fleet master key stays on the server; each agent receives a unique
@@ -2298,6 +2307,13 @@ impl FleetControl for FleetControlService {
             .map(Response::new)
     }
 
+    async fn revoke_node(
+        &self,
+        request: Request<crate::proto::RevokeNodeRequest>,
+    ) -> Result<Response<crate::proto::RevokeNodeResponse>, Status> {
+        self.handle_revoke_node(request).await.map(Response::new)
+    }
+
     async fn delete_transit_key(
         &self,
         request: Request<crate::proto::DeleteTransitKeyRequest>,
@@ -2450,6 +2466,10 @@ pub(crate) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerC
 /// Longest a client may take to complete the TLS handshake.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Set on the refusal of a request authenticated with a revoked
+/// certificate, so an agent can tell revocation from other refusals.
+pub const REVOKED_METADATA: &str = "x-ekafleet-revoked";
+
 type GrpcTlsStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
 
 /// Accept connections on `listener` and complete their TLS handshakes
@@ -2524,6 +2544,8 @@ pub struct GrpcServerConfig {
     pub leader_tasks: Box<dyn Fn(tokio_util::sync::CancellationToken) + Send>,
     /// Watches the applied flake while this server leads.
     pub flake_watcher: super::flake_watch::FlakeWatcher,
+    /// Records this server's CRLs (and its own agent's SVID) through Raft.
+    pub revocation_writer: super::revocation::RevocationWriter,
 }
 
 /// Start the gRPC server with TLS and RBAC-based authentication.
@@ -2556,6 +2578,7 @@ pub async fn serve_grpc(
         leadership,
         leader_tasks,
         flake_watcher,
+        revocation_writer,
     } = config;
 
     tracing::info!(%addr, domain = %domain, "gRPC server listening (TLS + RBAC + SPIFFE)");
@@ -2616,9 +2639,16 @@ pub async fn serve_grpc(
                     .agent_name(&interceptor_domain)
                     .is_some_and(|node| revocations.node_revoked(node))
             {
-                return Err(Status::permission_denied(format!(
-                    "the certificate of {spiffe_id} is revoked"
-                )));
+                let mut metadata = tonic::metadata::MetadataMap::new();
+                metadata.insert(
+                    REVOKED_METADATA,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+                return Err(Status::with_metadata(
+                    tonic::Code::PermissionDenied,
+                    format!("the certificate of {spiffe_id} is revoked"),
+                    metadata,
+                ));
             }
             let role = peer.role;
             req.extensions_mut().insert(role);
@@ -2655,6 +2685,17 @@ pub async fn serve_grpc(
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     let addr_str = addr.to_string();
+    // Every SVID the server issues is recorded (and refused for revoked
+    // nodes) before it is handed out.
+    let ledger: Arc<dyn crate::ca::issuer::SvidLedger> = Arc::new(raft_state.clone());
+    let cert_issuer = cert_issuer.with_ledger(ledger.clone());
+    let fleet_roots = super::revocation::root_ders(&trust_bundle_pem);
+    super::revocation::CrlPublisher {
+        ca: ca.clone(),
+        raft_state: raft_state.clone(),
+        writer: revocation_writer,
+    }
+    .spawn(shutdown.clone());
     let service = FleetControlService::new(
         state,
         &domain,
@@ -2803,6 +2844,12 @@ pub async fn serve_grpc(
                     }
                 });
             }
+            super::revocation::RevocationEnforcer {
+                raft_state: raft_state.clone(),
+                state: state.clone(),
+                mesh: mesh.clone(),
+            }
+            .spawn(term.clone());
             leader_tasks(term);
         },
         move || {
@@ -2820,10 +2867,12 @@ pub async fn serve_grpc(
         &domain,
         trust_bundle_pem,
         service.audit_log.clone(),
-    );
+    )
+    .with_ledger(ledger);
 
     let raft_service = super::raft_rpc::RaftService::new(service.raft_state.clone(), &domain)
-        .with_fleet_key(service.fleet_key.clone(), &service.data_dir);
+        .with_fleet_key(service.fleet_key.clone(), &service.data_dir)
+        .with_roots(fleet_roots);
     super::fleetkey::FleetKeySync {
         raft_state: service.raft_state.clone(),
         fleet_key: service.fleet_key.clone(),

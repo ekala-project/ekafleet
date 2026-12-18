@@ -234,7 +234,7 @@ impl StateMachineInner {
             let rejoined = spiffe_path == format!("agent/{name}")
                 && rejoin
                     .and_then(|hash| self.join_tokens.get(&hash))
-                    .is_some_and(|t| &t.node_name == name);
+                    .is_some_and(|t| &t.node_name == name && t.consumed_at.is_some());
             if !rejoined {
                 self.revoked_svids.insert(
                     serial,
@@ -469,6 +469,27 @@ impl FleetStateMachine {
             .filter(|(_, r)| r.spiffe_path == own || r.node.as_deref() == Some(node))
             .map(|(s, r)| (s.clone(), r.clone()))
             .collect()
+    }
+}
+
+#[tonic::async_trait]
+impl crate::ca::issuer::SvidLedger for FleetStateMachine {
+    fn node_revoked(&self, node: &str) -> bool {
+        self.revocations().node_revoked(node)
+    }
+
+    async fn record(
+        &self,
+        cert: &[u8],
+        spiffe_path: &str,
+        node: &str,
+        rejoin: Option<String>,
+    ) -> Result<bool, String> {
+        let record = SvidRecord::of_cert(cert, spiffe_path.to_string(), Some(node.to_string()))
+            .ok_or("the issued certificate does not parse")?;
+        self.record_svid(record, rejoin)
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 

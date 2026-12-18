@@ -856,6 +856,10 @@ pub enum CaError {
     InvalidCsr(String),
     #[error("too many requests: {0}")]
     RateLimited(String),
+    #[error("revoked: {0}")]
+    Revoked(String),
+    #[error("the issued SVID could not be recorded: {0}")]
+    Unrecorded(String),
 }
 
 #[cfg(test)]

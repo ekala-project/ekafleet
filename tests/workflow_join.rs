@@ -474,3 +474,279 @@ async fn a_host_key_bound_token_joins_only_with_that_host_key() {
         .unwrap_err();
     assert_eq!(refused.code(), tonic::Code::InvalidArgument);
 }
+
+/// Open a control stream as `node` over `channel`, returning the inbound
+/// messages, or the error the server answered with.
+#[allow(clippy::result_large_err)]
+async fn open_stream(
+    channel: Channel,
+    node: &str,
+) -> Result<
+    (
+        tokio::sync::mpsc::Sender<AgentMessage>,
+        tonic::Streaming<ekafleet::proto::ServerMessage>,
+    ),
+    tonic::Status,
+> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tx.send(heartbeat(node)).await.unwrap();
+    let inbound = FleetControlClient::new(channel)
+        .stream_control(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await?
+        .into_inner();
+    Ok((tx, inbound))
+}
+
+/// An mTLS channel presenting `identity`'s node SVID (connecting lazily: a
+/// refused client certificate shows on the first request).
+fn mtls_channel(server: &Server, identity: &ekafleet::agent::NodeIdentity) -> Channel {
+    let cert = identity.cert_pem.clone().unwrap();
+    let key = identity.key_pem.clone().unwrap();
+    Endpoint::from_shared(format!("https://{}", server.grpc))
+        .unwrap()
+        .tls_config(
+            server
+                .tls()
+                .identity(Identity::from_pem(cert.as_bytes(), key.as_bytes())),
+        )
+        .unwrap()
+        .connect_lazy()
+}
+
+#[tokio::test]
+async fn a_revoked_node_is_refused_until_it_rejoins_with_a_new_token() {
+    let server = start_server().await;
+    let token = server.join_token("web-1").await;
+    let revoked = try_join(&server, &token, None).await.unwrap();
+    // A token created before the revocation, never used.
+    let stale_token = server.join_token("web-1").await;
+
+    let (_tx, mut inbound) = open_stream(mtls_channel(&server, &revoked), "web-1")
+        .await
+        .unwrap();
+    // The server sends the fleet's CRLs on connect.
+    let first_crls = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = inbound.message().await.unwrap().expect("stream open");
+            if let Some(ServerPayload::CrlUpdate(update)) = msg.payload {
+                return update;
+            }
+        }
+    })
+    .await
+    .expect("CRLs on connect");
+    assert!(!first_crls.revoked);
+
+    // Only an admin may revoke.
+    let mut admin = server.admin().await;
+    let refused = FleetControlClient::new(mtls_channel(&server, &revoked))
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: "web-1".into(),
+            reason: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    let bad_name = admin
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: "../web-1".into(),
+            reason: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_name.code(), tonic::Code::InvalidArgument);
+
+    let response = admin
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: "web-1".into(),
+            reason: "key leaked".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(response.revoked_certificates, 1);
+    assert!(!response.already_revoked);
+    let again = admin
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: "web-1".into(),
+            reason: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(again.already_revoked);
+
+    // The connected node is told, then its stream ends.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut told = false;
+        while let Ok(Some(msg)) = inbound.message().await {
+            if let Some(ServerPayload::CrlUpdate(update)) = msg.payload {
+                told |= update.revoked;
+            }
+        }
+        assert!(told, "the revoked node was not told");
+    })
+    .await
+    .expect("the revoked node's stream ended");
+
+    // The revoked SVID is refused: by the deny list at once, then by the
+    // TLS handshake once the CRL is published.
+    let refusal = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let Err(status) = open_stream(mtls_channel(&server, &revoked), "web-1").await else {
+                panic!("a revoked node opened a control stream");
+            };
+            let revoked_metadata = status
+                .metadata()
+                .contains_key(ekafleet::server::api::REVOKED_METADATA);
+            assert!(
+                revoked_metadata && status.code() == tonic::Code::PermissionDenied
+                    || status.code() == tonic::Code::Unknown,
+                "{status:?}"
+            );
+            if status.code() == tonic::Code::Unknown {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the CRL never took effect at the TLS listener");
+    assert!(
+        ekafleet::agent::crls::is_revoked_alert(&anyhow::Error::from(refusal.clone())),
+        "{refusal:?}"
+    );
+
+    // Tokens from before the revocation are gone; a new one re-joins.
+    let Err(stale) = try_join(&server, &stale_token, None).await else {
+        panic!("a join token from before the revocation was accepted");
+    };
+    assert!(
+        stale.contains("invalid") || stale.contains("unknown"),
+        "{stale}"
+    );
+    let fresh = server.join_token("web-1").await;
+    let rejoined = try_join(&server, &fresh, None).await.unwrap();
+    let (_tx, mut inbound) = open_stream(mtls_channel(&server, &rejoined), "web-1")
+        .await
+        .unwrap();
+    let update = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let msg = inbound.message().await.unwrap().expect("stream open");
+            if let Some(ServerPayload::CrlUpdate(update)) = msg.payload {
+                return update;
+            }
+        }
+    })
+    .await
+    .expect("CRLs on connect");
+    assert!(!update.revoked);
+    // The CRL it was sent revokes the old SVID but not the new one.
+    let ca_crls = ekafleet::ca::crl::CrlSet::new();
+    let lists: Vec<_> = update
+        .crls
+        .iter()
+        .map(|l| (l.crl_der.clone(), l.issuer_cert_der.clone()))
+        .collect();
+    ca_crls.replace(&lists, &ekafleet::ca::crl::root_ders(&server.ca_pem));
+    assert!(revoked.revoked_by(&ca_crls));
+    assert!(!rejoined.revoked_by(&ca_crls));
+    // And the old SVID stays refused.
+    assert!(
+        open_stream(mtls_channel(&server, &revoked), "web-1")
+            .await
+            .is_err()
+    );
+}
+
+/// The production agent (`agent::run_until`) joined as `node` into
+/// `data_dir`, with the mesh and DNS off.
+fn agent_config(
+    server: &Server,
+    node: &str,
+    data_dir: &std::path::Path,
+    join_token: String,
+) -> ekafleet::agent::AgentConfig {
+    ekafleet::agent::AgentConfig {
+        server_addr: server.grpc.to_string(),
+        token: None,
+        join_token: Some(zeroize::Zeroizing::new(join_token)),
+        node_name: node.into(),
+        data_dir: data_dir.to_path_buf(),
+        ca_cert_pem: Some(server.ca_pem.clone()),
+        host_key_file: data_dir.join("no-host-key"),
+        mesh: ekafleet::mesh::peers::MeshSettings {
+            enabled: false,
+            ..Default::default()
+        },
+        dns: ekafleet::dns::agent::DnsSettings::disabled(),
+    }
+}
+
+async fn wait_connected(server: &Server, node: &str, connected: bool) {
+    let mut admin = server.admin().await;
+    for _ in 0..200 {
+        let status = admin.status(StatusRequest {}).await.unwrap().into_inner();
+        if status.nodes.iter().any(|n| n.node_id == node) == connected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("node {node} never became connected={connected}");
+}
+
+#[tokio::test]
+async fn a_revoked_agent_sets_its_svid_aside_and_rejoins_with_a_new_token() {
+    let server = start_server().await;
+    let data_dir = tempfile::tempdir().unwrap();
+    let token = server.join_token("db-1").await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let agent = tokio::spawn(ekafleet::agent::run_until(
+        agent_config(&server, "db-1", data_dir.path(), token),
+        stop.clone(),
+    ));
+    wait_connected(&server, "db-1", true).await;
+    // The CRLs are persisted.
+    for _ in 0..100 {
+        if data_dir.path().join("crls.json").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(data_dir.path().join("crls.json").exists());
+
+    server
+        .admin()
+        .await
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: "db-1".into(),
+            reason: "test".into(),
+        })
+        .await
+        .unwrap();
+    // The agent stops: its token went with the revocation.
+    let result = tokio::time::timeout(Duration::from_secs(20), agent)
+        .await
+        .expect("the revoked agent kept running")
+        .unwrap();
+    let err = format!("{:#}", result.unwrap_err());
+    assert!(err.contains("revoked"), "{err}");
+    assert!(!data_dir.path().join("node-svid.pem").exists());
+    assert!(data_dir.path().join("node-svid.pem.revoked").exists());
+    wait_connected(&server, "db-1", false).await;
+
+    // Restarted with a new token, it joins again.
+    let token = server.join_token("db-1").await;
+    let agent = tokio::spawn(ekafleet::agent::run_until(
+        agent_config(&server, "db-1", data_dir.path(), token),
+        stop.clone(),
+    ));
+    wait_connected(&server, "db-1", true).await;
+    assert!(data_dir.path().join("node-svid.pem").exists());
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), agent)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

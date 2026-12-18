@@ -173,6 +173,26 @@ impl CheckedCrl {
     }
 }
 
+impl SignedCrl {
+    /// The CRL `crl_der` signed by `issuer_cert_der`, checked against
+    /// `roots` with [`check_crl`] (e.g. one another server sent).
+    pub fn verified(
+        crl_der: Vec<u8>,
+        issuer_cert_der: Vec<u8>,
+        roots: &[CertificateDer<'_>],
+    ) -> Result<Self, CrlError> {
+        let checked = check_crl(&crl_der, &issuer_cert_der, roots)?;
+        Ok(Self {
+            issuer_cert_der,
+            issuer_not_after: checked.issuer_not_after,
+            crl_der,
+            crl_number: checked.crl_number,
+            this_update: checked.this_update,
+            next_update: checked.next_update.unwrap_or(checked.this_update),
+        })
+    }
+}
+
 /// Check that `issuer_cert_der` is a CA certificate signed by one of
 /// `roots` and that it signed `crl_der`.
 pub fn check_crl(

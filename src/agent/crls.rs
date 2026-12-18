@@ -30,6 +30,59 @@ pub enum CrlStoreError {
     },
 }
 
+/// The server revoked this node: it said so on the control stream, a CRL
+/// it sent revokes the node SVID, or it refused a request as made with a
+/// revoked certificate.
+#[derive(Debug, thiserror::Error)]
+#[error("this node's SVID is revoked")]
+pub struct NodeRevoked;
+
+/// Whether `e` is the server revoking this node, as authenticated by the
+/// TLS session it arrived on.
+pub fn is_revocation(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause.is::<NodeRevoked>()
+            || cause.downcast_ref::<tonic::Status>().is_some_and(|status| {
+                status.code() == tonic::Code::PermissionDenied
+                    && status
+                        .metadata()
+                        .contains_key(crate::server::api::REVOKED_METADATA)
+            })
+    })
+}
+
+/// Whether a TLS handshake in `e` failed on the server's
+/// `certificate_revoked` alert. Unauthenticated (a plaintext alert can be
+/// injected early in a handshake), so it only prompts a re-join with a
+/// join token the agent was given; it never discards the node SVID.
+pub fn is_revoked_alert(e: &anyhow::Error) -> bool {
+    const REVOKED: rustls::Error =
+        rustls::Error::AlertReceived(rustls::AlertDescription::CertificateRevoked);
+    fn alert(cause: &(dyn std::error::Error + 'static)) -> bool {
+        if let Some(e) = cause.downcast_ref::<rustls::Error>() {
+            return *e == REVOKED;
+        }
+        // io::Error hides its payload from `source()`; rustls reports an
+        // alert it received earlier as its message only.
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+        {
+            return alert(inner)
+                || (io.kind() == std::io::ErrorKind::InvalidData
+                    && inner.to_string() == REVOKED.to_string());
+        }
+        false
+    }
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(e.as_ref());
+    while let Some(c) = cause {
+        if alert(c) {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
+}
+
 /// The agent's CRLs: a [`CrlSet`] backed by [`CRLS_FILE`].
 #[derive(Clone)]
 pub struct AgentCrls {
@@ -109,6 +162,54 @@ impl AgentCrls {
 mod tests {
     use super::*;
     use crate::ca::crl::{CRL_VALIDITY, RevokedSerial};
+
+    #[test]
+    fn revocation_is_told_apart_from_other_failures() {
+        assert!(is_revocation(
+            &anyhow::Error::from(NodeRevoked).context("session")
+        ));
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert(
+            crate::server::api::REVOKED_METADATA,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
+        let revoked = tonic::Status::with_metadata(
+            tonic::Code::PermissionDenied,
+            "the certificate is revoked",
+            metadata,
+        );
+        assert!(is_revocation(
+            &anyhow::Error::from(revoked).context("stream")
+        ));
+        // Other refusals are not revocations.
+        assert!(!is_revocation(&anyhow::Error::from(
+            tonic::Status::permission_denied("not an agent")
+        )));
+        assert!(!is_revocation(&anyhow::anyhow!("server stream ended")));
+
+        let alert = |description| {
+            anyhow::Error::from(std::io::Error::other(rustls::Error::AlertReceived(
+                description,
+            )))
+            .context("connecting")
+        };
+        assert!(is_revoked_alert(&alert(
+            rustls::AlertDescription::CertificateRevoked
+        )));
+        assert!(!is_revoked_alert(&alert(
+            rustls::AlertDescription::BadCertificate
+        )));
+        // As rustls reports an alert received earlier in the connection.
+        let reported = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "received fatal alert: CertificateRevoked",
+        );
+        assert!(is_revoked_alert(&anyhow::Error::from(reported)));
+        // An alert is never taken for an authenticated revocation.
+        assert!(!is_revocation(&alert(
+            rustls::AlertDescription::CertificateRevoked
+        )));
+    }
 
     #[tokio::test]
     async fn crls_persist_across_restarts() {

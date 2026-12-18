@@ -1514,6 +1514,27 @@ pub async fn cmd_node_uncordon(node: String, server: String) -> anyhow::Result<(
     Ok(())
 }
 
+pub async fn cmd_node_revoke(node: String, reason: String, server: String) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let result = client
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: node.clone(),
+            reason,
+        })
+        .await?
+        .into_inner();
+    if result.already_revoked {
+        println!("Node {node} was already revoked");
+    } else {
+        println!(
+            "Node {node} revoked ({} certificate(s)); it can re-join only with a new join token \
+             (`ekafleet token create --type agent --node {node}`)",
+            result.revoked_certificates
+        );
+    }
+    Ok(())
+}
+
 pub async fn cmd_top_nodes(server: String) -> anyhow::Result<()> {
     let mut client = connect_server(&server).await?;
     let resp = client

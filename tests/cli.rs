@@ -413,6 +413,34 @@ fn drain_fails_without_server() {
     ekafleet().args(["drain", "node-1"]).assert().failure();
 }
 
+// ─── Node revoke ────────────────────────────────────────────────────
+
+#[test]
+fn node_revoke_requires_a_node() {
+    ekafleet()
+        .args(["node", "revoke"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("<NODE>"));
+}
+
+#[test]
+fn node_revoke_help() {
+    ekafleet()
+        .args(["node", "revoke", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("<NODE>").and(predicate::str::contains("--reason")));
+}
+
+#[test]
+fn node_revoke_fails_without_server() {
+    ekafleet()
+        .args(["node", "revoke", "node-1", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure();
+}
+
 // ─── Scale subcommand ───────────────────────────────────────────────
 
 #[test]

@@ -184,6 +184,8 @@ pub enum Permission {
     Transit,
     /// Change the servers of the Raft cluster (Admin only)
     ManageCluster,
+    /// Revoke a node's SVIDs (Admin only)
+    RevokeNodes,
 }
 
 impl Role {

@@ -13,6 +13,8 @@ use tonic::{Request, Response, Status};
 
 use super::audit::{AuditAction, AuditLog, AuditOutcome};
 use crate::attestation::join_token::{self, JoinTokenStore};
+use crate::ca::issuer::{SvidLedger, sign_recorded};
+use crate::ca::root::CaError;
 use crate::ca::{CaSigner, SvidSubject};
 use crate::proto::fleet_bootstrap_server::FleetBootstrap;
 use crate::proto::{NodeAttestationRequest, NodeAttestationResult};
@@ -26,6 +28,8 @@ pub struct FleetBootstrapService {
     domain: String,
     trust_bundle_pem: String,
     audit_log: AuditLog,
+    /// Where issued node SVIDs are recorded (and revoked nodes re-join).
+    ledger: Option<Arc<dyn SvidLedger>>,
 }
 
 impl FleetBootstrapService {
@@ -42,7 +46,16 @@ impl FleetBootstrapService {
             domain: domain.to_string(),
             trust_bundle_pem,
             audit_log,
+            ledger: None,
         }
+    }
+
+    /// Record every node SVID in `ledger` before handing it out. A revoked
+    /// node is issued one only against a join token created after its
+    /// revocation, which lifts it.
+    pub fn with_ledger(mut self, ledger: Arc<dyn SvidLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     async fn audit(&self, node_name: &str, detail: &str, outcome: AuditOutcome) {
@@ -90,16 +103,23 @@ impl FleetBootstrapService {
         .await
         .map_err(|e| e.to_string())?;
 
-        match self
-            .ca
-            .sign_csr(&req.csr, &SvidSubject::Agent(req.node_name.clone()), None)
-            .await
+        let token = String::from_utf8_lossy(&req.attestation_data);
+        match sign_recorded(
+            self.ca.as_ref(),
+            self.ledger.as_deref(),
+            &req.csr,
+            &SvidSubject::Agent(req.node_name.clone()),
+            &req.node_name,
+            Some(join_token::token_hash(token.trim())),
+        )
+        .await
         {
             Ok(issued) => Ok(issued),
+            // Revoked while it joined: the token went with the revocation.
+            Err(e @ CaError::Revoked(_)) => Err(e.to_string()),
             Err(e) => {
                 // Not the node's fault: let it retry with the same token.
                 tracing::error!(node = %req.node_name, error = %e, "Node SVID signing failed");
-                let token = String::from_utf8_lossy(&req.attestation_data);
                 self.join_tokens.release(&token).await;
                 Err("the CA could not sign the node SVID; retry later".into())
             }

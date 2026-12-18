@@ -76,6 +76,8 @@ pub struct RaftService {
     fleet_key: Option<Arc<tokio::sync::RwLock<super::api::FleetKeyState>>>,
     /// Where a staged fleet key is kept.
     data_dir: Option<std::path::PathBuf>,
+    /// The fleet roots CRLs and SVIDs from followers must chain to.
+    roots: Vec<rustls::pki_types::CertificateDer<'static>>,
 }
 
 impl RaftService {
@@ -85,7 +87,14 @@ impl RaftService {
             domain: domain.to_string(),
             fleet_key: None,
             data_dir: None,
+            roots: Vec::new(),
         }
+    }
+
+    /// Accept CRLs and node SVIDs from followers that chain to `roots`.
+    pub fn with_roots(mut self, roots: Vec<rustls::pki_types::CertificateDer<'static>>) -> Self {
+        self.roots = roots;
+        self
     }
 
     /// Serve `fleet_key` to peers whose copy is out of date, and stage the
@@ -190,6 +199,79 @@ impl RaftInternal for RaftService {
             .map_err(|e| Status::internal(format!("cannot stage the fleet key: {e}")))?;
         tracing::info!(%peer, "Staged the fleet key a rotation will switch to");
         Ok(Response::new(crate::proto::StageFleetKeyResponse {}))
+    }
+
+    async fn publish_crls(
+        &self,
+        request: Request<crate::proto::PublishCrlsRequest>,
+    ) -> Result<Response<crate::proto::PublishCrlsResponse>, Status> {
+        let peer = server_peer(&request, &self.domain)?;
+        let crls = request
+            .into_inner()
+            .crls
+            .into_iter()
+            .map(|l| {
+                crate::ca::crl::SignedCrl::verified(l.crl_der, l.issuer_cert_der, &self.roots)
+                    .map_err(|e| Status::invalid_argument(format!("CRL: {e}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let server_id = peer.rsplit('/').next().unwrap_or_default().to_string();
+        self.raft_state
+            .publish_crls(&server_id, crls)
+            .await
+            .map_err(|e| Status::unavailable(format!("cannot record the CRLs: {e}")))?;
+        tracing::debug!(%peer, "Recorded a follower's CRLs");
+        Ok(Response::new(crate::proto::PublishCrlsResponse {}))
+    }
+
+    async fn record_svid(
+        &self,
+        request: Request<crate::proto::RecordSvidRequest>,
+    ) -> Result<Response<crate::proto::RecordSvidResponse>, Status> {
+        let peer = server_peer(&request, &self.domain)?;
+        let req = request.into_inner();
+        crate::ca::validate_identity_name(&req.node)
+            .map_err(|e| Status::invalid_argument(format!("node name: {e}")))?;
+        // Only a node SVID of this fleet, for the node named.
+        let chain = crate::ca::pki::pem_certs(&mut req.certificate.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Status::invalid_argument(format!("certificate: {e}")))?;
+        let leaf = chain
+            .first()
+            .ok_or_else(|| Status::invalid_argument("no certificate"))?;
+        let expected = format!("spiffe://{}/agent/{}", self.domain, req.node);
+        if crate::proxy::mtls::SpiffeAuthorizer::extract_spiffe_id_from_der(leaf).as_deref()
+            != Some(expected.as_str())
+        {
+            return Err(Status::invalid_argument(format!(
+                "the certificate is not {expected}"
+            )));
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(self.roots.iter().cloned());
+        crate::ca::crl::verify_chain(
+            leaf,
+            &chain[1..],
+            &roots,
+            None,
+            rustls::pki_types::UnixTime::now(),
+            crate::ca::crl::Usage::Client,
+            &crate::tls::provider(),
+        )
+        .map_err(|e| Status::invalid_argument(format!("certificate: {e}")))?;
+        let record = crate::raft::revocation::SvidRecord::of_cert(
+            leaf,
+            format!("agent/{}", req.node),
+            Some(req.node.clone()),
+        )
+        .ok_or_else(|| Status::invalid_argument("the certificate does not parse"))?;
+        let valid = self
+            .raft_state
+            .record_svid(record, None)
+            .await
+            .map_err(|e| Status::unavailable(format!("cannot record the SVID: {e}")))?;
+        tracing::info!(%peer, node = %req.node, valid, "Recorded a follower's embedded agent SVID");
+        Ok(Response::new(crate::proto::RecordSvidResponse { valid }))
     }
 }
 
@@ -301,6 +383,52 @@ impl GrpcNetwork {
         .await
         .map_err(|_| anyhow::anyhow!("{addr} did not answer"))??;
         Ok(())
+    }
+
+    /// Have the leader at `addr` record `crls`, signed by this server.
+    pub async fn publish_crls(
+        &self,
+        addr: &str,
+        crls: &[crate::ca::crl::SignedCrl],
+    ) -> anyhow::Result<()> {
+        let channel = self.channel(addr).map_err(anyhow::Error::msg)?;
+        let request = crate::proto::PublishCrlsRequest {
+            crls: crls
+                .iter()
+                .map(|c| crate::proto::RevocationList {
+                    crl_der: c.crl_der.clone(),
+                    issuer_cert_der: c.issuer_cert_der.clone(),
+                })
+                .collect(),
+        };
+        tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            RaftInternalClient::new(channel).publish_crls(request),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{addr} did not answer"))??;
+        Ok(())
+    }
+
+    /// Have the leader at `addr` record the node SVID `certificate` (PEM)
+    /// issued to `node`. Returns whether it is valid.
+    pub async fn record_svid(
+        &self,
+        addr: &str,
+        certificate: &[u8],
+        node: &str,
+    ) -> anyhow::Result<bool> {
+        let channel = self.channel(addr).map_err(anyhow::Error::msg)?;
+        let response = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            RaftInternalClient::new(channel).record_svid(crate::proto::RecordSvidRequest {
+                certificate: certificate.to_vec(),
+                node: node.to_string(),
+            }),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("{addr} did not answer"))??;
+        Ok(response.into_inner().valid)
     }
 
     /// The fleet key with check value `check`, from the server at `addr`.
@@ -480,7 +608,8 @@ mod tests {
         let data_dir = tempfile::tempdir().unwrap();
         let service = RaftInternalServer::new(
             RaftService::new(state.clone(), DOMAIN)
-                .with_fleet_key(fleet_key.clone(), data_dir.path()),
+                .with_fleet_key(fleet_key.clone(), data_dir.path())
+                .with_roots(crate::ca::crl::root_ders(&tls.ca_cert_pem)),
         );
         let stop = shutdown.clone();
         tokio::spawn(async move {
@@ -749,6 +878,95 @@ mod tests {
             .unwrap();
         let status = vote(&server, tls, Some("admin-token")).await;
         assert_eq!(status.code(), tonic::Code::PermissionDenied, "{status}");
+    }
+
+    #[tokio::test]
+    async fn followers_record_crls_and_agent_svids_with_the_leader() {
+        use crate::ca::crl::{CRL_VALIDITY, RevokedSerial};
+        let ca_dir = tempfile::tempdir().unwrap();
+        let ca = signer(ca_dir.path()).await;
+        let leader = serve(&ca, "s1").await;
+        let follower = serve(&ca, "s2").await;
+        let network = GrpcNetwork::new(
+            follower.identity.clone(),
+            &follower.ca_pem,
+            DOMAIN,
+            CrlSet::new(),
+        )
+        .unwrap();
+        let addr = leader.addr.to_string();
+
+        let revoked = [RevokedSerial {
+            serial: "0a".into(),
+            revoked_at: 1,
+        }];
+        let crls = ca.sign_crls(&revoked, CRL_VALIDITY).await.unwrap();
+        network.publish_crls(&addr, &crls).await.unwrap();
+        let recorded = leader.state.revocations();
+        assert_eq!(recorded.crls.len(), 1);
+        assert_eq!(
+            recorded.crls.values().next().unwrap().crl_der,
+            crls[0].crl_der
+        );
+        // CRLs of another CA are refused.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = signer(other_dir.path()).await;
+        let foreign = other.sign_crls(&revoked, CRL_VALIDITY).await.unwrap();
+        let err = network.publish_crls(&addr, &foreign).await.unwrap_err();
+        assert!(format!("{err:#}").contains("CRL"), "{err:#}");
+
+        let agent_svid = |ca: Arc<dyn CaSigner>, subject: crate::ca::SvidSubject| async move {
+            let csr = crate::ca::csr::generate_node_csr(None, "n1").unwrap();
+            let (cert, chain, _) = ca.sign_csr(&csr.csr_der, &subject, None).await.unwrap();
+            format!(
+                "{}\n{}",
+                String::from_utf8(cert).unwrap().trim_end(),
+                String::from_utf8(chain).unwrap()
+            )
+        };
+        let n1 = agent_svid(ca.clone(), crate::ca::SvidSubject::Agent("n1".into())).await;
+        assert!(
+            network
+                .record_svid(&addr, n1.as_bytes(), "n1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(leader.state.issued_svids_of("n1").await.len(), 1);
+        // Only a node SVID of this fleet, for the node named.
+        assert!(
+            network
+                .record_svid(&addr, n1.as_bytes(), "n2")
+                .await
+                .is_err()
+        );
+        let web = agent_svid(ca.clone(), crate::ca::SvidSubject::Service("web".into())).await;
+        assert!(
+            network
+                .record_svid(&addr, web.as_bytes(), "web")
+                .await
+                .is_err()
+        );
+        let forged = agent_svid(other, crate::ca::SvidSubject::Agent("n1".into())).await;
+        assert!(
+            network
+                .record_svid(&addr, forged.as_bytes(), "n1")
+                .await
+                .is_err()
+        );
+        assert_eq!(leader.state.issued_svids_of("n1").await.len(), 1);
+        // Once the node is revoked, what a follower issues it is born revoked.
+        leader
+            .state
+            .revoke_node("n1", "test", "admin")
+            .await
+            .unwrap();
+        let late = agent_svid(ca.clone(), crate::ca::SvidSubject::Agent("n1".into())).await;
+        assert!(
+            !network
+                .record_svid(&addr, late.as_bytes(), "n1")
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

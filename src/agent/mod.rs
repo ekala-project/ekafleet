@@ -94,7 +94,12 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         }
         tracing::warn!(%certified, "Persisted node SVID is for another name; re-joining");
     }
-    if loaded && identity.certifies_node(&node_id) && identity.has_valid_svid() {
+    // A node SVID a CRL we hold revokes is as good as none.
+    let revoked = loaded && identity.revoked_by(crls.set());
+    if revoked {
+        tracing::warn!("The persisted node SVID is revoked");
+    }
+    if loaded && identity.certifies_node(&node_id) && identity.has_valid_svid() && !revoked {
         if config.join_token.is_some() {
             tracing::info!("Node SVID present; the join token is not needed and was not used");
         }
@@ -122,6 +127,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
                 "No valid node SVID; authenticating with a bearer token \
                  (accepted only by `ekafleet dev`)"
             ),
+            (None, _) if revoked => anyhow::bail!("node SVID is revoked; {join_hint}"),
             (None, _) if loaded => anyhow::bail!(
                 "node SVID expired at {} (Unix time); {join_hint}",
                 identity.expires_at
@@ -291,6 +297,50 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         let previous = std::mem::replace(&mut target, next);
         index = next_index;
         match result {
+            // The server revoked this node: its SVID is no use any more.
+            Err(e) if crls::is_revocation(&e) => {
+                tracing::error!(server = %previous, error = %e, "This node was revoked");
+                if let Err(io) = agent.node_identity.write().await.discard_revoked().await {
+                    tracing::error!(error = %io, "Cannot set the revoked node SVID aside");
+                }
+                match agent.rejoin(&config, &servers).await {
+                    Ok(true) => {
+                        attempt = 0;
+                        continue;
+                    }
+                    Ok(false) => {
+                        return Err(e.context(format!(
+                            "this node was revoked; create a join token with \
+                             `ekafleet token create --type agent --node {}` \
+                             and start the agent with --join-token-file",
+                            agent.node_id
+                        )));
+                    }
+                    Err(join) => {
+                        return Err(join.context("this node was revoked and could not re-join"));
+                    }
+                }
+            }
+            // The server's TLS refused this node's certificate as revoked.
+            // Unauthenticated: re-join if given a join token, else retry.
+            Err(e) if crls::is_revoked_alert(&e) => match agent.rejoin(&config, &servers).await {
+                Ok(true) => {
+                    attempt = 0;
+                    continue;
+                }
+                Ok(false) => tracing::error!(
+                    server = %previous,
+                    retry_in = ?delay,
+                    "The server refused this node's certificate as revoked; restart the \
+                     agent with a new join token (--join-token-file) to re-join"
+                ),
+                Err(join) => tracing::error!(
+                    server = %previous,
+                    error = %join,
+                    retry_in = ?delay,
+                    "The server refused this node's certificate as revoked, and re-joining failed"
+                ),
+            },
             Err(e) if redirected => {
                 tracing::info!(server = %previous, leader = %target, error = %e, "Following the leader");
             }
@@ -340,6 +390,30 @@ fn reconnect_delay(attempt: u32) -> Duration {
         Err(_) => Duration::ZERO,
     };
     full - jitter
+}
+
+impl Components {
+    /// Join again with the configured join token, replacing the node SVID.
+    /// `Ok(false)` when the agent was given no join token (or CA).
+    async fn rejoin(&self, config: &AgentConfig, servers: &[String]) -> anyhow::Result<bool> {
+        let (Some(join_token), Some(ca_pem)) = (&config.join_token, &config.ca_cert_pem) else {
+            return Ok(false);
+        };
+        let host_key = bootstrap::load_host_key(&config.host_key_file);
+        let mut identity = self.node_identity.write().await;
+        bootstrap::join_any(
+            servers,
+            ca_pem,
+            self.crls.set(),
+            &self.node_id,
+            join_token,
+            host_key.as_ref(),
+            &mut identity,
+        )
+        .await?;
+        tracing::info!(node_id = %self.node_id, "Re-joined the fleet with the join token");
+        Ok(true)
+    }
 }
 
 /// Agent state that outlives any one control stream.
@@ -685,6 +759,11 @@ impl Components {
                 result = inbound.message() => {
                     match result? {
                         Some(msg) => {
+                            let told_revoked = matches!(
+                                &msg.payload,
+                                Some(crate::proto::server_message::Payload::CrlUpdate(u)) if u.revoked
+                            );
+                            let generation = crls.set().generation();
                             if let Some(crate::proto::server_message::Payload::DesiredState(ds)) =
                                 msg.payload
                             {
@@ -711,6 +790,12 @@ impl Components {
                                     node_id,
                                 )
                                 .await;
+                            }
+                            if told_revoked
+                                || (crls.set().generation() != generation
+                                    && node_identity.read().await.revoked_by(crls.set()))
+                            {
+                                return Err(crls::NodeRevoked.into());
                             }
                         }
                         None => {
