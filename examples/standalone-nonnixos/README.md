@@ -73,6 +73,17 @@ the node keeps its SVID in `/var/lib/ekafleet-agent` and reconnects with it.
 The `standalone-host` NixOS VM test (`nix/tests/standalone-host.nix`) follows
 these steps on a host without the ekafleet module or `nix-env`.
 
+## Upgrading ekafleet
+
+The unit runs ekafleet from `/nix/var/nix/profiles/ekafleet`, the profile
+`ekafleet upgrade` switches, so these hosts upgrade with the rest of the
+fleet. The upgrade adds a generation holding the new ekafleet package itself
+(not a `nix profile` environment) and rolls back to the previous generation
+if the host does not reconnect on the new build. To pick a build by hand
+afterwards, point the profile at it with
+`nix build --profile /nix/var/nix/profiles/ekafleet <installable>` and
+restart the unit.
+
 ## Flakes-only hosts
 
 On installs that ship only the modern `nix` CLI (no `nix-env` on `PATH`), the

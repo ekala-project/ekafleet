@@ -7,6 +7,19 @@
 
 let
   cfg = config.services.ekafleet;
+
+  # `ekafleet upgrade` points this profile at a newer ekafleet. Every unit
+  # runs ekafleet from it once it exists, and from the configured package
+  # until then.
+  upgradeProfile = "/nix/var/nix/profiles/ekafleet";
+  launcher =
+    package:
+    pkgs.writeShellScript "ekafleet-launcher" ''
+      if [ -x ${upgradeProfile}/bin/ekafleet ]; then
+        exec ${upgradeProfile}/bin/ekafleet "$@"
+      fi
+      exec ${package}/bin/ekafleet "$@"
+    '';
 in
 {
   imports = [
@@ -493,7 +506,7 @@ in
         ];
         importKeys =
           scope: dir:
-          "${cfg.server.package}/bin/ekafleet keys import --bundle %d/key-bundle --passphrase-file %d/key-bundle-passphrase --data-dir ${dir} --scope ${scope} --domain ${cfg.server.domain}";
+          "${launcher cfg.server.package} keys import --bundle %d/key-bundle --passphrase-file %d/key-bundle-passphrase --data-dir ${dir} --scope ${scope} --domain ${cfg.server.domain}";
       in
       {
         assertions = [
@@ -539,7 +552,7 @@ in
             Restart = "on-failure";
             RestartSec = 5;
 
-            ExecStart = "${cfg.server.package}/bin/ekafleet ca-signer --data-dir /var/lib/ekafleet-ca --domain ${cfg.server.domain} --socket ${cfg.server.caSocketPath}";
+            ExecStart = "${launcher cfg.server.package} ca-signer --data-dir /var/lib/ekafleet-ca --domain ${cfg.server.domain} --socket ${cfg.server.caSocketPath}";
             # Only report started once the socket accepts connections, so the
             # server (ordered after this unit) never races its creation.
             ExecStartPost = "${pkgs.bash}/bin/bash -c 'for _ in $(seq 300); do [ -S ${cfg.server.caSocketPath} ] && exit 0; sleep 0.1; done; exit 1'";
@@ -609,7 +622,7 @@ in
               Restart = "on-failure";
               RestartSec = 5;
 
-              ExecStart = "${cfg.server.package}/bin/ekafleet server --data-dir ${cfg.server.dataDir} --listen ${cfg.server.grpcListen} --http-listen ${cfg.server.httpListen} --domain ${cfg.server.domain} --ca-socket ${cfg.server.caSocketPath} --node-id ${toString cfg.server.nodeId} ${peersArg} ${
+              ExecStart = "${launcher cfg.server.package} server --data-dir ${cfg.server.dataDir} --listen ${cfg.server.grpcListen} --http-listen ${cfg.server.httpListen} --domain ${cfg.server.domain} --ca-socket ${cfg.server.caSocketPath} --node-id ${toString cfg.server.nodeId} ${peersArg} ${
                 lib.optionalString (cfg.server.raftAddr != null) "--raft-addr ${cfg.server.raftAddr}"
               } ${federationArg}";
 
@@ -760,7 +773,7 @@ in
             Restart = "on-failure";
             RestartSec = 5;
 
-            ExecStart = "${cfg.agent.package}/bin/ekafleet agent --join ${cfg.agent.serverAddr} --node-name ${lib.escapeShellArg cfg.agent.nodeName} --data-dir ${cfg.agent.dataDir} --host-key-file ${lib.escapeShellArg cfg.agent.hostKeyFile} ${joinTokenArg} ${caCertArg} ${meshArgs} ${dnsArgs}";
+            ExecStart = "${launcher cfg.agent.package} agent --join ${cfg.agent.serverAddr} --node-name ${lib.escapeShellArg cfg.agent.nodeName} --data-dir ${cfg.agent.dataDir} --host-key-file ${lib.escapeShellArg cfg.agent.hostKeyFile} ${joinTokenArg} ${caCertArg} ${meshArgs} ${dnsArgs}";
 
             # The agent requires root for systemd unit management,
             # WireGuard, nftables, and systemd-nspawn containers. It also
@@ -784,6 +797,8 @@ in
           RUST_LOG = "info";
           XDG_CACHE_HOME = "/var/cache/ekafleet-agent";
           EKAFLEET_KEEP_GENERATIONS = toString cfg.agent.keepGenerations;
+          # Restarted by `ekafleet upgrade` once the profile is switched.
+          EKAFLEET_UPGRADE_UNITS = lib.mkDefault "ekafleet-agent.service,ekafleet-proxy.service";
         }
         // lib.optionalAttrs (cfg.agent.keepGenerationsDays != null) {
           EKAFLEET_KEEP_GENERATIONS_DAYS = toString cfg.agent.keepGenerationsDays;
@@ -801,7 +816,7 @@ in
           Restart = "on-failure";
           RestartSec = 5;
 
-          ExecStart = "${cfg.agent.package}/bin/ekafleet proxy --listen ${cfg.agent.proxyListen} --trust-domain ${cfg.agent.domain} --data-dir ${cfg.agent.dataDir}${
+          ExecStart = "${launcher cfg.agent.package} proxy --listen ${cfg.agent.proxyListen} --trust-domain ${cfg.agent.domain} --data-dir ${cfg.agent.dataDir}${
             lib.optionalString (cfg.agent.proxyTlsListen != null) " --tls-listen ${cfg.agent.proxyTlsListen}"
           }";
 
@@ -854,7 +869,7 @@ in
           fi
           # The server may still be starting.
           for _ in $(seq 60); do
-            if ${cfg.agent.package}/bin/ekafleet token create --type agent \
+            if ${launcher cfg.agent.package} token create --type agent \
                 --node ${lib.escapeShellArg cfg.agent.nodeName} --ttl 10m "$@" >"$token_file.tmp"; then
               mv "$token_file.tmp" "$token_file"
               exit 0
@@ -879,6 +894,18 @@ in
           serviceConfig = {
             LoadCredential = [ "admin-token:${cfg.server.tokenFile}" ];
             ExecStartPre = lib.mkIf (cfg.agent.joinTokenFile == joinTokenFile) provisionJoinToken;
+          };
+          # `ekafleet upgrade` reaches this host's server through the agent:
+          # it restarts the server units too, and reports which Raft member
+          # runs here.
+          environment = {
+            EKAFLEET_LOCAL_SERVER_ID = toString cfg.server.nodeId;
+            EKAFLEET_UPGRADE_UNITS = lib.concatStringsSep "," [
+              "ekafleet-ca-signer.service"
+              "ekafleet-server.service"
+              "ekafleet-agent.service"
+              "ekafleet-proxy.service"
+            ];
           };
         };
       }
