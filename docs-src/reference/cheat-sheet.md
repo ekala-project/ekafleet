@@ -60,6 +60,7 @@ ekafleet node list                              # List all nodes
 ekafleet node status node-1                     # Detailed node info
 ekafleet node cordon node-1                     # Mark unschedulable
 ekafleet node uncordon node-1                   # Mark schedulable
+ekafleet node revoke node-1 --reason "stolen"   # Revoke its SVIDs (re-join needs a new join token)
 ekafleet drain node-1                           # Drain services off node
 ekafleet drain node-1 --deadline 300            # Drain with 5 min deadline
 ekafleet ssh node-1                             # SSH into node
@@ -112,8 +113,11 @@ ekafleet system rebuild --all                   # Rebuild all machines
 ```bash
 ekafleet acl token create --role admin --description "ops"  # Create token
 ekafleet acl token create --role viewer --description "ci"  # Read-only token
-ekafleet acl token list                         # List tokens (descriptions, not values)
+ekafleet acl token list                         # List tokens: ID, role, namespace, expiry (never values)
 ekafleet acl token revoke $TOKEN                # Revoke a token
+ekafleet acl token revoke --id token:<id>       # Revoke by ID (from the list)
+ekafleet login                                  # Sign in with the fleet's identity provider (device code)
+ekafleet login --browser                        # Sign in in a browser (code flow with PKCE)
 ```
 
 ## Secrets & Transit

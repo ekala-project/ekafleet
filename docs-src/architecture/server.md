@@ -9,6 +9,7 @@ Start with `ekafleet server`. The server runs the control plane and can optional
 - **RBAC** — Role-based access control with admin, operator, and viewer roles
 - **Certificate Authority** — Issues SPIFFE X.509-SVIDs, signs CSRs (private keys stay with workloads). In production, the CA key is held in a separate `ca-signer` process with `PrivateNetwork=true` and no capabilities
 - **Node attestation** — Validates join tokens, issues node SVIDs for mTLS bootstrap
+- **Revocation** — Records every SVID it issues in Raft, revokes a node's SVIDs on `ekafleet node revoke`, and signs and distributes CRLs ([Revoking a Node](../operations/spiffe.md#revoking-a-node))
 - **Secret management** — Stores and distributes encrypted secrets; distributes fleet encryption key
 - **DNS authority** — Authoritative DNS for the fleet domain
 - **Metrics aggregation** — Collects fleet-wide metrics for scaling decisions
@@ -141,9 +142,12 @@ Every gRPC handler enforces RBAC via `require_permission()`:
 | Drain | Admin, Operator | drain |
 | AgentConnect | Admin, Operator | stream_control |
 | ManageTokens | Admin only | create/revoke/list_acl_tokens, create_join_token, rotate_fleet_key |
+| RevokeNodes | Admin only | revoke_node |
 
 Client-supplied `x-ekafleet-mtls` and `x-ekafleet-attest` metadata headers are stripped at the interceptor boundary to prevent spoofing.
 
 ## ACL Token Management
 
 The server maintains an RBAC token store with three roles: **admin**, **operator**, and **viewer**. Tokens can be created, listed, and revoked via both the gRPC API and the `ekafleet acl token` CLI commands. Token management requires the **ManageTokens** permission (Admin only). The token store is shared between the gRPC and REST API layers. Tokens are persisted to `tokens.json` keyed by SHA-256 digest (the raw token value is never stored at rest).
+
+Each token has an ID (`token:` and the first 12 hex digits of its digest) that the audit log and `acl token list` show and `acl token revoke --id` accepts. Tokens may expire; the leader drops expired ones every ten minutes. With single sign-on configured, `ekafleet login` trades an OpenID Connect ID token for a short-lived token whose role and namespace come from the configured claim mappings, and which records the provider's issuer and subject (see [Single sign-on](../reference/cli.md#single-sign-on-oidc)).

@@ -4,7 +4,7 @@ A single Rust binary that replaces the HashiCorp stack (Nomad + Consul + Vault) 
 
 ## Two Modes
 
-- **`ekafleet server`** — control plane: priority-based scheduling, RBAC, CA, secrets, DNS authority, deployment orchestration with disruption budgets, event tracking, REST API, encrypted persistent state with restore-on-boot, node attestation, namespace IP allocation
+- **`ekafleet server`** — control plane: priority-based scheduling, RBAC with OIDC single sign-on, CA with SVID revocation (CRLs), secrets, DNS authority, deployment orchestration with disruption budgets, event tracking, REST API, encrypted persistent state with restore-on-boot, node attestation, namespace IP allocation
 - **`ekafleet agent`** — data plane: service supervision with lifecycle hooks, liveness/readiness/startup probes, config templating, DNS resolver, secret injection, mesh networking, SPIFFE Workload API, L7/L4 proxy with circuit breaking, persistent volumes, per-namespace network isolation with VXLAN overlay
 
 Server mode embeds all agent capabilities and can run workloads directly.

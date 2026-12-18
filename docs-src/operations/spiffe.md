@@ -297,6 +297,54 @@ A background task on each agent checks every 60 seconds for SVIDs within 5 minut
 
 Services experience zero downtime during renewal -- the new certificate is written atomically and the old one remains valid until expiry. Connected Workload API clients receive the new SVID via their streaming connection.
 
+## Revoking a Node
+
+SVIDs are short-lived, but a stolen node key should stop working at once,
+not when its certificates expire. Every X.509-SVID the servers issue is
+recorded in Raft by serial before it is handed out, so a node can be
+revoked:
+
+```bash
+ekafleet node revoke web-3 --reason "disk stolen"
+```
+
+This needs the `admin` role and is audited (`node_revoke`). It revokes
+every unexpired SVID issued to the node, and to workloads through it,
+drops the node's join tokens, and blocks the node: any SVID issued to it
+afterwards is born revoked and withheld. Removing a machine from the fleet
+configuration revokes it too (unless the new configuration declares no
+machines, or a cloud pool manages the node), and so does destroying a
+cloud instance the actuator tracks.
+
+Revocation takes effect everywhere a fleet SVID is checked:
+
+- **Servers** refuse the node's certificates on the gRPC listener and
+  between Raft peers. The leader tells the node it was revoked, ends its
+  control stream, and drops its WireGuard advert from every peer's set.
+- **CRLs**: every server signs a CRL with each of its intermediates (and
+  with the one the last rotation replaced, until it expires) whenever the
+  revoked serials change, and at least hourly. The leader pushes them to
+  every agent, which keeps them in `crls.json` in its data directory.
+- **Agents** enforce the CRLs on their connection to the server, on both
+  ends of volume transfers, on the certificates that sign WireGuard peer
+  adverts, and on the client certificates the ingress proxy verifies
+  (`allowedCallers`). New CRLs apply to the next handshake, and WireGuard
+  peers whose advert signer is now revoked are removed; the ingress proxy
+  picks them up with its next read of the routes file.
+
+A revoked agent sets its node SVID aside (as `node-svid.pem.revoked` in
+its data directory) and tries to re-join with its join token. The old token
+is refused, so the agent exits, logging the command to run. To let the
+machine back in, create a new join token, give it to the agent, and
+restart it:
+
+```bash
+ekafleet token create --type agent --node web-3   # then install it as the agent's joinTokenFile
+```
+
+Only a join token created after the revocation lifts the block.
+Federation peers' certificates are not covered by this fleet's CRLs.
+
 ## Configurable Trust Domain
 
 The trust domain is configurable via the `--domain` flag on the server (default: `fleet.internal`). The domain flows to all components:

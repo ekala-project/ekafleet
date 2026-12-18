@@ -38,6 +38,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
+| P2.11 Single sign-on | Done | `ekafleet login` trades OIDC ID tokens for short-lived, role- and namespace-mapped ACL tokens |
 | P3 polish | Done | See list |
 
 ---
@@ -367,8 +368,32 @@ fewer than 7 days of validity left, at boot and by an hourly check on a running
 server (`spawn_intermediate_renewal`, `src/ca/persist.rs`). Its key is sealed at rest
 (`src/server/mod.rs:77-133`). Tests are in `src/ca/root_tests.rs`.
 
+Revocation is done: every X.509-SVID is recorded in Raft (`src/raft/revocation.rs`)
+before it is handed out, and `ekafleet node revoke` (or removing a machine from
+the configuration, or destroying its cloud instance) revokes a node's SVIDs.
+Each server signs CRLs with its intermediates (`src/ca/crl.rs`,
+`src/server/revocation.rs`); servers and agents enforce them in every verifier of
+fleet SVIDs, and the leader pushes them to agents (`src/agent/crls.rs`). Tests:
+`src/ca/crl_tests.rs`, `src/raft/revocation_tests.rs`, the `node-revoke` VM test.
+
 Follow-ups:
-- There is no revocation (CRL/OCSP).
+- No OCSP; CRLs reach agents over the control stream.
+- Federation peers' certificates are not checked against this fleet's CRLs.
+
+### ~~P2.11 No single sign-on~~ (Done)
+
+With `--oidc-issuer` (module: `services.ekafleet.server.oidc`), `ekafleet login`
+signs in at the identity provider (device code, or browser with PKCE) and trades
+the ID token for an ACL token (`src/oidc/`, `src/server/oidc.rs`). The server
+verifies the signature against the provider's JWKS, the issuer, audience and
+expiry (and the nonce it issued, in the browser flow), accepts each ID token once,
+and maps claims to a role and namespace; every login is audited. ACL tokens now have IDs, expiry and subjects in `acl token
+list`, can be revoked by ID, and the leader prunes expired ones. Tests: unit tests
+in `src/oidc/`, `tests/workflow_oidc.rs` (against a mock provider), `tests/cli.rs`.
+
+Follow-ups:
+- Public clients only (no client secret); no dashboard sign-in.
+- Namespace-bound tokens, OIDC or not, cannot use the REST API or dashboard.
 
 ---
 
