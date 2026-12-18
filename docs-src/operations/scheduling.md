@@ -125,7 +125,22 @@ resources = {
 };
 ```
 
-The scheduler filters machines that lack sufficient extended resources and deducts allocated amounts during placement.
+The scheduler filters machines that lack sufficient extended resources and deducts allocated amounts during placement. A replica that asks for extended resources is placed at most once per node.
+
+A machine can declare device nodes instead of a bare count. The instance
+count is then its capacity, and each replica gets instances of its own:
+
+```nix
+machines.gpu-1.devices.gpu = {
+  instances = [ "/dev/nvidia0" "/dev/nvidia1" "/dev/nvidia2" "/dev/nvidia3" ];
+  shared = [ "/dev/nvidiactl" ];
+};
+```
+
+The assignment is stable across reconciliations and recorded in Raft. A
+service that cannot get all the instances it asks for on a node does not
+run there. The agent confines each unit to the instances it holds. See
+[Sidecars & Devices](./sidecars-and-devices.md#device-instances).
 
 ## Phase 2: Score
 

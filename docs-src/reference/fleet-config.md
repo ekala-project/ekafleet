@@ -193,11 +193,15 @@ resources = {
     limit   = 10000;   # MB limit (optional)
   };
   extended = {
-    gpu = 1;       # Extended/device resources
-    fpga = 2;
+    gpu = 1;       # Extended/device resources: instances of a machine's
+    fpga = 2;      # `devices.<class>`, or `extendedResources` counts
   };
 };
 ```
+
+A replica asking for extended resources runs at most once per node. For a
+device class, it gets that many instances of its own on its node; see
+[Sidecars & Devices](../operations/sidecars-and-devices.md#device-instances).
 
 ## SchedulingConfig
 
@@ -502,19 +506,27 @@ The agent's `VolumeManager` provisions directories at `/var/lib/ekafleet/volumes
 
 ## SidecarConfig
 
-Sidecar processes that run alongside the main service.
+Helper processes that run next to a native service on every node it
+runs on.
 
 ```nix
 sidecars = [
   {
-    name = "log-shipper";
-    command = "${pkgs.fluent-bit}/bin/fluent-bit";
-    environment = {
+    name = "log-shipper";                        # DNS label, unique in the service
+    command = "${pkgs.fluent-bit}/bin/fluent-bit"; # One line (required)
+    environment = {                              # On top of the service's
       OUTPUT = "stdout";
     };
   }
 ];
 ```
+
+Each sidecar runs as `ekafleet-<service>@<sidecar>.service`. It starts
+after the service, restarts and stops with it, and restarts on its own
+when it exits. It shares the service's network, volumes, secrets,
+templates, devices, identity and resource limits. Containers cannot have
+sidecars. Service names cannot contain `@`. See
+[Sidecars & Devices](../operations/sidecars-and-devices.md#sidecars).
 
 ## Namespaces
 
@@ -564,8 +576,21 @@ machines.<name> = {
     gpu = 4;        # Extended resources available on this machine
     fpga = 2;
   };
+  devices.gpu = {               # Device instances, by class (optional)
+    instances = [ "/dev/nvidia0" "/dev/nvidia1" "/dev/nvidia2" "/dev/nvidia3" ];
+    shared = [ "/dev/nvidiactl" ];  # Given to every holder (default: [])
+  };
 };
 ```
+
+`devices.<class>.instances` are device nodes that a single service holds
+at a time. Their count is the machine's capacity of that extended
+resource. If `extendedResources` also names the class, the counts must
+agree. Class names are DNS labels. Paths are under `/dev/`, and each
+appears once per machine. On a machine that declares devices, every
+service unit has a closed device policy: it can open only the instances
+and shared nodes it holds. See
+[Sidecars & Devices](../operations/sidecars-and-devices.md#device-instances).
 
 ## NodePoolConfig
 

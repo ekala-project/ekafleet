@@ -7,6 +7,7 @@ Start with `ekafleet agent --join <server>:7400 --node-name <NAME> --join-token-
 - **Node identity** — Bootstraps via SPIFFE node attestation; maintains a node SVID for mTLS
 - **System activation** — Activates EkaOS/NixOS system closures (full OS deployment)
 - **Service supervision** — Generates and manages systemd unit files with lifecycle hooks (pre-stop, post-start, configurable stop signal, grace period), `SPIFFE_ENDPOINT_SOCKET`, and `EKAFLEET_SERVICE` env vars
+- **Sidecars and devices** — Runs each sidecar as `ekafleet-<service>@<sidecar>.service`, bound to its service and sharing its slice, and confines units on device machines to the device instances the server assigned them (`DevicePolicy=closed` + `DeviceAllow=`)
 - **Health checking** — Separate liveness (restart?), readiness (route traffic?), and startup (initializing?) probes; reports to server
 - **SPIFFE identity** — Generates ECDSA P-256 keypairs, sends PKCS#10 CSRs, installs X.509-SVIDs (private keys never leave the agent)
 - **SPIFFE Workload API** — Serves SVIDs and trust bundles over Unix socket at `/run/ekafleet/workload-api.sock`

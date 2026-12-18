@@ -38,6 +38,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
+| P2.11 Sidecars + device instances | Done | Sidecar units bound to their service in a shared slice; exclusive, Raft-assigned device instances under a closed device policy |
 | P3 polish | Done | See list |
 
 ---
@@ -369,6 +370,30 @@ server (`spawn_intermediate_renewal`, `src/ca/persist.rs`). Its key is sealed at
 
 Follow-ups:
 - There is no revocation (CRL/OCSP).
+
+### ~~P2.11 Sidecars were parsed but never run; devices were only counted~~ (Done)
+
+`services.<n>.sidecars` reach the agent in `ServiceSpec.sidecars` and run
+as `ekafleet-<n>@<sidecar>.service` units bound to the main unit. They
+share the service's slice and limits, network namespace, mounts, devices
+and identity (`sidecar_unit_content` in `src/agent/supervisor.rs`; the
+attestor's `service_of_unit` in `src/spiffe/workload_attestor.rs`).
+Machines declare device instances (`machines.<m>.devices.<class>`), and
+`src/server/devices.rs` assigns them per node and records them in Raft
+(`Command::AssignDevices`). Units on device machines get
+`DevicePolicy=closed` plus `DeviceAllow=` for what they hold.
+
+Tests: unit tests in `supervisor.rs`, `workload_attestor.rs`,
+`raft/state.rs`, `server/devices.rs`, `reconciler.rs` and `config/mod.rs`;
+`tests/workflow_apply.rs`
+(`sidecars_and_device_instances_reach_the_assigned_agent`); and the
+`sidecars-devices` VM test.
+
+Follow-ups:
+- Containers cannot have sidecars.
+- Services on a device machine cannot open devices outside the device
+  classes (for example `/dev/fuse`).
+- Autoscaled pool machines declare no devices.
 
 ---
 
