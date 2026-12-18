@@ -47,7 +47,7 @@ The scheduler (`src/server/scheduler.rs:schedule()`) runs a three-phase algorith
 
 1. **Sort services by job type priority**: System (0) > Service (1) > Stateful (2) > Batch (3)
 2. **For each service**, per-replica:
-   - **Phase 1 — Filter**: Eliminate machines that fail hard constraints or lack resources
+   - **Phase 1 — Filter**: Eliminate machines that fail hard constraints or lack resources, including storage: `zfs` volumes need a node with a zfs parent dataset that holds their quotas, NFS volumes a node that can mount NFS (`src/server/scheduler/storage.rs`)
    - **Phase 2 — Score**: Rank remaining candidates by weighted scoring function
    - **Phase 3 — Select**: Pick highest-scoring candidate, allocate resources, continue to next replica
 3. **System jobs** skip the per-replica loop and instead place on every matching machine
@@ -103,7 +103,7 @@ pub enum JobType {
 }
 ```
 
-All non-system types use the filter-score-select algorithm. `Stateful` adds a data-locality bonus (+200) during scoring to strongly prefer the node where the instance was previously placed, keeping volume data co-located. If the previous node is unavailable, the service is placed elsewhere and volumes are migrated automatically via rsync.
+All non-system types use the filter-score-select algorithm. `Stateful` adds a data-locality bonus (+200) during scoring to strongly prefer the node where the instance was previously placed, keeping volume data co-located. If the previous node is unavailable, the service is placed elsewhere and its `local` and `zfs` volumes are migrated automatically over the mesh; NFS volumes are mounted from the export on the new node.
 
 ### What Nomad Does
 
@@ -139,7 +139,7 @@ All non-system types use the filter-score-select algorithm. `Stateful` adds a da
 **Stateful type**: ~~Implement sticky placement~~ ✓ Implemented:
 - On reschedule, prefers the machine a service instance was previously placed on (+200 scoring bonus)
 - Uses `PlacementRecord` from Raft state for previous machine lookup
-- Automatic volume migration via rsync when service moves to a different node
+- Automatic volume migration (tar or `zfs send` stream over the mesh) when service moves to a different node
 - Configurable via `migrate.migrateOnReschedule` (default: true)
 
 **System type**: Add auto-evaluation:
@@ -1038,7 +1038,7 @@ pub struct MigrateConfig {
 }
 ```
 
-When `migrate_on_reschedule` is true (default), volume data for `stateful` services is automatically migrated via rsync when the service moves to a different node. Migration is skipped for NFS/`ReadWriteMany` volumes. Set to false for services that rebuild state from replicas or use shared storage.
+When `migrate_on_reschedule` is true (default), volume data for `stateful` services is automatically migrated over the mesh (a tar stream for `local` volumes, `zfs send` for `zfs` volumes) when the service moves to a different node. NFS volumes are never migrated. Set to false for services that rebuild state from replicas or use shared storage.
 
 Update the `drain` CLI command:
 - Accept `--deadline <duration>` flag for forced drain timeout

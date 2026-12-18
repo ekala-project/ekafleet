@@ -86,7 +86,7 @@ src/
 │   ├── reconciler.rs    # Desired-vs-actual reconciliation, ServiceConfig→ServiceSpec, namespace topology
 │   ├── deployer.rs      # Rolling / canary / in-place first blue-green deployment orchestration
 │   ├── bluegreen.rs     # Blue-green cutovers: green on other nodes, health gate, traffic switch, warm blue
-│   ├── scheduler/       # Filter + score placement (constraints, affinity, spread, preemption)
+│   ├── scheduler/       # Filter + score placement (constraints, affinity, spread, preemption, storage)
 │   ├── scaling.rs       # Service + pool autoscaling logic
 │   ├── nix.rs           # nix eval/build/copy subprocess wrapper (configurable timeouts)
 │   ├── admission.rs     # Admission of applied configs: policies + namespace/pool quotas
@@ -150,8 +150,12 @@ src/
 │   ├── template.rs      # Config file template rendering
 │   ├── exec.rs          # Remote command execution in service cgroups
 │   ├── logs.rs          # Journal log streaming
-│   ├── storage.rs       # Persistent volume provisioning
-│   ├── migrate.rs       # Volume data migration (tar stream over the mesh, node-SVID mTLS)
+│   ├── storage/
+│   │   ├── mod.rs       # VolumeManager: provisioning, snapshots, reclaim per storage class
+│   │   ├── runner.rs    # CommandRunner (argv only, mockable) for zfs / mount.nfs / umount
+│   │   ├── zfs.rs       # zfs volumes: dataset per volume, quota, snapshots, send/receive
+│   │   └── nfs.rs       # NFS volumes: per-volume export subdirectory, nosuid,nodev mounts
+│   ├── migrate.rs       # Volume data migration (tar + zfs send streams over the mesh, node-SVID mTLS)
 │   └── oci/
 │       ├── mod.rs       # OCI container lifecycle (pull, unpack, run via nspawn)
 │       ├── registry.rs  # OCI registry client with TLS + custom CA bundle
@@ -283,8 +287,8 @@ tests/
   HA — these boot the production server path)
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
-  metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  metrics-alerts, secrets, volumes, zfs-volumes, nfs-volumes, fleet-operations,
+  namespace-network, ha-cluster, standalone-host)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths

@@ -101,6 +101,8 @@ than 24 hours needs a new token.
 | `proxyListen` | string | `0.0.0.0:8080` | Ingress proxy listen address |
 | `proxyOpenFirewall` | bool | `false` | Open the ingress proxy's port in the firewall (for nodes serving `ingress` routes) |
 | `mesh.trustInterface` | bool | `true` | Trust `wg-fleet` in the firewall, so nodes reach each other's service ports over the mesh |
+| `zfs.parentDataset` | null or string | `null` | ZFS dataset under which `zfs` volumes get their datasets (`--zfs-parent-dataset`); puts `zfs` on the agent's PATH. ZFS must be enabled and the dataset must exist. Null: the node takes no `zfs` volumes |
+| `nfs.enable` | bool | `false` | Mount volumes of NFS storage classes: enables NFS client support (`boot.supportedFilesystems = [ "nfs" ]`) and puts `mount.nfs` on the agent's PATH |
 
 ## Combined Node (Server + Agent)
 

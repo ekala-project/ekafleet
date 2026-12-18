@@ -102,6 +102,7 @@ ekafleet agent [OPTIONS]
 | `--token` / `--token-file` | | Bearer token; only accepted by `ekafleet dev` |
 | `--data-dir` | `/var/lib/ekafleet` | Data directory for local state |
 | `--ca-cert` | | Path to CA certificate PEM for TLS verification (required to join) |
+| `--zfs-parent-dataset` | | ZFS dataset under which `zfs` volumes get their datasets, `<dataset>/<service>/<volume>` (`EKAFLEET_ZFS_PARENT_DATASET`). Without it the node takes no `zfs` volumes. NFS volumes need the agent to run as root with `mount.nfs` on its PATH |
 
 With no valid node SVID in `--data-dir`, the agent generates a key, exchanges
 the join token for a 24-hour node SVID via `FleetBootstrap.Attest`, and then
@@ -257,6 +258,19 @@ Show the moves that would put stateful instances back on the nodes the scheduler
 ```
 ekafleet rebalance [--apply] [--max-moves 1] [--service <SERVICE>]...
 ```
+
+### `ekafleet volume snapshot`
+
+Snapshot a service's volumes on the node holding them. `--node` picks the node when the service runs on several.
+
+```
+ekafleet volume snapshot create <SERVICE> <VOLUME> [--node <NODE>]
+ekafleet volume snapshot list <SERVICE> [VOLUME] [--node <NODE>]
+ekafleet volume snapshot restore <SERVICE> <VOLUME> <SNAPSHOT> [--node <NODE>]
+ekafleet volume snapshot delete <SERVICE> <VOLUME> <SNAPSHOT> [--node <NODE>]
+```
+
+Restoring stops the service, replaces the volume's data and starts it again. `local` snapshots are directory copies; `zfs` snapshots are ZFS snapshots, and restoring one is refused while newer snapshots of the volume exist (ZFS rolls back only to the latest). NFS volumes have no snapshots: `create`, `restore` and `delete` are refused. Snapshots stay on the node that took them. See [Storage & Volumes](../operations/storage.md).
 
 ### `ekafleet logs <service>`
 
