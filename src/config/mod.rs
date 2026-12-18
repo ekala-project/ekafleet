@@ -53,6 +53,52 @@ pub struct FleetConfig {
     /// HTTP routes served by the ingress proxy of selected nodes.
     #[serde(default)]
     pub ingress: HashMap<String, IngressRouteConfig>,
+    /// Named storage classes volumes can choose, besides the built-in
+    /// `local` and `zfs`.
+    #[serde(default)]
+    pub storage_classes: HashMap<String, StorageClassConfig>,
+}
+
+/// A named storage class (`storageClasses.<name>`), chosen by a volume's
+/// `storageClass`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StorageClassConfig {
+    #[serde(rename = "type")]
+    pub class_type: StorageClassType,
+    /// NFS server: a hostname or an IP address.
+    pub server: String,
+    /// Exported directory. Each volume lives in `<path>/<service>/<volume>`.
+    pub path: String,
+    /// Extra mount options (`nosuid,nodev` are always added).
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageClassType {
+    /// A directory on an NFS export, mounted by the agent.
+    Nfs,
+}
+
+/// Where a volume's data lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    /// A directory on the node (`storageClass = "local"`).
+    Local,
+    /// A dataset under the node's zfs parent dataset (`"zfs"`).
+    Zfs,
+    /// A directory on an NFS export (a `storageClasses` entry).
+    Nfs,
+}
+
+impl StorageKind {
+    /// Whether the data stays on the node that holds it, so moving the
+    /// service moves the data.
+    pub fn on_node(self) -> bool {
+        matches!(self, StorageKind::Local | StorageKind::Zfs)
+    }
 }
 
 /// An HTTP route from the ingress proxy to a fleet service.
@@ -880,7 +926,8 @@ pub struct VolumeConfig {
     /// Requested storage size in megabytes.
     #[serde(default = "default_volume_size")]
     pub size_mb: u64,
-    /// Storage class; only "local" (a directory on the node) is supported.
+    /// Storage class: "local" (a directory on the node), "zfs" (a dataset
+    /// under the node's zfs parent dataset) or a `storageClasses` name.
     #[serde(default = "default_storage_class")]
     pub storage_class: String,
     /// Access mode: "ReadWriteOnce" (default) or "ReadWriteMany".
@@ -889,6 +936,26 @@ pub struct VolumeConfig {
     /// If true, the volume is not deleted when the service is destroyed.
     #[serde(default = "default_true")]
     pub reclaim_retain: bool,
+}
+
+impl VolumeConfig {
+    /// Where the volume's data lives. Classes other than `local` and `zfs`
+    /// are `storageClasses` entries, all of type `nfs`; [`validate`]
+    /// rejects names that are not declared.
+    pub fn kind(&self) -> StorageKind {
+        match self.storage_class.as_str() {
+            "local" => StorageKind::Local,
+            "zfs" => StorageKind::Zfs,
+            _ => StorageKind::Nfs,
+        }
+    }
+
+    /// Whether replicas on different nodes each have their own copy, so
+    /// two replicas may not share a node: a `ReadWriteOnce` volume on the
+    /// node.
+    pub fn per_node(&self) -> bool {
+        self.access_mode == VolumeAccessMode::ReadWriteOnce && self.kind().on_node()
+    }
 }
 
 fn default_volume_size() -> u64 {
@@ -1958,9 +2025,98 @@ pub fn is_dns_label(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Storage class names that are built in, and cannot be declared.
+const BUILTIN_STORAGE_CLASSES: [&str; 2] = ["local", "zfs"];
+
+fn validate_storage_classes(config: &FleetConfig, errors: &mut Vec<String>) {
+    let mut classes: Vec<_> = config.storage_classes.iter().collect();
+    classes.sort_by_key(|(name, _)| name.as_str());
+    for (name, class) in classes {
+        let field = format!("storageClasses.{name}");
+        if BUILTIN_STORAGE_CLASSES.contains(&name.as_str()) {
+            errors.push(format!("{field}: '{name}' is a built-in storage class"));
+        } else if !is_dns_label(name) {
+            errors.push(format!("{field}: name must be a DNS label (a-z, 0-9, '-')"));
+        }
+        match class.class_type {
+            StorageClassType::Nfs => {
+                if let Err(e) = crate::agent::storage::nfs::validate_server(&class.server) {
+                    errors.push(format!("{field}.server: {e}"));
+                }
+                if let Err(e) = crate::agent::storage::nfs::validate_export_path(&class.path) {
+                    errors.push(format!("{field}.path: {e}"));
+                }
+                for (i, option) in class.options.iter().enumerate() {
+                    if let Err(e) = crate::agent::storage::nfs::validate_option(option) {
+                        errors.push(format!("{field}.options[{i}]: {e}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check volume `i` of service `name` uses a storage class that exists,
+/// in a way the class supports.
+fn validate_volume_class(
+    config: &FleetConfig,
+    name: &str,
+    service: &ServiceConfig,
+    i: usize,
+    volume: &VolumeConfig,
+    errors: &mut Vec<String>,
+) {
+    let field = format!("services.{name}.volumes[{i}]");
+    let v = &volume.name;
+    let class = &volume.storage_class;
+    if !BUILTIN_STORAGE_CLASSES.contains(&class.as_str())
+        && !config.storage_classes.contains_key(class)
+    {
+        errors.push(format!(
+            "{field}.storageClass: unknown storage class '{class}' (volume '{v}'); \
+             use 'local', 'zfs' or a name declared in storageClasses"
+        ));
+        return;
+    }
+    match volume.kind() {
+        StorageKind::Local => {}
+        StorageKind::Zfs => {
+            if volume.size_mb == 0 {
+                errors.push(format!(
+                    "{field}.sizeMb: zfs volume '{v}' needs a size, its quota"
+                ));
+            }
+        }
+        StorageKind::Nfs => {
+            if !volume.reclaim_retain {
+                errors.push(format!(
+                    "{field}.reclaimRetain: nfs volume '{v}' is never deleted; \
+                     set reclaimRetain = true and remove its data on the server"
+                ));
+            }
+            // Every replica mounts the same directory: with
+            // ReadWriteOnce only one replica may exist at all.
+            if volume.access_mode == VolumeAccessMode::ReadWriteOnce {
+                let scheduling = &service.scheduling;
+                let single = scheduling.replicas <= 1
+                    && !matches!(scheduling.job_type, JobType::System | JobType::Sysbatch)
+                    && scheduling.autoscale.as_ref().is_none_or(|a| a.max <= 1);
+                if !single {
+                    errors.push(format!(
+                        "{field}.accessMode: nfs volume '{v}' is shared by every replica; \
+                         use ReadWriteMany or run a single replica (replicas = 1, no \
+                         autoscaling above 1, not a system job)"
+                    ));
+                }
+            }
+        }
+    }
+}
+
 pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     validate_secret_engines(config, &mut errors);
+    validate_storage_classes(config, &mut errors);
     validate_external_services(config, &mut errors);
     validate_federation(config, &mut errors);
     validate_ingress(config, &mut errors);
@@ -2063,7 +2219,7 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
         }
         let mut volume_names = std::collections::HashSet::new();
         let mut mounts = std::collections::HashSet::new();
-        for volume in &service.volumes {
+        for (i, volume) in service.volumes.iter().enumerate() {
             let v = &volume.name;
             if let Err(e) = crate::secrets::validate_name("volume", v) {
                 errors.push(format!("service '{name}' volume '{v}': {e}"));
@@ -2080,12 +2236,7 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
                     volume.mount_path
                 ));
             }
-            if volume.storage_class != "local" {
-                errors.push(format!(
-                    "service '{name}' volume '{v}': storage class must be 'local', not '{}'",
-                    volume.storage_class
-                ));
-            }
+            validate_volume_class(config, name, service, i, volume, &mut errors);
         }
 
         let mut dests = std::collections::HashSet::new();
@@ -2264,6 +2415,9 @@ mod nix_module_tests {
             "admissionWebhooks": [],
             "policies": [],
             "webhooks": [],
+            "storageClasses": {
+                "shared": {"type": "nfs", "server": "10.0.0.5", "path": "/export", "options": []}
+            },
             "namespaces": {"shop": {"quota": {
                 "cpu": 500, "memory": null, "disk": null, "instances": null, "services": null
             }}},
@@ -2351,7 +2505,11 @@ mod nix_module_tests {
                     "secrets": {},
                     "sidecars": [],
                     "templates": {},
-                    "volumes": []
+                    "volumes": [{
+                        "name": "media", "mountPath": "/srv/media", "sizeMb": 1024,
+                        "storageClass": "shared", "accessMode": "ReadWriteMany",
+                        "reclaimRetain": true
+                    }]
                 }
             }
         }"#;
@@ -2364,6 +2522,11 @@ mod nix_module_tests {
         assert_eq!(svc.scheduling.job_type, JobType::Service);
         assert_eq!(svc.scheduling.update.strategy, UpdateStrategy::Rolling);
         assert_eq!(svc.ports["http"].port, 8080);
+        assert_eq!(svc.volumes[0].kind(), StorageKind::Nfs);
+        assert_eq!(
+            config.storage_classes["shared"].class_type,
+            StorageClassType::Nfs
+        );
     }
 
     #[test]
@@ -2767,7 +2930,7 @@ mod nix_module_tests {
     }
 
     #[test]
-    fn volumes_are_local_named_and_mounted_at_clean_paths() {
+    fn volumes_are_named_and_mounted_at_clean_paths() {
         let config = |volumes: serde_json::Value| -> FleetConfig {
             serde_json::from_value(serde_json::json!({
                 "name": "t",
@@ -2796,7 +2959,7 @@ mod nix_module_tests {
             "volume 'a' is declared twice",
             "mount path '/a' is used twice",
             "'/b/../c' must be normalized",
-            "storage class must be 'local', not 'nfs'",
+            "services.db.volumes[3].storageClass: unknown storage class 'nfs' (volume 'n')",
             "'/run/secrets/x' is reserved",
             "'relative' must be absolute",
         ] {
@@ -2809,6 +2972,97 @@ mod nix_module_tests {
         assert!(validate_mount_path("/etc/app").is_ok());
         assert!(validate_mount_path("/etc").is_err());
         assert!(validate_mount_path("/nix/store").is_err());
+    }
+
+    #[test]
+    fn storage_classes_are_declared_and_used_as_they_allow() {
+        let config = |classes: serde_json::Value, services: serde_json::Value| -> FleetConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "t",
+                "domain": "fleet.test",
+                "storageClasses": classes,
+                "services": services,
+            }))
+            .unwrap()
+        };
+        let shared = serde_json::json!({
+            "shared": {"type": "nfs", "server": "nfs.example.com", "path": "/export/fleet",
+                       "options": ["vers=4.2", "hard"]},
+        });
+        let ok = config(
+            shared.clone(),
+            serde_json::json!({
+                "db": {"command": "/bin/db", "volumes": [
+                    {"name": "data", "mountPath": "/var/lib/db", "storageClass": "zfs",
+                     "sizeMb": 2048, "reclaimRetain": false},
+                ]},
+                "web": {"command": "/bin/web", "scheduling": {"replicas": 3}, "volumes": [
+                    {"name": "media", "mountPath": "/srv/media", "storageClass": "shared",
+                     "accessMode": "ReadWriteMany"},
+                ]},
+                "solo": {"command": "/bin/solo", "volumes": [
+                    {"name": "state", "mountPath": "/srv/state", "storageClass": "shared"},
+                ]},
+            }),
+        );
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        let kinds: Vec<_> = ["db", "web", "solo"]
+            .iter()
+            .map(|s| ok.services[*s].volumes[0].kind())
+            .collect();
+        assert_eq!(
+            kinds,
+            [StorageKind::Zfs, StorageKind::Nfs, StorageKind::Nfs]
+        );
+        // Only volumes on the node keep replicas apart.
+        assert!(ok.services["db"].volumes[0].per_node());
+        assert!(!ok.services["solo"].volumes[0].per_node());
+
+        let bad = config(
+            serde_json::json!({
+                "zfs": {"type": "nfs", "server": "nfs.example.com", "path": "/export"},
+                "Bad_Name": {"type": "nfs", "server": "nfs.example.com", "path": "/export"},
+                "broken": {"type": "nfs", "server": "-x", "path": "export/../x",
+                           "options": ["suid", "a,b"]},
+                "shared": shared["shared"].clone(),
+            }),
+            serde_json::json!({
+                "db": {"command": "/bin/db", "volumes": [
+                    {"name": "data", "mountPath": "/data", "storageClass": "zfs", "sizeMb": 0},
+                    {"name": "cache", "mountPath": "/cache", "storageClass": "ceph"},
+                ]},
+                "web": {"command": "/bin/web", "scheduling": {"replicas": 2}, "volumes": [
+                    {"name": "media", "mountPath": "/srv/media", "storageClass": "shared",
+                     "reclaimRetain": false},
+                ]},
+                "agent": {"command": "/bin/agent", "scheduling": {"type": "system"}, "volumes": [
+                    {"name": "spool", "mountPath": "/spool", "storageClass": "shared",
+                     "accessMode": "ReadWriteMany"},
+                    {"name": "lock", "mountPath": "/lock", "storageClass": "shared"},
+                ]},
+            }),
+        );
+        let errors = validate(&bad).unwrap_err().join("\n");
+        for expected in [
+            "storageClasses.zfs: 'zfs' is a built-in storage class",
+            "storageClasses.Bad_Name: name must be a DNS label",
+            "storageClasses.broken.server: ",
+            "storageClasses.broken.path: ",
+            "storageClasses.broken.options[0]: ",
+            "storageClasses.broken.options[1]: ",
+            "services.db.volumes[0].sizeMb: zfs volume 'data' needs a size",
+            "services.db.volumes[1].storageClass: unknown storage class 'ceph' (volume 'cache')",
+            "services.web.volumes[0].reclaimRetain: nfs volume 'media' is never deleted",
+            "services.web.volumes[0].accessMode: nfs volume 'media' is shared by every replica",
+            "services.agent.volumes[1].accessMode: nfs volume 'lock' is shared",
+        ] {
+            assert!(
+                errors.contains(expected),
+                "missing {expected:?} in {errors}"
+            );
+        }
+        // A shared (ReadWriteMany) nfs volume suits a system job.
+        assert!(!errors.contains("services.agent.volumes[0]"), "{errors}");
     }
 
     #[test]

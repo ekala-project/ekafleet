@@ -162,11 +162,13 @@ pub async fn reconcile(
 
 /// What the scheduler places from: the desired services with runtime
 /// replica overrides, the schedulable machines (static and cloud, minus
-/// draining nodes), and where each instance runs now.
+/// draining nodes), where each instance runs now, and what storage each
+/// node reported.
 pub struct SchedulingInputs {
     pub services: HashMap<String, config::ServiceConfig>,
     pub machines: HashMap<String, MachineConfig>,
     pub current_placements: CurrentPlacements,
+    pub storage: scheduler::NodeStorage,
 }
 
 pub async fn scheduling_inputs(
@@ -224,10 +226,18 @@ pub async fn scheduling_inputs(
         }
     }
 
+    // Where services run now, before any requested move: their data is
+    // there.
+    let mut storage: scheduler::NodeStorage = state.storage_reports().await.iter().collect();
+    for ((service, _), node) in &current_placements {
+        storage.hold(service, node);
+    }
+
     SchedulingInputs {
         services,
         machines,
         current_placements,
+        storage,
     }
 }
 
@@ -243,6 +253,7 @@ pub async fn compute_plan(
         mut services,
         machines,
         mut current_placements,
+        storage,
     } = scheduling_inputs(desired, state, instance_tracker, raft_state).await;
     // Green replicas of a blue-green cutover go to nodes blue does not use.
     let blue_green = super::bluegreen::stages(desired, raft_state).await;
@@ -274,11 +285,12 @@ pub async fn compute_plan(
     state.set_service_requests(service_requests).await;
 
     // Schedule services across all machines (static + cloud)
-    let placement_plan = scheduler::schedule(
+    let placement_plan = scheduler::schedule_with_storage(
         &services,
         &machines,
         &desired.node_pools,
         &current_placements,
+        &storage,
     );
 
     // Log blocked placements
@@ -510,7 +522,40 @@ pub(super) fn health_checked(cfg: &config::ServiceConfig) -> bool {
 }
 
 /// Convert a fleet `ServiceConfig` to a proto `ServiceSpec` for sending to agents.
-fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::proto::ServiceSpec {
+/// The volumes of `cfg` as agents receive them, with the NFS export of
+/// each volume of a `storageClasses` class.
+pub(super) fn volume_mounts(
+    cfg: &config::ServiceConfig,
+    storage_classes: &HashMap<String, config::StorageClassConfig>,
+) -> Vec<crate::proto::VolumeMount> {
+    cfg.volumes
+        .iter()
+        .map(|v| crate::proto::VolumeMount {
+            name: v.name.clone(),
+            mount_path: v.mount_path.clone(),
+            size_mb: v.size_mb,
+            storage_class: v.storage_class.clone(),
+            access_mode: format!("{:?}", v.access_mode),
+            reclaim_retain: v.reclaim_retain,
+            nfs: match v.kind() {
+                config::StorageKind::Nfs => storage_classes.get(&v.storage_class).map(|class| {
+                    crate::proto::NfsVolumeSource {
+                        server: class.server.clone(),
+                        path: class.path.clone(),
+                        options: class.options.clone(),
+                    }
+                }),
+                config::StorageKind::Local | config::StorageKind::Zfs => None,
+            },
+        })
+        .collect()
+}
+
+fn service_config_to_spec(
+    name: &str,
+    cfg: &config::ServiceConfig,
+    storage_classes: &HashMap<String, config::StorageClassConfig>,
+) -> crate::proto::ServiceSpec {
     let first_port = probe_port(cfg);
     // Probes check the port that declares them: an HTTP GET of `path`, or a
     // TCP connect without one.
@@ -585,19 +630,7 @@ fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::pro
         termination_grace_period_seconds: cfg.lifecycle.termination_grace_period_seconds as u32,
     });
 
-    let volumes = cfg
-        .volumes
-        .iter()
-        .map(|v| crate::proto::VolumeMount {
-            name: v.name.clone(),
-            mount_path: v.mount_path.clone(),
-            size_mb: v.size_mb,
-            storage_class: v.storage_class.clone(),
-            access_mode: format!("{:?}", v.access_mode),
-            reclaim_retain: v.reclaim_retain,
-            nfs: None,
-        })
-        .collect();
+    let volumes = volume_mounts(cfg, storage_classes);
 
     let cgroup_controls = cfg.resources.to_cgroup_controls();
 
@@ -738,7 +771,7 @@ async fn send_desired_state(
         .chain(blue_ops);
 
     for (service_name, cfg, placements) in all_ops {
-        let spec = service_config_to_spec(service_name, cfg);
+        let spec = service_config_to_spec(service_name, cfg, &desired.storage_classes);
         let isolated = !crate::agent::netns::is_default_namespace(&cfg.namespace);
         // Both versions of a blue-green cutover run as specified here: the
         // deployer does not take part.
@@ -968,6 +1001,7 @@ const MIGRATION_EXPORT_TTL_SECS: u32 = 900;
 async fn migrate_volumes(
     state: &FleetState,
     service: &str,
+    volumes: Vec<crate::proto::VolumeMount>,
     source: &str,
     dest: &str,
     keep_seconds: u32,
@@ -1026,8 +1060,7 @@ async fn migrate_volumes(
                 crate::agent::migrate::VOLUME_TRANSFER_PORT
             ),
             source_spiffe_id: source_id,
-            // Only local volumes so far: they arrive as one tar archive.
-            volumes: Vec::new(),
+            volumes,
         }),
         correlation_id,
         Duration::from_secs(u64::from(MIGRATION_EXPORT_TTL_SECS)),
@@ -1103,11 +1136,13 @@ async fn apply_plan(
         )
         .unwrap_or(u32::MAX);
 
+        let volumes = volume_mounts(service_cfg, &desired.storage_classes);
         let mut results: Vec<MigrationResult> = Vec::new();
         for chunk in op.migrations.chunks(max_parallel.max(1)) {
             let mut handles = Vec::new();
             for migration in chunk {
                 let service_name = op.service_name.clone();
+                let volumes = volumes.clone();
                 let source = migration.source_machine.clone();
                 let dest_machine = migration.dest_machine.clone();
                 let instance_id = migration.instance_id.clone();
@@ -1117,10 +1152,16 @@ async fn apply_plan(
                 // the caller can reason about partial failures: which instances
                 // reached the destination and which did not.
                 handles.push(tokio::spawn(async move {
-                    let error =
-                        migrate_volumes(&s, &service_name, &source, &dest_machine, keep_seconds)
-                            .await
-                            .err();
+                    let error = migrate_volumes(
+                        &s,
+                        &service_name,
+                        volumes,
+                        &source,
+                        &dest_machine,
+                        keep_seconds,
+                    )
+                    .await
+                    .err();
                     match &error {
                         Some(e) => tracing::error!(
                             service = %service_name,
@@ -1602,6 +1643,7 @@ mod tests {
             external_services: HashMap::new(),
             federation: Default::default(),
             ingress: HashMap::new(),
+            storage_classes: HashMap::new(),
         }
     }
 
@@ -2373,14 +2415,27 @@ mod tests {
     }
 
     type Commands = std::sync::Arc<std::sync::Mutex<Vec<(String, &'static str)>>>;
+    /// The volumes each pull was asked to bring along.
+    type Pulls = std::sync::Arc<std::sync::Mutex<Vec<Vec<crate::proto::VolumeMount>>>>;
 
     /// `db` on alpha, asked to move to beta, with fake agents.
     async fn moving_db(comes_up: bool) -> (FleetState, FleetStateMachine, FleetConfig, Commands) {
+        let volume = serde_json::json!({"name": "data", "mountPath": "/var/lib/db"});
+        let (state, raft, config, commands, _) = moving_db_with(comes_up, volume).await;
+        (state, raft, config, commands)
+    }
+
+    /// [`moving_db`] with `volume`.
+    async fn moving_db_with(
+        comes_up: bool,
+        volume: serde_json::Value,
+    ) -> (FleetState, FleetStateMachine, FleetConfig, Commands, Pulls) {
         use crate::proto::server_message::Payload;
         let state = FleetState::new();
         state.set_trust_domain("fleet.test".into());
         let mut config = empty_fleet_config();
         let commands: Commands = Default::default();
+        let pulls: Pulls = Default::default();
         for node in ["alpha", "beta"] {
             let mut rx = state
                 .register_agent(node, "127.0.0.1:5000".into(), "default".into())
@@ -2403,7 +2458,7 @@ mod tests {
             );
             // An agent that carries out every volume command, and reports
             // the service running after a pull if it `comes_up`.
-            let (state, commands) = (state.clone(), commands.clone());
+            let (state, commands, pulls) = (state.clone(), commands.clone(), pulls.clone());
             tokio::spawn(async move {
                 while let Some(msg) = rx.recv().await {
                     let (cid, kind) = match msg.payload {
@@ -2412,6 +2467,7 @@ mod tests {
                             (c.correlation_id, "export")
                         }
                         Some(Payload::MigrateVolumeCommand(c)) => {
+                            pulls.lock().unwrap().push(c.volumes.clone());
                             if comes_up {
                                 state
                                     .update_status(
@@ -2456,13 +2512,7 @@ mod tests {
         db.scheduling.job_type = config::JobType::Stateful;
         db.scheduling.migrate.healthy_deadline_secs = 1;
         db.scheduling.migrate.min_healthy_time_secs = 0;
-        db.volumes = vec![
-            serde_json::from_value(serde_json::json!({
-                "name": "data",
-                "mountPath": "/var/lib/db",
-            }))
-            .unwrap(),
-        ];
+        db.volumes = vec![serde_json::from_value(volume).unwrap()];
         config.services.insert("db".into(), db);
         let raft = FleetStateMachine::new();
         raft.apply_next(crate::raft::state::Command::Deploy {
@@ -2477,7 +2527,138 @@ mod tests {
         .unwrap();
         raft.set_placement_move("db", "db-0", "beta").await.unwrap();
 
-        (state, raft, config, commands)
+        (state, raft, config, commands, pulls)
+    }
+
+    fn zfs_storage(free_mb: u64) -> crate::proto::StorageCapabilities {
+        crate::proto::StorageCapabilities {
+            zfs: Some(crate::proto::ZfsCapability {
+                parent_dataset: "tank/ek".into(),
+                free_mb,
+                capacity_mb: 100_000,
+                error: String::new(),
+            }),
+            nfs: false,
+        }
+    }
+
+    /// zfs volumes move like local ones, to a node with zfs, and the pull
+    /// is told which volumes are datasets.
+    #[tokio::test]
+    async fn zfs_volumes_move_to_nodes_with_zfs() {
+        let volume = serde_json::json!({
+            "name": "data", "mountPath": "/var/lib/db", "storageClass": "zfs", "sizeMb": 4096,
+        });
+        let (state, raft, mut config, commands, pulls) = moving_db_with(true, volume).await;
+        config
+            .services
+            .get_mut("db")
+            .unwrap()
+            .scheduling
+            .migrate
+            .healthy_deadline_secs = 10;
+
+        // Until beta reports zfs, the move is not planned.
+        state.update_storage("alpha", zfs_storage(50_000)).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert!(plan.reschedules.is_empty(), "{:?}", plan.reschedules);
+
+        // Nor does it start while beta has no room for the quota.
+        state.update_storage("beta", zfs_storage(1_000)).await;
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        assert_eq!(plan.reschedules[0].migrations.len(), 1);
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        assert_eq!(
+            raft.get_deployment("db").await.unwrap().placements[0].machine_name,
+            "alpha"
+        );
+
+        // The failed move was abandoned; ask again once beta has room.
+        assert!(raft.placement_moves().await.is_empty());
+        state.update_storage("beta", zfs_storage(50_000)).await;
+        raft.set_placement_move("db", "db-0", "beta").await.unwrap();
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *commands.lock().unwrap(),
+            vec![
+                ("alpha".into(), "export"),
+                ("beta".into(), "pull"),
+                ("alpha".into(), "release")
+            ]
+        );
+        let pulled = pulls.lock().unwrap().clone();
+        let [volumes] = pulled.as_slice() else {
+            panic!("expected one pull, got {pulled:?}");
+        };
+        assert_eq!(volumes[0].storage_class, "zfs");
+        assert_eq!(volumes[0].size_mb, 4096);
+        assert_eq!(
+            raft.get_deployment("db").await.unwrap().placements[0].machine_name,
+            "beta"
+        );
+    }
+
+    /// NFS volumes stay on the server: the service moves without its data
+    /// moving, and every node gets the export to mount.
+    #[tokio::test]
+    async fn nfs_volumes_do_not_move() {
+        let volume = serde_json::json!({
+            "name": "data", "mountPath": "/var/lib/db", "storageClass": "shared",
+        });
+        let (state, raft, mut config, commands, pulls) = moving_db_with(true, volume).await;
+        config.storage_classes.insert(
+            "shared".into(),
+            serde_json::from_value(serde_json::json!({
+                "type": "nfs", "server": "nfs.test", "path": "/export", "options": ["hard"],
+            }))
+            .unwrap(),
+        );
+        assert!(
+            config::validate(&config).is_ok(),
+            "{:?}",
+            config::validate(&config)
+        );
+        let nfs = crate::proto::StorageCapabilities {
+            zfs: None,
+            nfs: true,
+        };
+        for node in ["alpha", "beta"] {
+            state.update_storage(node, nfs.clone()).await;
+        }
+
+        let plan = compute_plan(&config, &[], &state, None, &raft).await;
+        let [op] = plan.reschedules.as_slice() else {
+            panic!("expected one reschedule, got {:?}", plan.reschedules);
+        };
+        assert_eq!(op.placements[0].machine_name, "beta");
+        assert!(op.migrations.is_empty(), "{:?}", op.migrations);
+        apply_plan(&config, &plan, &state, &raft, None)
+            .await
+            .unwrap();
+        assert!(commands.lock().unwrap().is_empty());
+        assert!(pulls.lock().unwrap().is_empty());
+        let spec = state
+            .assigned_desired_state("beta")
+            .await
+            .unwrap()
+            .services
+            .into_iter()
+            .find(|s| s.name == "db")
+            .unwrap();
+        assert_eq!(
+            spec.volumes[0].nfs,
+            Some(crate::proto::NfsVolumeSource {
+                server: "nfs.test".into(),
+                path: "/export".into(),
+                options: vec!["hard".into()],
+            })
+        );
     }
 
     /// A stateful service that comes up where its volumes moved stays
@@ -2919,7 +3100,7 @@ mod tests {
         }))
         .unwrap();
         svc.ports.insert("http".into(), port);
-        let spec = service_config_to_spec("web", &svc);
+        let spec = service_config_to_spec("web", &svc, &HashMap::new());
         assert_eq!(
             spec.health_check.unwrap().probe,
             Some(Probe::Http(crate::proto::HttpProbe {
