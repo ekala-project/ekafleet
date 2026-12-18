@@ -129,9 +129,7 @@ pub(super) async fn converge_services(
     images: &Arc<ImageManager>,
 ) {
     let all = local_state.read().await.desired_services.clone();
-    if let Err(e) = volumes.provision(all.values()).await {
-        tracing::error!(error = %e, "Cannot provision volumes");
-    }
+    let volumes_waiting = volumes.provision(all.values()).await;
     volumes.release_unassigned(all.keys().map(String::as_str));
     let mut desired = std::collections::HashMap::new();
     // Running containers whose new image is not ready yet: left as they are.
@@ -152,6 +150,17 @@ pub(super) async fn converge_services(
                 tracing::info!(service = %name, "Service held for a volume operation");
                 continue;
             }
+            // Started (or restarted) only once its volumes are there; a
+            // running service keeps what it has meanwhile.
+            if let Some(reason) = volumes_waiting.get(name) {
+                if supervisor.is_running(name).await {
+                    tracing::warn!(service = %name, %reason, "Service keeps running while its volumes are not ready");
+                    keep.insert(name.clone());
+                } else {
+                    tracing::info!(service = %name, %reason, "Service waits for its volumes");
+                }
+                continue;
+            }
             if !injector.has_all(name, &spec.secrets) && !supervisor.is_running(name).await {
                 tracing::info!(service = %name, secrets = ?spec.secrets, "Service waits for its secrets");
                 continue;
@@ -159,7 +168,7 @@ pub(super) async fn converge_services(
             if !spec.container_image.is_empty() {
                 match images.prepare(spec).await {
                     Readiness::Ready { user } => {
-                        super::images::chown_volumes(&volumes.service_dir(name), spec, &user).await;
+                        super::images::chown_volumes(volumes.roots(), spec, &user).await;
                     }
                     waiting => {
                         if supervisor.is_running(name).await {
@@ -1040,6 +1049,7 @@ pub(super) async fn handle_server_message(
                     &cmd.source_addr,
                     &cmd.source_spiffe_id,
                     &cmd.service_name,
+                    &cmd.volumes,
                 )
                 .await;
                 if result.is_ok() {
@@ -1085,10 +1095,12 @@ pub(super) async fn handle_server_message(
                 .await;
                 if supervisor.read().await.is_running(service).await {
                     format!("{service} did not stop")
-                } else if !volumes.service_dir(service).is_dir() {
-                    format!("{service} has no volumes on this node")
                 } else {
-                    String::new()
+                    match volumes.has_volumes(service).await {
+                        Ok(true) => String::new(),
+                        Ok(false) => format!("{service} has no volumes on this node"),
+                        Err(e) => format!("{service}: {e}"),
+                    }
                 }
             };
             respond(tx, cmd.correlation_id, error_message, None).await;

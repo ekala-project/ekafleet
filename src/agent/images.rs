@@ -308,15 +308,18 @@ fn parse_policy(json: &str) -> Result<Option<Arc<Policy>>, String> {
 
 /// Give each volume of a container service running as a non-root user to
 /// that user, so the process can write to it.
-pub async fn chown_volumes(service_dir: &Path, spec: &ServiceSpec, user: &ProcessUser) {
+pub async fn chown_volumes(
+    roots: &super::storage::VolumeRoots,
+    spec: &ServiceSpec,
+    user: &ProcessUser,
+) {
     if user.uid == 0 {
         return;
     }
     for volume in &spec.volumes {
-        if crate::secrets::validate_name("volume", &volume.name).is_err() {
+        let Some(path) = roots.host_path(&spec.name, volume) else {
             continue;
-        }
-        let path = service_dir.join(&volume.name);
+        };
         let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
             continue;
         };

@@ -1,26 +1,38 @@
 //! Persistent volumes of stateful services.
 //!
-//! A volume is a directory, one per (service, volume) on a node, at
-//! `<data dir>/volumes/<service>/<volume>`; the service's unit bind-mounts
-//! it at the volume's mount path. Only the `local` storage class exists and
-//! a volume's size is advisory (the scheduler counts it against the node's
-//! disk capacity).
+//! Each (service, volume) on a node lives where its storage class puts it:
+//!
+//! - `local`: a directory `<data dir>/volumes/<service>/<volume>`; its size
+//!   is advisory (the scheduler counts it against the node's disk).
+//! - `zfs`: a dataset under the node's parent dataset with a quota of the
+//!   volume's size, mounted under `<data dir>/zfs-volumes` (see [`zfs`]).
+//! - an `nfs` class: a directory of the class's export, mounted under
+//!   `<data dir>/nfs-volumes` (see [`nfs`]).
+//!
+//! The service's unit bind-mounts it at the volume's mount path.
 //!
 //! When a service is no longer assigned here its volumes are kept, unless
-//! the volume was declared without `reclaimRetain`: such volumes carry a
-//! `.<volume>.reclaim` marker next to them and are deleted, snapshots
-//! included. Volume names cannot start with a dot, so markers and staging
-//! directories never collide with a volume.
+//! the volume was declared without `reclaimRetain`: such local volumes
+//! carry a `.<volume>.reclaim` marker next to them (zfs datasets a user
+//! property) and are deleted, snapshots included. Volume names cannot start
+//! with a dot, so markers and staging directories never collide with a
+//! volume. NFS volumes are only unmounted: their data is shared and never
+//! deleted by ekafleet.
 //!
 //! A service can be *held*: stopped and kept from starting while its
 //! volumes are exported to another node or a snapshot is restored.
 
+pub mod nfs;
+pub mod runner;
+pub mod zfs;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::proto::{ServiceSpec, VolumeSnapshotInfo};
+use crate::proto::{ServiceSpec, StorageCapabilities, VolumeMount, VolumeSnapshotInfo};
+use runner::{CommandError, CommandRunner, SystemRunner};
 
 #[derive(Debug, thiserror::Error)]
 pub enum VolumeError {
@@ -30,18 +42,84 @@ pub enum VolumeError {
     NotFound(String),
     #[error("{0}")]
     Copy(String),
+    #[error("{0}")]
+    Refused(String),
+    #[error(transparent)]
+    Command(#[from] CommandError),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
-/// The directory holding a node's volumes.
+/// How long a service whose volumes could not be set up waits before the
+/// next attempt (an NFS server down, a pool not imported).
+const PROVISION_RETRY: Duration = Duration::from_secs(10);
+/// How long a ZFS capability report is reused.
+const CAPABILITY_TTL: Duration = Duration::from_secs(30);
+
+/// The directory holding a node's local volumes.
 pub fn volumes_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("volumes")
 }
 
-/// The host directory of one volume.
+/// The host directory of one local volume.
 pub fn volume_path(data_dir: &Path, service: &str, volume: &str) -> PathBuf {
     volumes_dir(data_dir).join(service).join(volume)
+}
+
+/// Where a volume's data lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VolumeKind {
+    Local,
+    Zfs,
+    Nfs(nfs::NfsSource),
+}
+
+impl VolumeKind {
+    /// The kind of a declared volume: `nfs` set means an NFS class,
+    /// otherwise the built-in `local` (the default) or `zfs`.
+    pub fn of(volume: &VolumeMount) -> Result<Self, VolumeError> {
+        if let Some(source) = &volume.nfs {
+            return Ok(Self::Nfs(nfs::NfsSource::from_proto(source)?));
+        }
+        match volume.storage_class.as_str() {
+            "" | "local" => Ok(Self::Local),
+            "zfs" => Ok(Self::Zfs),
+            other => Err(VolumeError::InvalidName(format!(
+                "volume '{}' has unknown storage class '{other}'",
+                volume.name
+            ))),
+        }
+    }
+}
+
+/// The host directories volumes of each kind are mounted under.
+#[derive(Debug, Clone)]
+pub struct VolumeRoots {
+    local: PathBuf,
+    zfs: PathBuf,
+    nfs: PathBuf,
+}
+
+impl VolumeRoots {
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            local: volumes_dir(data_dir),
+            zfs: zfs::mounts_dir(data_dir),
+            nfs: nfs::mounts_dir(data_dir),
+        }
+    }
+
+    /// The host directory of `service`'s `volume`; `None` for a volume of
+    /// an unknown class or an invalid name.
+    pub fn host_path(&self, service: &str, volume: &VolumeMount) -> Option<PathBuf> {
+        validate(service, &volume.name).ok()?;
+        let root = match VolumeKind::of(volume).ok()? {
+            VolumeKind::Local => &self.local,
+            VolumeKind::Zfs => &self.zfs,
+            VolumeKind::Nfs(_) => &self.nfs,
+        };
+        Some(root.join(service).join(&volume.name))
+    }
 }
 
 /// A one-time permission for `peer` to pull a service's volumes.
@@ -53,26 +131,100 @@ struct ExportGrant {
 pub struct VolumeManager {
     base: PathBuf,
     snapshots: PathBuf,
+    roots: VolumeRoots,
     /// CA bundle that peers' node SVIDs chain to (volume transfers).
     ca_pem: Option<String>,
+    zfs: Option<zfs::Zfs>,
+    nfs: nfs::Nfs,
     holds: Mutex<HashMap<String, Instant>>,
     /// Services whose volumes just arrived from another node and must not
     /// be reclaimed before their assignment here does.
     protected: Mutex<HashMap<String, Instant>>,
     grants: Mutex<HashMap<String, ExportGrant>>,
     holds_changed: tokio::sync::Notify,
+    /// The kind of each volume of the services last provisioned.
+    declared: Mutex<HashMap<(String, String), VolumeKind>>,
+    /// When to provision again for services still waiting for volumes.
+    retry_at: Mutex<Option<Instant>>,
+    zfs_capability: tokio::sync::Mutex<Option<(Instant, crate::proto::ZfsCapability)>>,
 }
 
 impl VolumeManager {
+    /// Local volumes only (no ZFS parent dataset).
     pub fn new(data_dir: &Path, ca_pem: Option<String>) -> Self {
-        Self {
+        Self::with_storage(data_dir, ca_pem, None, Arc::new(SystemRunner))
+            .expect("no ZFS parent dataset to validate")
+    }
+
+    /// With zfs volumes under `zfs_parent`, running storage commands
+    /// through `runner`.
+    pub fn with_storage(
+        data_dir: &Path,
+        ca_pem: Option<String>,
+        zfs_parent: Option<&str>,
+        runner: Arc<dyn CommandRunner>,
+    ) -> Result<Self, VolumeError> {
+        let zfs = zfs_parent
+            .map(|parent| zfs::Zfs::new(parent, data_dir, runner.clone()))
+            .transpose()?;
+        Ok(Self {
             base: volumes_dir(data_dir),
             snapshots: data_dir.join("volume-snapshots"),
+            roots: VolumeRoots::new(data_dir),
             ca_pem,
+            zfs,
+            nfs: nfs::Nfs::new(data_dir, runner),
             holds: Mutex::new(HashMap::new()),
             protected: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
             holds_changed: tokio::sync::Notify::new(),
+            declared: Mutex::new(HashMap::new()),
+            retry_at: Mutex::new(None),
+            zfs_capability: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn roots(&self) -> &VolumeRoots {
+        &self.roots
+    }
+
+    pub fn zfs(&self) -> Option<&zfs::Zfs> {
+        self.zfs.as_ref()
+    }
+
+    fn zfs_or_err(&self) -> Result<&zfs::Zfs, VolumeError> {
+        self.zfs.as_ref().ok_or_else(|| {
+            VolumeError::Refused(
+                "zfs volumes need a ZFS parent dataset on this node (agent --zfs-parent-dataset)"
+                    .into(),
+            )
+        })
+    }
+
+    /// The storage classes this node can provide, for its heartbeat.
+    pub async fn capabilities(&self) -> StorageCapabilities {
+        let zfs = match &self.zfs {
+            None => None,
+            Some(zfs) => {
+                let mut cached = self.zfs_capability.lock().await;
+                match &*cached {
+                    Some((at, capability)) if at.elapsed() < CAPABILITY_TTL => {
+                        Some(capability.clone())
+                    }
+                    _ => {
+                        let capability = zfs.capability().await;
+                        if !capability.error.is_empty() {
+                            tracing::warn!(parent = %zfs.parent(), error = %capability.error, "ZFS parent dataset unusable");
+                        }
+                        *cached = Some((Instant::now(), capability.clone()));
+                        Some(capability)
+                    }
+                }
+            }
+        };
+        StorageCapabilities {
+            zfs,
+            nfs: nfs::available(),
         }
     }
 
@@ -94,41 +246,88 @@ impl VolumeManager {
         self.base.join(service).join(format!(".{volume}.reclaim"))
     }
 
-    /// Create the volumes of `specs` that do not exist yet and record which
-    /// ones are deleted once unassigned.
+    /// Set up the volumes of `specs` (create local directories and zfs
+    /// datasets, mount NFS directories) and record which ones are deleted
+    /// once unassigned. Returns the services whose volumes are not ready,
+    /// with the reason; they are tried again shortly (see
+    /// [`Self::hold_ended`]).
     pub async fn provision<'a>(
         &self,
         specs: impl IntoIterator<Item = &'a ServiceSpec>,
-    ) -> Result<(), VolumeError> {
+    ) -> HashMap<String, String> {
+        let mut waiting = HashMap::new();
+        let mut declared = HashMap::new();
         for spec in specs {
             for volume in &spec.volumes {
-                let dir = self.volume_dir(&spec.name, &volume.name)?;
-                if !dir.is_dir() {
-                    create_private_dir(&self.base).await?;
-                    create_private_dir(&self.service_dir(&spec.name)).await?;
-                    tokio::fs::create_dir(&dir).await?;
-                    tracing::info!(
-                        service = %spec.name,
-                        volume = %volume.name,
-                        path = %dir.display(),
-                        size_mb = volume.size_mb,
-                        "Volume provisioned"
-                    );
-                }
-                let marker = self.reclaim_marker(&spec.name, &volume.name);
-                if volume.reclaim_retain {
-                    remove_if_exists(&marker).await?;
-                } else if !marker.exists() {
-                    tokio::fs::write(&marker, b"").await?;
+                let result = match VolumeKind::of(volume) {
+                    Ok(kind) => {
+                        let result = self.provision_one(&spec.name, volume, &kind).await;
+                        declared.insert((spec.name.clone(), volume.name.clone()), kind);
+                        result
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = result {
+                    tracing::warn!(service = %spec.name, volume = %volume.name, error = %e, "Volume not ready");
+                    waiting
+                        .entry(spec.name.clone())
+                        .or_insert_with(|| format!("volume '{}': {e}", volume.name));
                 }
             }
+        }
+        *self.declared.lock().expect("declared lock") = declared;
+        let retry = (!waiting.is_empty()).then(|| Instant::now() + PROVISION_RETRY);
+        *self.retry_at.lock().expect("retry lock") = retry;
+        if retry.is_some() {
+            self.holds_changed.notify_one();
+        }
+        waiting
+    }
+
+    async fn provision_one(
+        &self,
+        service: &str,
+        volume: &VolumeMount,
+        kind: &VolumeKind,
+    ) -> Result<(), VolumeError> {
+        match kind {
+            VolumeKind::Local => self.provision_local(service, volume).await,
+            VolumeKind::Zfs => self.zfs_or_err()?.provision(service, volume).await,
+            VolumeKind::Nfs(source) => self.nfs.provision(service, &volume.name, source).await,
+        }
+    }
+
+    async fn provision_local(
+        &self,
+        service: &str,
+        volume: &VolumeMount,
+    ) -> Result<(), VolumeError> {
+        let dir = self.volume_dir(service, &volume.name)?;
+        if !dir.is_dir() {
+            create_private_dir(&self.base).await?;
+            create_private_dir(&self.service_dir(service)).await?;
+            tokio::fs::create_dir(&dir).await?;
+            tracing::info!(
+                service = %service,
+                volume = %volume.name,
+                path = %dir.display(),
+                size_mb = volume.size_mb,
+                "Volume provisioned"
+            );
+        }
+        let marker = self.reclaim_marker(service, &volume.name);
+        if volume.reclaim_retain {
+            remove_if_exists(&marker).await?;
+        } else if !marker.exists() {
+            tokio::fs::write(&marker, b"").await?;
         }
         Ok(())
     }
 
     /// Delete the volumes marked for reclaim that no service in `specs`
-    /// declares any more (other than held services'), with their snapshots.
-    /// Everything else is kept.
+    /// declares any more (other than held services'), with their snapshots,
+    /// and unmount the NFS volumes no service here uses. Everything else is
+    /// kept.
     pub async fn reclaim<'a>(
         &self,
         specs: impl IntoIterator<Item = &'a ServiceSpec>,
@@ -137,6 +336,17 @@ impl VolumeManager {
             .into_iter()
             .flat_map(|s| s.volumes.iter().map(|v| (s.name.as_str(), v.name.as_str())))
             .collect();
+        let keep = |service: &str| self.is_held(service) || self.is_protected(service);
+        let local = self.reclaim_local(&declared).await;
+        let zfs = match &self.zfs {
+            Some(zfs) => zfs.reclaim(&declared, keep).await,
+            None => Ok(()),
+        };
+        let nfs = self.nfs.unmount_unused(&declared, keep).await;
+        local.and(zfs).and(nfs)
+    }
+
+    async fn reclaim_local(&self, declared: &HashSet<(&str, &str)>) -> Result<(), VolumeError> {
         let mut services = match tokio::fs::read_dir(&self.base).await {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -208,16 +418,19 @@ impl VolumeManager {
         }
     }
 
-    /// Wait until a hold expires or holds change, so services whose hold
-    /// ended can be started again (waking early is harmless).
+    /// Wait until a hold expires, holds change or services waiting for
+    /// their volumes are due another attempt, so they can be started
+    /// (waking early is harmless).
     pub async fn hold_ended(&self) {
+        let retry = *self.retry_at.lock().expect("retry lock");
         let next = self
             .holds
             .lock()
             .expect("holds lock")
             .values()
-            .min()
-            .copied();
+            .copied()
+            .chain(retry)
+            .min();
         match next {
             Some(at) => {
                 tokio::select! {
@@ -267,18 +480,35 @@ impl VolumeManager {
     }
 
     /// Delete this node's copy of `service`'s volumes, and any copy still
-    /// arriving: what a move that did not complete left here. Snapshots
-    /// are kept. The caller makes sure the service is not assigned here.
+    /// arriving: what a move that did not complete left here. Snapshots of
+    /// local volumes are kept (those of a zfs dataset go with it). The
+    /// caller makes sure the service is not assigned here.
     pub async fn discard(&self, service: &str) -> Result<bool, VolumeError> {
         validate_service(service)?;
         self.protected
             .lock()
             .expect("protected lock")
             .remove(service);
-        let present = self.service_dir(service).exists() || self.incoming_dir(service).exists();
+        let mut present = self.service_dir(service).exists() || self.incoming_dir(service).exists();
         remove_dir_if_exists(&self.incoming_dir(service)).await?;
         remove_dir_if_exists(&self.service_dir(service)).await?;
+        if let Some(zfs) = &self.zfs {
+            present |= zfs.discard_service(service).await?;
+        }
         Ok(present)
+    }
+
+    /// Whether this node has volumes of `service` to export: local ones or
+    /// zfs datasets.
+    pub async fn has_volumes(&self, service: &str) -> Result<bool, VolumeError> {
+        validate_service(service)?;
+        if self.service_dir(service).is_dir() {
+            return Ok(true);
+        }
+        match &self.zfs {
+            Some(zfs) => Ok(!zfs.service_volumes(service).await?.is_empty()),
+            None => Ok(false),
+        }
     }
 
     /// Where an incoming copy of a service's volumes is unpacked.
@@ -307,10 +537,111 @@ impl VolumeManager {
         Ok(self.snapshots.join(service).join(volume))
     }
 
-    /// Copy a volume (reflinked where the filesystem allows) into a new
-    /// snapshot. A running service keeps writing meanwhile, so the copy is
-    /// only as consistent as the service's on-disk state.
+    /// Where snapshots of `service`'s `volume` are taken: the declared
+    /// kind, or for a volume no service here declares, a local directory if
+    /// there is one, else a zfs dataset (when ZFS is configured).
+    fn snapshot_kind(&self, service: &str, volume: &str) -> Result<VolumeKind, VolumeError> {
+        validate(service, volume)?;
+        let declared = self
+            .declared
+            .lock()
+            .expect("declared lock")
+            .get(&(service.to_string(), volume.to_string()))
+            .cloned();
+        let kind = match declared {
+            Some(kind) => kind,
+            None if self.zfs.is_some() && !self.base.join(service).join(volume).is_dir() => {
+                VolumeKind::Zfs
+            }
+            None => VolumeKind::Local,
+        };
+        if let VolumeKind::Nfs(_) = kind {
+            return Err(VolumeError::Refused(format!(
+                "volume {service}/{volume} is on NFS: nfs volumes have no snapshots (snapshot the export on the NFS server)"
+            )));
+        }
+        Ok(kind)
+    }
+
+    /// Snapshot a volume. A running service keeps writing meanwhile, so the
+    /// snapshot is only as consistent as the service's on-disk state.
     pub async fn create_snapshot(
+        &self,
+        service: &str,
+        volume: &str,
+    ) -> Result<VolumeSnapshotInfo, VolumeError> {
+        match self.snapshot_kind(service, volume)? {
+            VolumeKind::Zfs => self.zfs_or_err()?.create_snapshot(service, volume).await,
+            _ => self.create_local_snapshot(service, volume).await,
+        }
+    }
+
+    /// The snapshots of one volume, or of all of a service's volumes when
+    /// `volume` is empty, oldest first.
+    pub async fn list_snapshots(
+        &self,
+        service: &str,
+        volume: &str,
+    ) -> Result<Vec<VolumeSnapshotInfo>, VolumeError> {
+        let mut out = if volume.is_empty() {
+            let mut all = self.list_local_snapshots(service, volume).await?;
+            if let Some(zfs) = &self.zfs {
+                all.extend(zfs.list_snapshots(service, volume).await?);
+            }
+            all
+        } else {
+            match self.snapshot_kind(service, volume)? {
+                VolumeKind::Zfs => self.zfs_or_err()?.list_snapshots(service, volume).await?,
+                _ => self.list_local_snapshots(service, volume).await?,
+            }
+        };
+        out.sort_by(|a, b| {
+            (a.volume_name.as_str(), a.created_at, a.snapshot_id.as_str()).cmp(&(
+                b.volume_name.as_str(),
+                b.created_at,
+                b.snapshot_id.as_str(),
+            ))
+        });
+        Ok(out)
+    }
+
+    /// Replace a volume's contents with a snapshot. The caller holds (stops)
+    /// the service around this.
+    pub async fn restore_snapshot(
+        &self,
+        service: &str,
+        volume: &str,
+        id: &str,
+    ) -> Result<VolumeSnapshotInfo, VolumeError> {
+        match self.snapshot_kind(service, volume)? {
+            VolumeKind::Zfs => {
+                self.zfs_or_err()?
+                    .restore_snapshot(service, volume, id)
+                    .await
+            }
+            _ => self.restore_local_snapshot(service, volume, id).await,
+        }
+    }
+
+    pub async fn delete_snapshot(
+        &self,
+        service: &str,
+        volume: &str,
+        id: &str,
+    ) -> Result<VolumeSnapshotInfo, VolumeError> {
+        match self.snapshot_kind(service, volume)? {
+            VolumeKind::Zfs => {
+                self.zfs_or_err()?
+                    .delete_snapshot(service, volume, id)
+                    .await
+            }
+            _ => self.delete_local_snapshot(service, volume, id).await,
+        }
+    }
+
+    /// Copy a local volume (reflinked where the filesystem allows) into a
+    /// new snapshot.
+    async fn create_local_snapshot(
         &self,
         service: &str,
         volume: &str,
@@ -366,9 +697,7 @@ impl VolumeManager {
         })
     }
 
-    /// The snapshots of one volume, or of all of a service's volumes when
-    /// `volume` is empty, oldest first.
-    pub async fn list_snapshots(
+    async fn list_local_snapshots(
         &self,
         service: &str,
         volume: &str,
@@ -385,13 +714,6 @@ impl VolumeManager {
                 out.push(self.snapshot_info(service, &volume, &id).await?);
             }
         }
-        out.sort_by(|a, b| {
-            (a.volume_name.as_str(), a.created_at, a.snapshot_id.as_str()).cmp(&(
-                b.volume_name.as_str(),
-                b.created_at,
-                b.snapshot_id.as_str(),
-            ))
-        });
         Ok(out)
     }
 
@@ -411,9 +733,7 @@ impl VolumeManager {
         Ok(path)
     }
 
-    /// Replace a volume's contents with a snapshot. The caller holds (stops)
-    /// the service around this.
-    pub async fn restore_snapshot(
+    async fn restore_local_snapshot(
         &self,
         service: &str,
         volume: &str,
@@ -438,7 +758,7 @@ impl VolumeManager {
         self.snapshot_info(service, volume, id).await
     }
 
-    pub async fn delete_snapshot(
+    async fn delete_local_snapshot(
         &self,
         service: &str,
         volume: &str,
@@ -452,11 +772,11 @@ impl VolumeManager {
     }
 }
 
-fn validate_service(service: &str) -> Result<(), VolumeError> {
+pub(crate) fn validate_service(service: &str) -> Result<(), VolumeError> {
     crate::secrets::validate_name("service", service).map_err(VolumeError::InvalidName)
 }
 
-fn validate(service: &str, volume: &str) -> Result<(), VolumeError> {
+pub(crate) fn validate(service: &str, volume: &str) -> Result<(), VolumeError> {
     validate_service(service)?;
     crate::secrets::validate_name("volume", volume).map_err(VolumeError::InvalidName)
 }
@@ -555,6 +875,11 @@ async fn remove_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Remove `dir` if it is an empty directory.
+async fn remove_empty_dir(dir: &Path) {
+    let _ = tokio::fs::remove_dir(dir).await;
+}
+
 async fn remove_dir_if_exists(path: &Path) -> std::io::Result<()> {
     match tokio::fs::remove_dir_all(path).await {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
@@ -579,6 +904,7 @@ mod tests {
                     storage_class: "local".into(),
                     access_mode: "ReadWriteOnce".into(),
                     reclaim_retain: *retain,
+                    nfs: None,
                 })
                 .collect(),
             ..Default::default()
@@ -590,7 +916,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = VolumeManager::new(tmp.path(), None);
         let db = spec("db", &[("data", true), ("scratch", false)]);
-        mgr.provision([&db]).await.unwrap();
+        assert!(mgr.provision([&db]).await.is_empty());
         let data = volume_path(tmp.path(), "db", "data");
         let scratch = volume_path(tmp.path(), "db", "scratch");
         std::fs::write(data.join("table"), "rows").unwrap();
@@ -598,7 +924,7 @@ mod tests {
         mgr.create_snapshot("db", "scratch").await.unwrap();
 
         // Provisioning again keeps the data.
-        mgr.provision([&db]).await.unwrap();
+        assert!(mgr.provision([&db]).await.is_empty());
         assert_eq!(std::fs::read_to_string(data.join("table")).unwrap(), "rows");
         mgr.reclaim([&db]).await.unwrap();
         assert!(scratch.is_dir());
@@ -625,13 +951,81 @@ mod tests {
         assert_eq!(std::fs::read_to_string(data.join("table")).unwrap(), "rows");
 
         // A retained volume comes back with its data.
-        mgr.provision([&db]).await.unwrap();
+        assert!(mgr.provision([&db]).await.is_empty());
         assert_eq!(std::fs::read_to_string(data.join("table")).unwrap(), "rows");
 
-        assert!(matches!(
-            mgr.provision([&spec("db", &[("../x", true)])]).await,
-            Err(VolumeError::InvalidName(_))
-        ));
+        let waiting = mgr.provision([&spec("db", &[("../x", true)])]).await;
+        assert!(waiting["db"].contains("volume name"), "{waiting:?}");
+    }
+
+    #[tokio::test]
+    async fn volumes_that_cannot_be_set_up_wait_and_nfs_has_no_snapshots() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let tmp = tempfile::tempdir().unwrap();
+        let server_down = Arc::new(AtomicBool::new(true));
+        let down = server_down.clone();
+        let runner = Arc::new(runner::mock::MockRunner::new(move |command| {
+            if command.starts_with("mount.nfs") && down.load(Ordering::SeqCst) {
+                Err("mount.nfs: Connection refused".into())
+            } else {
+                Ok(String::new())
+            }
+        }));
+        let mgr = VolumeManager::with_storage(tmp.path(), None, None, runner.clone()).unwrap();
+        let mut db = spec("db", &[("data", true)]);
+        db.volumes[0].storage_class = "zfs".into();
+        let mut web = spec("web", &[("media", true)]);
+        web.volumes[0].storage_class = "shared".into();
+        web.volumes[0].nfs = Some(crate::proto::NfsVolumeSource {
+            server: "nfs.test".into(),
+            path: "/export".into(),
+            options: vec!["hard".into()],
+        });
+
+        let waiting = mgr.provision([&db, &web]).await;
+        assert!(waiting["db"].contains("ZFS parent dataset"), "{waiting:?}");
+        assert!(waiting["web"].contains("Connection refused"), "{waiting:?}");
+        assert!(mgr.retry_at.lock().unwrap().is_some());
+
+        server_down.store(false, Ordering::SeqCst);
+        assert!(mgr.provision([&web]).await.is_empty());
+        assert!(mgr.retry_at.lock().unwrap().is_none());
+        let target = tmp.path().join("nfs-volumes/web/media");
+        assert!(
+            runner.calls().contains(&format!(
+                "mount.nfs nfs.test:/export/web/media {} -o hard,nosuid,nodev",
+                target.display()
+            )),
+            "{:?}",
+            runner.calls()
+        );
+        assert_eq!(mgr.roots().host_path("web", &web.volumes[0]), Some(target));
+
+        for refused in [
+            mgr.create_snapshot("web", "media").await.map(|_| ()),
+            mgr.list_snapshots("web", "media").await.map(|_| ()),
+            mgr.restore_snapshot("web", "media", "20240101T000000Z")
+                .await
+                .map(|_| ()),
+            mgr.delete_snapshot("web", "media", "20240101T000000Z")
+                .await
+                .map(|_| ()),
+        ] {
+            assert!(
+                matches!(&refused, Err(VolumeError::Refused(e)) if e.contains("no snapshots")),
+                "{refused:?}"
+            );
+        }
+        // NFS data is never deleted: unassigned, the volume is unmounted.
+        mgr.reclaim([]).await.unwrap();
+        assert!(
+            !runner
+                .calls()
+                .iter()
+                .any(|c| c.starts_with("rm") || c.contains("destroy")),
+            "{:?}",
+            runner.calls()
+        );
     }
 
     #[tokio::test]
@@ -639,7 +1033,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = VolumeManager::new(tmp.path(), None);
         let db = spec("db", &[("data", true)]);
-        mgr.provision([&db]).await.unwrap();
+        assert!(mgr.provision([&db]).await.is_empty());
         mgr.create_snapshot("db", "data").await.unwrap();
         std::fs::create_dir_all(mgr.incoming_dir("db")).unwrap();
         mgr.protect("db", Duration::from_secs(600));
@@ -661,9 +1055,11 @@ mod tests {
     async fn snapshots_restore_and_delete() {
         let tmp = tempfile::tempdir().unwrap();
         let mgr = VolumeManager::new(tmp.path(), None);
-        mgr.provision([&spec("db", &[("data", true)])])
-            .await
-            .unwrap();
+        assert!(
+            mgr.provision([&spec("db", &[("data", true)])])
+                .await
+                .is_empty()
+        );
         let data = volume_path(tmp.path(), "db", "data");
         std::fs::write(data.join("f"), "one").unwrap();
 

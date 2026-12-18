@@ -202,6 +202,28 @@ fn agent_rejects_invalid_server_address() {
 }
 
 #[test]
+fn agent_rejects_invalid_zfs_parent_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    ekafleet()
+        .args([
+            "agent",
+            "--join",
+            "127.0.0.1:7400",
+            "--token",
+            "tok",
+            "--data-dir",
+            dir.path().to_str().unwrap(),
+            "--zfs-parent-dataset",
+            "tank/../etc",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "invalid ZFS parent dataset 'tank/../etc'",
+        ));
+}
+
+#[test]
 fn agent_rejects_missing_ca_cert_file() {
     let dir = tempfile::tempdir().unwrap();
     ekafleet()
