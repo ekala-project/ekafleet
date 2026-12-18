@@ -393,6 +393,30 @@ Follow-ups:
 
 ---
 
+## Ingress ACME and IPv6 (Done)
+
+- [x] ACME certificates for ingress routes: `tls.acme = true` has the leader
+  order the route host's certificate over HTTP-01 from the fleet's `acme`
+  directory (`AcmeManager`, `src/server/acme.rs`). Challenges ride the
+  IngressUpdate and are answered by every ingress proxy on plain HTTP
+  (`src/proxy/listener.rs`); certificates are sealed as `_fleet` `acme.*`
+  secrets, renewed at two thirds of their validity, resumed across leader
+  changes and reported by `ekafleet certificates` / `GET /v1/certificates`.
+  `acme` VM test against pebble, including renewal.
+- [x] IPv6: dual-stack and IPv6-only WireGuard underlays (`--advertise-addr`
+  takes several addresses), `[addr]:port` external services with AAAA
+  records, the proxy listening on `[::]` by default, and policy-protected ports
+  closed to IPv6 as well. `ipv6` VM test.
+
+Follow-ups:
+- Only HTTP-01: no DNS-01 (so no wildcard hosts) and no TLS-ALPN-01.
+- No external account binding (EAB), so CAs that require it cannot be used.
+- No revocation of replaced or removed ACME certificates.
+- The mesh overlay, namespace networks and the server's default listen
+  address stay IPv4.
+
+---
+
 ## Corrections to prior/agent-reported findings (do not re-file)
 
 - **OCI parse panics** (`src/agent/oci/manifest.rs`) are inside `#[cfg(test)]`
