@@ -268,6 +268,10 @@ impl FleetState {
                 .and_then(|ds| ds.services.iter_mut().find(|s| s.name == cmd.service_name))
             {
                 svc.store_path = cmd.store_path.clone();
+                // As the agent does: a native service runs its version.
+                if svc.container_image.is_empty() && !cmd.store_path.is_empty() {
+                    svc.command = cmd.store_path.clone();
+                }
             }
         }
         let msg = ServerMessage {

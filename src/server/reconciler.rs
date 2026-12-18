@@ -773,6 +773,11 @@ async fn send_desired_state(
                     .await
                     .unwrap_or_default()
             };
+            // A native service's version is its command: a node runs the
+            // one it was given, not necessarily the configured one.
+            if node_spec.container_image.is_empty() && !node_spec.store_path.is_empty() {
+                node_spec.command = node_spec.store_path.clone();
+            }
             // Each replica gets its own address in the namespace network.
             if isolated {
                 let holder = namespace_ip_holder(service_name, node);

@@ -1567,6 +1567,11 @@ fn apply_deploy(local: &mut LocalState, cmd: &crate::proto::DeployCommand) -> bo
     match local.desired_services.get_mut(&cmd.service_name) {
         Some(svc) => {
             svc.store_path = cmd.store_path.clone();
+            // A native service's version is its command: run the one
+            // deployed, which may be an earlier one being rolled back to.
+            if svc.container_image.is_empty() && !cmd.store_path.is_empty() {
+                svc.command = cmd.store_path.clone();
+            }
             true
         }
         None => false,
@@ -1588,11 +1593,43 @@ mod tests {
         assert!(!apply_deploy(&mut local, &cmd));
         assert!(local.desired_services.is_empty());
 
-        local
-            .desired_services
-            .insert("web".into(), crate::proto::ServiceSpec::default());
+        local.desired_services.insert(
+            "web".into(),
+            crate::proto::ServiceSpec {
+                command: "/nix/store/old".into(),
+                store_path: "/nix/store/old".into(),
+                ..Default::default()
+            },
+        );
         assert!(apply_deploy(&mut local, &cmd));
         assert_eq!(local.desired_services["web"].store_path, "/nix/store/new");
+        // The unit runs the deployed version, including on a rollback.
+        assert_eq!(local.desired_services["web"].command, "/nix/store/new");
+        let back = crate::proto::DeployCommand {
+            store_path: "/nix/store/old".into(),
+            ..cmd.clone()
+        };
+        assert!(apply_deploy(&mut local, &back));
+        assert_eq!(local.desired_services["web"].command, "/nix/store/old");
+    }
+
+    #[test]
+    fn a_deploy_leaves_a_container_service_command_alone() {
+        let mut local = LocalState::default();
+        local.desired_services.insert(
+            "api".into(),
+            crate::proto::ServiceSpec {
+                container_image: "ghcr.io/org/api@sha256:abc".into(),
+                command: "serve".into(),
+                ..Default::default()
+            },
+        );
+        let cmd = crate::proto::DeployCommand {
+            service_name: "api".into(),
+            ..Default::default()
+        };
+        assert!(apply_deploy(&mut local, &cmd));
+        assert_eq!(local.desired_services["api"].command, "serve");
     }
 
     #[tokio::test]
