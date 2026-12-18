@@ -185,25 +185,21 @@ fn namespace_of(namespace: &str) -> Option<String> {
     (!crate::agent::netns::is_default_namespace(namespace)).then(|| namespace.to_string())
 }
 
-/// The cgroup of the unit running `service`, in the default slice or the
-/// one units with resource controls use.
+/// The cgroup holding every process of `service`: the unit running it, in
+/// the default slice or the one units with resource controls use, or the
+/// service's own slice, which also holds its sidecars.
 pub fn service_cgroup(root: &Path, service: &str) -> Option<Cgroup> {
     use std::os::unix::fs::MetadataExt;
     if crate::ca::validate_identity_name(service).is_err() {
         return None;
     }
-    let unit = format!("ekafleet-{service}.service");
-    ["system.slice", "system.slice/system-ekafleet.slice"]
-        .iter()
-        .find_map(|slice| {
-            let path = format!("{slice}/{unit}");
-            let meta = std::fs::metadata(root.join(&path)).ok()?;
-            meta.is_dir().then(|| Cgroup {
-                level: path.split('/').count(),
-                path,
-                inode: meta.ino(),
-            })
-        })
+    let path = crate::agent::supervisor::service_cgroup_path(root, service)?;
+    let meta = std::fs::metadata(root.join(&path)).ok()?;
+    meta.is_dir().then(|| Cgroup {
+        level: path.split('/').count(),
+        path,
+        inode: meta.ino(),
+    })
 }
 
 /// A ruleset that removes the table.
@@ -496,5 +492,32 @@ mod tests {
             })
         );
         assert!(service_cgroup(root.path(), "../etc").is_none());
+
+        // With sidecars, the service's slice holds them all.
+        let slice = "system.slice/system-ekafleet.slice/system-ekafleet-db.slice";
+        std::fs::create_dir_all(root.path().join(slice).join("ekafleet-db.service")).unwrap();
+        std::fs::create_dir_all(root.path().join(slice).join("ekafleet-db@proxy.service")).unwrap();
+        let found = service_cgroup(root.path(), "db").unwrap();
+        assert_eq!((found.path.as_str(), found.level), (slice, 3));
+        let ruleset = render(
+            false,
+            &[],
+            &[(
+                &EgressPolicy {
+                    service: "db".into(),
+                    namespace: String::new(),
+                    rules: vec![crate::proto::EgressRuleSpec {
+                        dest_cidr: "10.0.0.0/8".into(),
+                        dest_ports: vec![],
+                        allow: true,
+                    }],
+                },
+                &found,
+            )],
+        );
+        assert!(
+            ruleset.contains(&format!("socket cgroupv2 level 3 \"{slice}\"")),
+            "{ruleset}"
+        );
     }
 }

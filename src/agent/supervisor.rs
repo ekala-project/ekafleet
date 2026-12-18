@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::proto::ServiceSpec;
@@ -22,6 +22,11 @@ pub enum SupervisorError {
 /// Both modes produce `ekafleet-{name}.service` units under the same
 /// cgroup hierarchy, preserving workload attestation, journald logging,
 /// and lifecycle hook semantics.
+///
+/// A native service's sidecars run as `ekafleet-{name}@{sidecar}.service`
+/// units bound to the main one (`BindsTo=`, `PartOf=`, `After=`), and the
+/// main unit and its sidecars share a slice of their own,
+/// [`service_slice_name`], which carries the service's resource limits.
 pub struct Supervisor {
     unit_dir: PathBuf,
     /// Directory holding indirect Nix GC roots for deployed service closures,
@@ -42,6 +47,10 @@ struct UnitState {
     /// For container services: the resolved image digest.
     version_key: String,
     running: bool,
+    /// Names of the sidecars whose units are installed.
+    sidecars: BTreeSet<String>,
+    /// Whether the service's own slice unit is installed.
+    slice: bool,
 }
 
 /// Where unit files are linked for systemd to load.
@@ -80,11 +89,27 @@ impl Supervisor {
             Err(e) => return Err(e.into()),
         };
 
+        let mut files = Vec::new();
         while let Some(entry) = entries.next_entry().await? {
-            let file_name = entry.file_name();
-            let Some(unit_name) = file_name.to_str() else {
-                continue;
-            };
+            if let Some(unit_name) = entry.file_name().to_str() {
+                files.push((unit_name.to_string(), entry.path()));
+            }
+        }
+        files.sort();
+
+        // Sidecar units belong to their service's main unit.
+        let mut sidecars: HashMap<String, BTreeSet<String>> = HashMap::new();
+        for (unit_name, _) in &files {
+            if let Some((service, sidecar)) = sidecar_from_unit(unit_name) {
+                sidecars
+                    .entry(service.to_string())
+                    .or_default()
+                    .insert(sidecar.to_string());
+            }
+        }
+
+        for (unit_name, unit_path) in &files {
+            let unit_name = unit_name.as_str();
             let Some(name) = service_name_from_unit(unit_name) else {
                 continue;
             };
@@ -93,9 +118,8 @@ impl Supervisor {
                 continue;
             }
 
-            let unit_path = entry.path();
             let version_key = self
-                .recover_version_key(name, &unit_path)
+                .recover_version_key(name, unit_path)
                 .await
                 .unwrap_or_default();
 
@@ -112,15 +136,38 @@ impl Supervisor {
                 "Re-adopting existing service unit after restart"
             );
 
+            let slice = tokio::fs::try_exists(self.unit_dir.join(service_slice_name(name)))
+                .await
+                .unwrap_or(false);
             self.managed_units.insert(
                 name.to_string(),
                 UnitState {
                     unit_name: unit_name.to_string(),
                     version_key,
                     running,
+                    sidecars: sidecars.remove(name).unwrap_or_default(),
+                    slice,
                 },
             );
             adopted.push(name.to_string());
+        }
+
+        let services: HashSet<&str> = self.managed_units.keys().map(String::as_str).collect();
+        let orphans = orphaned_units(
+            files.iter().map(|(unit_name, _)| unit_name.as_str()),
+            &services,
+        );
+        if !orphans.is_empty() {
+            for unit in &orphans {
+                tracing::info!(unit = %unit, "Removing a unit whose service is gone");
+                if let Err(e) = systemctl(&["stop", unit]).await {
+                    tracing::debug!(unit = %unit, error = %e, "Cannot stop orphaned unit");
+                }
+                self.unlink_unit(unit).await;
+            }
+            if let Err(e) = systemctl(&["daemon-reload"]).await {
+                tracing::warn!(error = %e, "Cannot reload systemd after removing orphaned units");
+            }
         }
 
         Ok(adopted)
@@ -153,7 +200,9 @@ impl Supervisor {
     }
 
     /// Reconcile local services with desired state.
-    /// Starts new services, restarts changed ones, stops removed ones.
+    /// Stops removed services, then restarts changed ones and starts new
+    /// ones, so device instances a removed service held are free before
+    /// the next holder starts.
     ///
     /// Services in `keep` that are not desired are left exactly as they are
     /// (e.g. a container whose new image is still being pulled).
@@ -164,12 +213,39 @@ impl Supervisor {
     ) -> Result<Vec<SupervisorAction>, SupervisorError> {
         let mut actions = Vec::new();
 
-        // Start or update desired services
-        for (name, spec) in desired {
+        // Stop services no longer in desired state
+        let mut to_remove: Vec<String> = self
+            .managed_units
+            .keys()
+            .filter(|name| !desired.contains_key(*name) && !keep.contains(*name))
+            .cloned()
+            .collect();
+        to_remove.sort();
+        for name in to_remove {
+            if let Some(state) = self.managed_units.remove(&name) {
+                tracing::info!(service = %name, "Stopping removed service");
+                self.remove_service(&name, &state).await?;
+                actions.push(SupervisorAction::Stopped(name));
+            }
+        }
+
+        // Services already here first, then new ones.
+        let mut order: Vec<(&String, &ServiceSpec)> = desired.iter().collect();
+        order.sort_by_key(|(name, _)| (!self.managed_units.contains_key(*name), *name));
+        for (name, spec) in order {
+            if !is_service_name(name) {
+                tracing::error!(service = %name, "Refusing to run a service whose name is not a unit name");
+                continue;
+            }
             let unit_name = format!("ekafleet-{name}.service");
             let version_key = version_key_for(spec);
+            let sidecars: BTreeSet<String> = valid_sidecars(spec)
+                .iter()
+                .map(|s| s.name.clone())
+                .collect();
+            let slice = !sidecars.is_empty();
 
-            match self.managed_units.get(name) {
+            match self.managed_units.get(name).cloned() {
                 Some(existing) if existing.version_key == version_key && existing.running => {
                     tracing::debug!(service = %name, "Already up-to-date");
                 }
@@ -179,10 +255,13 @@ impl Supervisor {
                     tracing::info!(service = %name, "Starting adopted service");
                     self.root_service_closure(name, spec).await;
                     self.write_unit_file(&unit_name, spec).await?;
+                    self.drop_stale_units(name, &existing, &sidecars).await;
                     systemctl(&["daemon-reload"]).await?;
                     systemctl(&["start", &unit_name]).await?;
                     if let Some(unit) = self.managed_units.get_mut(name) {
                         unit.running = true;
+                        unit.sidecars = sidecars;
+                        unit.slice = slice;
                     }
                     actions.push(SupervisorAction::Started(name.clone()));
                 }
@@ -194,16 +273,28 @@ impl Supervisor {
                         new = %version_key,
                         "Restarting service (version changed)"
                     );
+                    // A unit moves to another slice only once stopped.
+                    let moves = existing.slice != slice;
+                    if moves && let Err(e) = systemctl(&["stop", &unit_name]).await {
+                        tracing::warn!(service = %name, error = %e, "Cannot stop service before it changes slice");
+                    }
                     self.root_service_closure(name, spec).await;
                     self.write_unit_file(&unit_name, spec).await?;
+                    self.drop_stale_units(name, &existing, &sidecars).await;
                     systemctl(&["daemon-reload"]).await?;
-                    systemctl(&["restart", &unit_name]).await?;
+                    systemctl(&[if moves { "start" } else { "restart" }, &unit_name]).await?;
+                    if existing.slice && !slice {
+                        // The old slice is empty now.
+                        let _ = systemctl(&["stop", &service_slice_name(name)]).await;
+                    }
                     self.managed_units.insert(
                         name.clone(),
                         UnitState {
                             unit_name: unit_name.clone(),
                             version_key,
                             running: true,
+                            sidecars,
+                            slice,
                         },
                     );
                     actions.push(SupervisorAction::Restarted(name.clone()));
@@ -221,6 +312,8 @@ impl Supervisor {
                             unit_name: unit_name.clone(),
                             version_key,
                             running: true,
+                            sidecars,
+                            slice,
                         },
                     );
                     actions.push(SupervisorAction::Started(name.clone()));
@@ -228,28 +321,41 @@ impl Supervisor {
             }
         }
 
-        // Stop services no longer in desired state
-        let to_remove: Vec<String> = self
-            .managed_units
-            .keys()
-            .filter(|name| !desired.contains_key(*name) && !keep.contains(*name))
-            .cloned()
-            .collect();
-
-        for name in to_remove {
-            if let Some(state) = self.managed_units.remove(&name) {
-                tracing::info!(service = %name, "Stopping removed service");
-                // An orphan from before a reboot is no longer loaded.
-                if let Err(e) = systemctl(&["stop", &state.unit_name]).await {
-                    tracing::warn!(service = %name, error = %e, "Cannot stop removed service");
-                }
-                self.remove_unit_file(&state.unit_name).await?;
-                self.remove_gc_root(&name).await;
-                actions.push(SupervisorAction::Stopped(name));
-            }
-        }
-
         Ok(actions)
+    }
+
+    /// Stop and remove a service: its main unit (which takes its
+    /// sidecars down with it), its sidecar units, its slice and its GC
+    /// roots.
+    async fn remove_service(&self, name: &str, state: &UnitState) -> Result<(), SupervisorError> {
+        // An orphan from before a reboot is no longer loaded.
+        if let Err(e) = systemctl(&["stop", &state.unit_name]).await {
+            tracing::warn!(service = %name, error = %e, "Cannot stop removed service");
+        }
+        self.drop_stale_units(name, state, &BTreeSet::new()).await;
+        self.remove_unit_file(&state.unit_name).await?;
+        if state.slice {
+            let _ = systemctl(&["stop", &service_slice_name(name)]).await;
+        }
+        self.remove_gc_root(name).await;
+        Ok(())
+    }
+
+    /// Stop and unlink the sidecar units of `name` that are not in `keep`,
+    /// and its slice unit when no sidecar is kept. The caller reloads
+    /// systemd.
+    async fn drop_stale_units(&self, name: &str, state: &UnitState, keep: &BTreeSet<String>) {
+        for sidecar in state.sidecars.difference(keep) {
+            let unit = sidecar_unit_name(name, sidecar);
+            tracing::info!(service = %name, sidecar = %sidecar, "Removing sidecar");
+            if let Err(e) = systemctl(&["stop", &unit]).await {
+                tracing::debug!(unit = %unit, error = %e, "Cannot stop removed sidecar");
+            }
+            self.unlink_unit(&unit).await;
+        }
+        if state.slice && keep.is_empty() {
+            self.unlink_unit(&service_slice_name(name)).await;
+        }
     }
 
     /// The image reference each managed container service runs, as
@@ -272,6 +378,15 @@ impl Supervisor {
         unit_name: &str,
         spec: &ServiceSpec,
     ) -> Result<(), SupervisorError> {
+        let sidecars = valid_sidecars(spec).len();
+        if sidecars != spec.sidecars.len() {
+            tracing::warn!(
+                service = %spec.name,
+                declared = spec.sidecars.len(),
+                running = sidecars,
+                "Ignoring sidecars that are invalid or belong to a container service"
+            );
+        }
         if is_container_service(spec) {
             self.write_container_unit_file(unit_name, spec).await
         } else {
@@ -279,13 +394,26 @@ impl Supervisor {
         }
     }
 
-    /// Generate a systemd unit file for a native (Nix) process service.
+    /// Generate a systemd unit file for a native (Nix) process service,
+    /// with its sidecars' units and their shared slice first.
     async fn write_native_unit_file(
         &self,
         unit_name: &str,
         spec: &ServiceSpec,
     ) -> Result<(), SupervisorError> {
         tokio::fs::create_dir_all(&self.unit_dir).await?;
+        let sidecars = valid_sidecars(spec);
+        if !sidecars.is_empty() {
+            self.install_unit(&service_slice_name(&spec.name), &slice_unit_content(spec))
+                .await?;
+        }
+        for sidecar in sidecars {
+            self.install_unit(
+                &sidecar_unit_name(&spec.name, &sidecar.name),
+                &sidecar_unit_content(spec, sidecar, &self.volumes_dir),
+            )
+            .await?;
+        }
         self.install_unit(unit_name, &native_unit_content(spec, &self.volumes_dir))
             .await
     }
@@ -327,14 +455,22 @@ impl Supervisor {
     }
 
     async fn remove_unit_file(&self, unit_name: &str) -> Result<(), SupervisorError> {
-        let path = self.unit_dir.join(unit_name);
-        let _ = tokio::fs::remove_file(&path).await;
-
-        let systemd_path = Path::new(SYSTEMD_RUNTIME_UNIT_DIR).join(unit_name);
-        let _ = tokio::fs::remove_file(&systemd_path).await;
-
+        self.unlink_unit(unit_name).await;
         systemctl(&["daemon-reload"]).await?;
         Ok(())
+    }
+
+    /// Remove a unit file and its link, without reloading systemd.
+    async fn unlink_unit(&self, unit_name: &str) {
+        let _ = tokio::fs::remove_file(self.unit_dir.join(unit_name)).await;
+        let systemd_path = Path::new(SYSTEMD_RUNTIME_UNIT_DIR).join(unit_name);
+        // Only a link this agent made.
+        if tokio::fs::symlink_metadata(&systemd_path)
+            .await
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let _ = tokio::fs::remove_file(&systemd_path).await;
+        }
     }
 
     /// Register an indirect GC root for a native service's store path, so
@@ -464,7 +600,7 @@ impl Supervisor {
         }
     }
 
-    /// Check if a specific service is running.
+    /// Check if a specific service's main unit is running.
     pub async fn is_running(&self, service_name: &str) -> bool {
         if let Some(state) = self.managed_units.get(service_name) {
             let result = systemctl(&["is-active", "--quiet", &state.unit_name]).await;
@@ -476,11 +612,40 @@ impl Supervisor {
 
     /// Query the actual systemd state of a managed service.
     /// Returns `ServiceState::Unknown` if the service is not managed.
+    ///
+    /// A running service with sidecars is only as running as its
+    /// sidecars: failed if one failed, starting while one is (re)starting.
     pub async fn service_state(&self, service_name: &str) -> crate::proto::ServiceState {
+        use crate::proto::ServiceState;
         let Some(unit) = self.managed_units.get(service_name) else {
-            return crate::proto::ServiceState::Unknown;
+            return ServiceState::Unknown;
         };
-        query_unit_state(&unit.unit_name).await
+        let main = query_unit_state(&unit.unit_name).await;
+        let mut sidecars = Vec::with_capacity(unit.sidecars.len());
+        if main == ServiceState::ServiceRunning {
+            for sidecar in &unit.sidecars {
+                sidecars.push(query_unit_state(&sidecar_unit_name(service_name, sidecar)).await);
+            }
+        }
+        combined_state(main, &sidecars)
+    }
+}
+
+/// The state of a service from its main unit's and its sidecars'.
+fn combined_state(
+    main: crate::proto::ServiceState,
+    sidecars: &[crate::proto::ServiceState],
+) -> crate::proto::ServiceState {
+    use crate::proto::ServiceState;
+    if main != ServiceState::ServiceRunning {
+        return main;
+    }
+    if sidecars.contains(&ServiceState::ServiceFailed) {
+        ServiceState::ServiceFailed
+    } else if sidecars.iter().all(|s| *s == ServiceState::ServiceRunning) {
+        ServiceState::ServiceRunning
+    } else {
+        ServiceState::ServiceStarting
     }
 }
 
@@ -494,29 +659,26 @@ fn native_unit_content(spec: &ServiceSpec, volumes_dir: &Path) -> String {
     let env_lines = build_env_lines(spec);
     let extra_lines = build_extra_directives(spec);
     let netns_line = build_netns_directive(spec);
-    let mut binds: String = volume_binds(spec, volumes_dir)
-        .into_iter()
-        .map(|(source, dest)| format!("BindPaths={source}:{dest}\n"))
+    let binds = native_binds(spec, volumes_dir);
+    let devices = device_directives(spec, true);
+    // Starting the service starts its sidecars (after it).
+    let wants: String = valid_sidecars(spec)
+        .iter()
+        .map(|s| format!("Wants={}\n", sidecar_unit_name(&spec.name, &s.name)))
         .collect();
-    binds.extend(
-        secrets_bind(spec)
-            .into_iter()
-            .chain(template_binds(spec))
-            .map(|(source, dest)| format!("BindReadOnlyPaths={source}:{dest}\n")),
-    );
 
     let unit_content = format!(
         r#"[Unit]
 Description=ekafleet managed: {name}
 After=network.target
-X-EkafleetVersion={version}
+{wants}X-EkafleetVersion={version}
 
 [Service]
 Type=simple
 ExecStart={command}
 Restart=on-failure
 RestartSec=5
-{netns}{binds}{extra}
+{netns}{binds}{devices}{extra}
 {env}
 
 [Install]
@@ -530,6 +692,325 @@ WantedBy=multi-user.target
         env = env_lines,
     );
     unit_content
+}
+
+/// The volume, secret and template mounts of a native service's units.
+fn native_binds(spec: &ServiceSpec, volumes_dir: &Path) -> String {
+    let mut binds: String = volume_binds(spec, volumes_dir)
+        .into_iter()
+        .map(|(source, dest)| format!("BindPaths={source}:{dest}\n"))
+        .collect();
+    binds.extend(
+        secrets_bind(spec)
+            .into_iter()
+            .chain(template_binds(spec))
+            .map(|(source, dest)| format!("BindReadOnlyPaths={source}:{dest}\n")),
+    );
+    binds
+}
+
+/// The unit of one of a native service's sidecars: bound to the main
+/// unit (started after it, stopped and restarted with it), in the same
+/// slice, network namespace and mounts, with the same devices and the
+/// service's environment under its own.
+fn sidecar_unit_content(
+    spec: &ServiceSpec,
+    sidecar: &crate::proto::SidecarSpec,
+    volumes_dir: &Path,
+) -> String {
+    let main = format!("ekafleet-{}.service", spec.name);
+    let mut stop = stop_directives(spec);
+    if let Some(cg) = &spec.cgroup_controls
+        && !cg.oom_policy.is_empty()
+    {
+        stop.push(format!("OOMPolicy={}", cg.oom_policy));
+    }
+    let mut env: std::collections::BTreeMap<&str, &str> = spec
+        .environment
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    env.extend(
+        sidecar
+            .environment
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str())),
+    );
+    let mut env_lines: Vec<String> = env.into_iter().map(|(k, v)| env_directive(k, v)).collect();
+    env_lines.extend(identity_env(spec).iter().map(|(k, v)| env_directive(k, v)));
+    env_lines.push(env_directive("EKAFLEET_SIDECAR", &sidecar.name));
+    env_lines.extend(device_env(spec).iter().map(|(k, v)| env_directive(k, v)));
+
+    format!(
+        r#"[Unit]
+Description=ekafleet sidecar: {sidecar} of {name}
+BindsTo={main}
+PartOf={main}
+After={main}
+
+[Service]
+Type=simple
+ExecStart={command}
+Restart=always
+RestartSec=5
+Slice={slice}
+{netns}{binds}{devices}{stop}
+{env}
+"#,
+        sidecar = sidecar.name,
+        name = spec.name,
+        command = sidecar.command,
+        slice = service_slice_name(&spec.name),
+        netns = build_netns_directive(spec),
+        binds = native_binds(spec, volumes_dir),
+        devices = device_directives(spec, true),
+        stop = stop.join("\n"),
+        env = env_lines.join("\n"),
+    )
+}
+
+/// The slice a service with sidecars and its sidecars run in, carrying
+/// the service's resource limits for all of them.
+fn slice_unit_content(spec: &ServiceSpec) -> String {
+    let limits = spec
+        .cgroup_controls
+        .as_ref()
+        .map(cgroup_limit_directives)
+        .unwrap_or_default();
+    format!(
+        "[Unit]\nDescription=ekafleet service {name} and its sidecars\n\n[Slice]\n{limits}\n",
+        name = spec.name,
+        limits = limits.join("\n"),
+    )
+}
+
+/// The sidecars of `spec` the agent runs: those of a native service with
+/// a DNS-label name (once each) and a one-line command. The fleet config
+/// is validated; anything else that still arrives is left out.
+fn valid_sidecars(spec: &ServiceSpec) -> Vec<&crate::proto::SidecarSpec> {
+    if spec.sidecars.is_empty() || is_container_service(spec) || !is_service_name(&spec.name) {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    spec.sidecars
+        .iter()
+        .filter(|s| {
+            crate::config::is_dns_label(&s.name)
+                && !s.command.trim().is_empty()
+                && !s.command.chars().any(char::is_control)
+                && seen.insert(s.name.as_str())
+        })
+        .collect()
+}
+
+/// The unit of sidecar `sidecar` of `service`.
+pub fn sidecar_unit_name(service: &str, sidecar: &str) -> String {
+    format!("ekafleet-{service}@{sidecar}.service")
+}
+
+/// The slice of a service with sidecars: a child of
+/// `system-ekafleet.slice`, so the service name is escaped the way
+/// `systemd-escape` would ('-' would otherwise start another level).
+pub fn service_slice_name(service: &str) -> String {
+    let escaped: String = service
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                char::from(b).to_string()
+            } else {
+                format!("\\x{b:02x}")
+            }
+        })
+        .collect();
+    format!("system-ekafleet-{escaped}.slice")
+}
+
+/// The cgroup, below the cgroup root `root`, holding every process of
+/// `service`: its own slice when its main unit runs there (sidecars
+/// included), else the main unit's — in `system-ekafleet.slice` with
+/// resource controls, `system.slice` without.
+pub fn service_cgroup_path(root: &Path, service: &str) -> Option<String> {
+    if !is_service_name(service) {
+        return None;
+    }
+    let unit = format!("ekafleet-{service}.service");
+    let own = format!(
+        "system.slice/system-ekafleet.slice/{}",
+        service_slice_name(service)
+    );
+    if root.join(&own).join(&unit).is_dir() {
+        return Some(own);
+    }
+    ["system.slice", "system.slice/system-ekafleet.slice"]
+        .iter()
+        .map(|slice| format!("{slice}/{unit}"))
+        .find(|path| root.join(path).is_dir())
+}
+
+/// The sidecar and slice units among `unit_names` whose service has no
+/// unit any more.
+fn orphaned_units<'a>(
+    unit_names: impl Iterator<Item = &'a str>,
+    services: &HashSet<&str>,
+) -> Vec<String> {
+    let slices: HashSet<String> = services.iter().map(|s| service_slice_name(s)).collect();
+    unit_names
+        .filter(|unit_name| match sidecar_from_unit(unit_name) {
+            Some((service, _)) => !services.contains(service),
+            None => is_service_slice(unit_name) && !slices.contains(*unit_name),
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `unit_name` is a slice this agent makes for a service.
+fn is_service_slice(unit_name: &str) -> bool {
+    unit_name.starts_with("system-ekafleet-") && unit_name.ends_with(".slice")
+}
+
+/// Whether `name` can be a service's unit name: the characters systemd
+/// allows, without '@' (which separates a service from its sidecars).
+pub fn is_service_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// `(service, sidecar)` of a sidecar unit name,
+/// `ekafleet-<service>@<sidecar>.service`.
+fn sidecar_from_unit(unit_name: &str) -> Option<(&str, &str)> {
+    let (service, sidecar) = unit_name
+        .strip_prefix("ekafleet-")?
+        .strip_suffix(".service")?
+        .split_once('@')?;
+    (is_service_name(service) && crate::config::is_dns_label(sidecar)).then_some((service, sidecar))
+}
+
+/// Device nodes the service may open: its instances and their classes'
+/// shared nodes, sorted. Paths are validated with the fleet config;
+/// anything else that still arrives is left out.
+fn granted_devices(spec: &ServiceSpec) -> Vec<String> {
+    let mut paths: Vec<String> = spec
+        .devices
+        .iter()
+        .filter(|d| crate::config::is_dns_label(&d.resource))
+        .flat_map(|d| d.instances.iter().chain(&d.shared))
+        .filter(|p| crate::config::is_device_path(p))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Device nodes of the machine the service must not reach, sorted.
+fn withheld_devices(spec: &ServiceSpec) -> Vec<String> {
+    let granted = granted_devices(spec);
+    let mut paths: Vec<String> = spec
+        .withheld_devices
+        .iter()
+        .filter(|p| crate::config::is_device_path(p) && !granted.contains(p))
+        .cloned()
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// The device policy of a service on a machine that declares devices
+/// (nothing elsewhere): closed — the standard pseudo devices and
+/// pseudo-terminals only — plus `DeviceAllow=` for each device node the
+/// service holds. The cgroup checks the device numbers, so another
+/// service's instance stays closed however it is reached. When
+/// `hide_withheld` (native units, which see the host's /dev), every other
+/// device node the machine declares is also made inaccessible.
+fn device_directives(spec: &ServiceSpec, hide_withheld: bool) -> String {
+    let granted = granted_devices(spec);
+    let withheld = withheld_devices(spec);
+    if granted.is_empty() && withheld.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("DevicePolicy=closed\nDeviceAllow=char-pts rw\n");
+    out.extend(
+        granted
+            .iter()
+            .map(|path| format!("DeviceAllow={path} rw\n")),
+    );
+    if hide_withheld {
+        out.extend(
+            withheld
+                .iter()
+                .map(|path| format!("InaccessiblePaths=-{path}\n")),
+        );
+    }
+    out
+}
+
+/// `EKAFLEET_DEVICES_<CLASS>` = the service's instances of each class,
+/// comma separated.
+pub fn device_env(spec: &ServiceSpec) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = spec
+        .devices
+        .iter()
+        .filter(|d| crate::config::is_dns_label(&d.resource))
+        .filter_map(|d| {
+            let instances: Vec<&str> = d
+                .instances
+                .iter()
+                .filter(|p| crate::config::is_device_path(p))
+                .map(String::as_str)
+                .collect();
+            (!instances.is_empty()).then(|| {
+                (
+                    crate::config::device_env_var(&d.resource),
+                    instances.join(","),
+                )
+            })
+        })
+        .collect();
+    env.sort();
+    env
+}
+
+/// The workload API socket and the (informational) service name.
+fn identity_env(spec: &ServiceSpec) -> [(String, String); 2] {
+    [
+        (
+            "SPIFFE_ENDPOINT_SOCKET".to_string(),
+            format!("unix://{}", crate::spiffe::socket::DEFAULT_SOCKET_PATH),
+        ),
+        // Informational only: exposes the service name to the workload for
+        // its own logging/config. NOT used for SPIFFE workload attestation —
+        // identity is derived from the process's systemd cgroup, which is not
+        // workload-forgeable.
+        ("EKAFLEET_SERVICE".to_string(), spec.name.clone()),
+    ]
+}
+
+/// An `Environment=` line for `key=value`, quoted when the value needs
+/// it so whitespace, quotes, '%' and control characters stay in the value.
+fn env_directive(key: &str, value: &str) -> String {
+    let assignment = format!("{key}={value}");
+    let plain = assignment
+        .chars()
+        .all(|c| !c.is_whitespace() && !c.is_control() && !matches!(c, '"' | '\'' | '\\' | '%'));
+    if plain {
+        return format!("Environment={assignment}");
+    }
+    let mut quoted = String::with_capacity(assignment.len() + 2);
+    for c in assignment.chars() {
+        match c {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '%' => quoted.push_str("%%"),
+            '\n' => quoted.push_str("\\n"),
+            '\t' => quoted.push_str("\\t"),
+            c if c.is_control() => quoted.push_str(&format!("\\x{:02x}", u32::from(c) & 0xff)),
+            c => quoted.push(c),
+        }
+    }
+    format!("Environment=\"{quoted}\"")
 }
 
 /// The unit file of a container service.
@@ -581,11 +1062,18 @@ fn container_unit_content(spec: &ServiceSpec, volumes_dir: &Path, oci_dir: &Path
             mount.host_path, mount.container_path
         ));
     }
+    // The container's /dev has only what nspawn puts there: held devices
+    // are bound in, and the unit's device policy (which covers nspawn and
+    // the container) allows them.
+    for path in granted_devices(spec) {
+        nspawn_args.push(format!("--bind={path}"));
+    }
 
     let nspawn_cmd = format!("systemd-nspawn {}", nspawn_args.join(" \\\n  "));
 
     let env_lines = build_env_lines(spec);
     let extra_lines = build_extra_directives(spec);
+    let devices = device_directives(spec, false);
 
     let unit_content = format!(
         r#"[Unit]
@@ -601,7 +1089,7 @@ ExecStop=machinectl terminate {machine}
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
-{extra}
+{devices}{extra}
 {env}
 
 [Install]
@@ -654,7 +1142,46 @@ fn version_key_for(spec: &ServiceSpec) -> String {
             .collect();
         key = format!("{key}#volumes={}", mounts.join(","));
     }
+    // Which devices the unit may open (and is kept from) is in the unit.
+    let granted = granted_devices(spec);
+    let withheld = withheld_devices(spec);
+    if !granted.is_empty() || !withheld.is_empty() {
+        let env = device_env(spec);
+        let parts = env
+            .iter()
+            .flat_map(|(k, v)| [k.as_str(), v.as_str()])
+            .chain(granted.iter().map(String::as_str))
+            .chain(["\u{1}"])
+            .chain(withheld.iter().map(String::as_str));
+        key = format!("{key}#devices={}", short_digest(parts));
+    }
+    // Sidecars' commands and environment are in their units.
+    let sidecars = valid_sidecars(spec);
+    if !sidecars.is_empty() {
+        let mut parts: Vec<&str> = Vec::new();
+        for sidecar in sidecars {
+            let mut env: Vec<_> = sidecar.environment.iter().collect();
+            env.sort();
+            parts.extend([sidecar.name.as_str(), sidecar.command.as_str()]);
+            parts.extend(env.into_iter().flat_map(|(k, v)| [k.as_str(), v.as_str()]));
+            parts.push("\u{1}");
+        }
+        key = format!("{key}#sidecars={}", short_digest(parts.into_iter()));
+    }
     key
+}
+
+/// The first 8 bytes of the SHA-256 of `parts`, each NUL-terminated, in hex.
+fn short_digest<'a>(parts: impl Iterator<Item = &'a str>) -> String {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in parts {
+        ctx.update(part.as_bytes());
+        ctx.update(b"\0");
+    }
+    ctx.finish().as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The configured bind mounts of a container service. They are validated with
@@ -780,7 +1307,7 @@ fn service_name_from_unit(unit_name: &str) -> Option<&str> {
     unit_name
         .strip_prefix("ekafleet-")
         .and_then(|s| s.strip_suffix(".service"))
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_service_name(s))
 }
 
 /// Parse the `ExecStart=` value from a systemd unit file's contents. Used as a
@@ -812,27 +1339,16 @@ fn build_netns_directive(spec: &ServiceSpec) -> String {
 
 /// Build environment variable lines for a systemd unit file.
 fn build_env_lines(spec: &ServiceSpec) -> String {
-    let mut env_entries: Vec<String> = spec
-        .environment
-        .iter()
-        .map(|(k, v)| format!("Environment={k}={v}"))
-        .collect();
-
-    // SPIFFE Workload API socket path
-    env_entries.push(format!(
-        "Environment=SPIFFE_ENDPOINT_SOCKET=unix://{}",
-        crate::spiffe::socket::DEFAULT_SOCKET_PATH
-    ));
-    // Informational only: exposes the service name to the workload for its own
-    // logging/config. NOT used for SPIFFE workload attestation — identity is
-    // derived from the process's systemd cgroup, which is not workload-forgeable.
-    env_entries.push(format!("Environment=EKAFLEET_SERVICE={}", spec.name));
-
+    let mut env: Vec<(&String, &String)> = spec.environment.iter().collect();
+    env.sort();
+    let mut env_entries: Vec<String> = env.into_iter().map(|(k, v)| env_directive(k, v)).collect();
+    env_entries.extend(identity_env(spec).iter().map(|(k, v)| env_directive(k, v)));
+    env_entries.extend(device_env(spec).iter().map(|(k, v)| env_directive(k, v)));
     env_entries.join("\n")
 }
 
-/// Build extra systemd directives from lifecycle hooks and cgroup controls.
-fn build_extra_directives(spec: &ServiceSpec) -> String {
+/// How the service's processes are stopped: signal and grace period.
+fn stop_directives(spec: &ServiceSpec) -> Vec<String> {
     let lifecycle = spec.lifecycle.as_ref();
     let stop_signal = lifecycle
         .and_then(|l| {
@@ -846,7 +1362,39 @@ fn build_extra_directives(spec: &ServiceSpec) -> String {
     let grace_period = lifecycle
         .map(|l| l.termination_grace_period_seconds)
         .unwrap_or(30);
+    vec![
+        format!("KillSignal={stop_signal}"),
+        format!("TimeoutStopSec={grace_period}"),
+    ]
+}
 
+/// Cgroup v2 resource limits, for a service's unit or its slice.
+fn cgroup_limit_directives(cg: &crate::proto::CgroupControls) -> Vec<String> {
+    let mut out = Vec::new();
+    if cg.cpu_weight > 0 {
+        out.push(format!("CPUWeight={}", cg.cpu_weight));
+    }
+    if cg.cpu_quota_percent > 0 {
+        out.push(format!("CPUQuota={}%", cg.cpu_quota_percent));
+    }
+    if cg.memory_high_mb > 0 {
+        out.push(format!("MemoryHigh={}M", cg.memory_high_mb));
+    }
+    if cg.memory_max_mb > 0 {
+        out.push(format!("MemoryMax={}M", cg.memory_max_mb));
+    }
+    if cg.io_weight > 0 {
+        out.push(format!("IOWeight={}", cg.io_weight));
+    }
+    if cg.tasks_max > 0 {
+        out.push(format!("TasksMax={}", cg.tasks_max));
+    }
+    out
+}
+
+/// Build extra systemd directives from lifecycle hooks and cgroup controls.
+fn build_extra_directives(spec: &ServiceSpec) -> String {
+    let lifecycle = spec.lifecycle.as_ref();
     let mut extra_directives = Vec::new();
 
     // Post-start hook
@@ -864,30 +1412,21 @@ fn build_extra_directives(spec: &ServiceSpec) -> String {
     }
 
     // Custom kill signal and grace period
-    extra_directives.push(format!("KillSignal={stop_signal}"));
-    extra_directives.push(format!("TimeoutStopSec={grace_period}"));
+    extra_directives.extend(stop_directives(spec));
 
     // Cgroup v2 resource controls
-    if let Some(cg) = &spec.cgroup_controls {
+    if !valid_sidecars(spec).is_empty() {
+        // The service's own slice holds its limits, shared with its
+        // sidecars.
+        extra_directives.push(format!("Slice={}", service_slice_name(&spec.name)));
+        if let Some(cg) = &spec.cgroup_controls
+            && !cg.oom_policy.is_empty()
+        {
+            extra_directives.push(format!("OOMPolicy={}", cg.oom_policy));
+        }
+    } else if let Some(cg) = &spec.cgroup_controls {
         extra_directives.push("Slice=system-ekafleet.slice".to_string());
-        if cg.cpu_weight > 0 {
-            extra_directives.push(format!("CPUWeight={}", cg.cpu_weight));
-        }
-        if cg.cpu_quota_percent > 0 {
-            extra_directives.push(format!("CPUQuota={}%", cg.cpu_quota_percent));
-        }
-        if cg.memory_high_mb > 0 {
-            extra_directives.push(format!("MemoryHigh={}M", cg.memory_high_mb));
-        }
-        if cg.memory_max_mb > 0 {
-            extra_directives.push(format!("MemoryMax={}M", cg.memory_max_mb));
-        }
-        if cg.io_weight > 0 {
-            extra_directives.push(format!("IOWeight={}", cg.io_weight));
-        }
-        if cg.tasks_max > 0 {
-            extra_directives.push(format!("TasksMax={}", cg.tasks_max));
-        }
+        extra_directives.extend(cgroup_limit_directives(cg));
         if !cg.oom_policy.is_empty() {
             extra_directives.push(format!("OOMPolicy={}", cg.oom_policy));
         }
@@ -1378,6 +1917,351 @@ WantedBy=multi-user.target
         assert!(
             container_unit_content(&spec, Path::new(VOLS), Path::new(OCI))
                 .contains(&format!("--bind={VOLS}/db/data:/var/lib/db"))
+        );
+    }
+
+    fn sidecar(name: &str, command: &str) -> crate::proto::SidecarSpec {
+        crate::proto::SidecarSpec {
+            name: name.into(),
+            command: command.into(),
+            environment: HashMap::new(),
+        }
+    }
+
+    fn gpu(instances: &[&str]) -> crate::proto::DeviceAssignment {
+        crate::proto::DeviceAssignment {
+            resource: "gpu".into(),
+            instances: instances.iter().map(|i| i.to_string()).collect(),
+            shared: vec!["/dev/nvidiactl".into()],
+        }
+    }
+
+    #[test]
+    fn sidecar_units_are_bound_to_the_service_and_share_its_context() {
+        let mut spec = native_spec("web", "/nix/store/w/bin/web", "/nix/store/w");
+        spec.namespace = "tenant".into();
+        spec.secrets = vec!["token".into()];
+        spec.templates = vec![crate::proto::TemplateSpec {
+            dest_path: "/etc/web.conf".into(),
+            source: "x".into(),
+            ..Default::default()
+        }];
+        spec.volumes = vec![crate::proto::VolumeMount {
+            name: "data".into(),
+            mount_path: "/var/lib/web".into(),
+            ..Default::default()
+        }];
+        spec.environment.insert("MODE".into(), "prod".into());
+        spec.environment.insert("LEVEL".into(), "info".into());
+        spec.devices = vec![gpu(&["/dev/nvidia1"])];
+        spec.withheld_devices = vec!["/dev/nvidia0".into()];
+        spec.cgroup_controls = Some(crate::proto::CgroupControls {
+            cpu_weight: 200,
+            memory_max_mb: 1024,
+            tasks_max: 50,
+            oom_policy: "stop".into(),
+            ..Default::default()
+        });
+        let mut shipper = sidecar("log-shipper", "/nix/store/s/bin/ship --to collector");
+        shipper.environment.insert("LEVEL".into(), "debug".into());
+        shipper.environment.insert("TARGET".into(), "a b".into());
+        spec.sidecars = vec![shipper.clone()];
+
+        let main = native_unit_content(&spec, Path::new(VOLS));
+        assert!(
+            main.contains("Wants=ekafleet-web@log-shipper.service\n"),
+            "{main}"
+        );
+        assert!(main.contains("Slice=system-ekafleet-web.slice\n"), "{main}");
+        // The limits are the slice's, shared with the sidecars.
+        assert!(
+            !main.contains("CPUWeight") && !main.contains("MemoryMax"),
+            "{main}"
+        );
+        assert!(main.contains("OOMPolicy=stop"));
+
+        let unit = sidecar_unit_content(&spec, &shipper, Path::new(VOLS));
+        for line in [
+            "BindsTo=ekafleet-web.service\n",
+            "PartOf=ekafleet-web.service\n",
+            "After=ekafleet-web.service\n",
+            "ExecStart=/nix/store/s/bin/ship --to collector\n",
+            "Restart=always\n",
+            "Slice=system-ekafleet-web.slice\n",
+            "NetworkNamespacePath=/run/netns/ekafleet-tenant\n",
+            &format!("BindPaths={VOLS}/web/data:/var/lib/web\n"),
+            "BindReadOnlyPaths=/run/ekafleet/secrets/web:/run/secrets\n",
+            "DeviceAllow=/dev/nvidia1 rw\n",
+            "DeviceAllow=/dev/nvidiactl rw\n",
+            "InaccessiblePaths=-/dev/nvidia0\n",
+            "KillSignal=SIGTERM\n",
+            "OOMPolicy=stop\n",
+            "Environment=MODE=prod\n",
+            "Environment=LEVEL=debug\n",
+            "Environment=\"TARGET=a b\"\n",
+            "Environment=EKAFLEET_SERVICE=web\n",
+            "Environment=EKAFLEET_SIDECAR=log-shipper\n",
+            "Environment=EKAFLEET_DEVICES_GPU=/dev/nvidia1",
+        ] {
+            assert!(unit.contains(line), "{line}: {unit}");
+        }
+        let rendered = crate::agent::templates::rendered_path(
+            Path::new(crate::agent::templates::TEMPLATES_DIR),
+            "web",
+            "/etc/web.conf",
+        );
+        assert!(unit.contains(&format!(
+            "BindReadOnlyPaths={}:/etc/web.conf\n",
+            rendered.display()
+        )));
+        assert!(!unit.contains("LEVEL=info") && !unit.contains("[Install]"));
+        // The main process's hooks are its own.
+        assert!(!unit.contains("ExecStartPost") && !unit.contains("X-EkafleetVersion"));
+
+        let slice = slice_unit_content(&spec);
+        assert!(
+            slice.contains("[Slice]\nCPUWeight=200\nMemoryMax=1024M\nTasksMax=50\n"),
+            "{slice}"
+        );
+    }
+
+    #[test]
+    fn service_slices_are_children_of_the_ekafleet_slice() {
+        assert_eq!(service_slice_name("web"), "system-ekafleet-web.slice");
+        assert_eq!(
+            service_slice_name("my-api.v2"),
+            "system-ekafleet-my\\x2dapi\\x2ev2.slice"
+        );
+        assert!(is_service_slice(&service_slice_name("my-api")));
+        assert!(!is_service_slice("system-ekafleet.slice"));
+    }
+
+    #[test]
+    fn only_valid_sidecars_of_native_services_run() {
+        let mut spec = native_spec("web", "/bin/web", "/nix/store/x");
+        spec.sidecars = vec![
+            sidecar("proxy", "/bin/proxy"),
+            sidecar("proxy", "/bin/other"),
+            sidecar("Bad", "/bin/bad"),
+            sidecar("blank", "  "),
+            sidecar("inject", "/bin/x\nExecStartPre=/bin/evil"),
+        ];
+        let names: Vec<&str> = valid_sidecars(&spec)
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, ["proxy"]);
+        let main = native_unit_content(&spec, Path::new(VOLS));
+        assert!(!main.contains("evil") && !main.contains("Bad"));
+
+        // Containers run their own processes.
+        let mut container = container_spec("api", "ghcr.io/org/api@sha256:00");
+        container.sidecars = vec![sidecar("proxy", "/bin/proxy")];
+        assert!(valid_sidecars(&container).is_empty());
+        let unit = container_unit_content(&container, Path::new(VOLS), Path::new(OCI));
+        assert!(!unit.contains("proxy") && !unit.contains("Slice="));
+    }
+
+    #[test]
+    fn sidecars_and_devices_are_part_of_the_version() {
+        let mut spec = native_spec("web", "/bin/web", "/nix/store/x");
+        assert_eq!(version_key_for(&spec), "/nix/store/x");
+        spec.sidecars = vec![sidecar("proxy", "/bin/proxy")];
+        let with_sidecar = version_key_for(&spec);
+        assert!(with_sidecar.starts_with("/nix/store/x#sidecars="));
+        spec.sidecars[0].environment.insert("A".into(), "1".into());
+        let with_env = version_key_for(&spec);
+        assert_ne!(with_sidecar, with_env);
+
+        spec.devices = vec![gpu(&["/dev/nvidia0"])];
+        let with_device = version_key_for(&spec);
+        assert!(with_device.contains("#devices="));
+        spec.devices = vec![gpu(&["/dev/nvidia1"])];
+        assert_ne!(version_key_for(&spec), with_device);
+        // Being kept from devices is part of the unit too.
+        let mut plain = native_spec("api", "/bin/api", "/nix/store/y");
+        plain.withheld_devices = vec!["/dev/nvidia0".into()];
+        assert!(version_key_for(&plain).contains("#devices="));
+    }
+
+    #[test]
+    fn units_open_only_the_devices_they_hold() {
+        let mut spec = native_spec("train", "/bin/train", "/nix/store/x");
+        spec.devices = vec![
+            gpu(&[
+                "/dev/nvidia1",
+                "/dev/nvidia2",
+                "/etc/shadow",
+                "/dev/../etc/x",
+            ]),
+            crate::proto::DeviceAssignment {
+                resource: "Bad Class".into(),
+                instances: vec!["/dev/fpga0".into()],
+                shared: vec![],
+            },
+        ];
+        spec.withheld_devices = vec![
+            "/dev/nvidia0".into(),
+            "/dev/nvidia1".into(),
+            "/dev/fpga0".into(),
+            "/dev/%n".into(),
+        ];
+        let unit = native_unit_content(&spec, Path::new(VOLS));
+        assert!(unit.contains("DevicePolicy=closed\n"));
+        let allowed: Vec<&str> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("DeviceAllow="))
+            .collect();
+        assert_eq!(
+            allowed,
+            [
+                "char-pts rw",
+                "/dev/nvidia1 rw",
+                "/dev/nvidia2 rw",
+                "/dev/nvidiactl rw"
+            ]
+        );
+        let hidden: Vec<&str> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("InaccessiblePaths="))
+            .collect();
+        assert_eq!(hidden, ["-/dev/fpga0", "-/dev/nvidia0"]);
+        assert!(unit.contains("Environment=EKAFLEET_DEVICES_GPU=/dev/nvidia1,/dev/nvidia2\n"));
+        assert!(!unit.contains("shadow") && !unit.contains("%n") && !unit.contains("Bad"));
+
+        // A service holding nothing on the machine opens none of them.
+        let mut web = native_spec("web", "/bin/web", "/nix/store/y");
+        web.withheld_devices = vec!["/dev/nvidia0".into()];
+        let unit = native_unit_content(&web, Path::new(VOLS));
+        assert!(unit.contains(
+            "DevicePolicy=closed\nDeviceAllow=char-pts rw\nInaccessiblePaths=-/dev/nvidia0\n"
+        ));
+        assert!(!unit.contains("EKAFLEET_DEVICES"));
+
+        // Elsewhere, nothing changes.
+        let plain = native_unit_content(&native_spec("web", "/bin/web", "/y"), Path::new(VOLS));
+        assert!(!plain.contains("Device") && !plain.contains("InaccessiblePaths"));
+    }
+
+    #[test]
+    fn containers_get_their_devices_bound_in() {
+        let mut spec = container_spec("infer", "ghcr.io/org/infer@sha256:00");
+        spec.devices = vec![gpu(&["/dev/nvidia1"])];
+        spec.withheld_devices = vec!["/dev/nvidia0".into()];
+        let unit = container_unit_content(&spec, Path::new(VOLS), Path::new(OCI));
+        assert!(unit.contains("--bind=/dev/nvidia1 \\\n"), "{unit}");
+        assert!(unit.contains("--bind=/dev/nvidiactl"));
+        assert!(unit.contains("DevicePolicy=closed\nDeviceAllow=char-pts rw\n"));
+        assert!(unit.contains("DeviceAllow=/dev/nvidia1 rw\n"));
+        assert!(unit.contains("DeviceAllow=/dev/nvidiactl rw\n"));
+        // Its /dev never had the others.
+        assert!(!unit.contains("nvidia0"));
+    }
+
+    #[tokio::test]
+    async fn sidecar_units_are_adopted_with_their_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sv = Supervisor::new(dir.path());
+        tokio::fs::create_dir_all(&sv.unit_dir).await.unwrap();
+        for (file, content) in [
+            (
+                "ekafleet-web.service",
+                "[Unit]\nX-EkafleetVersion=/nix/store/w#sidecars=00\n",
+            ),
+            ("ekafleet-web@proxy.service", "[Service]\n"),
+            ("ekafleet-web@log.service", "[Service]\n"),
+            ("system-ekafleet-web.slice", "[Slice]\n"),
+        ] {
+            tokio::fs::write(sv.unit_dir.join(file), content)
+                .await
+                .unwrap();
+        }
+
+        let adopted = sv.adopt_existing_units().await.unwrap();
+        assert_eq!(adopted, ["web"]);
+        let web = &sv.managed_units["web"];
+        assert_eq!(web.version_key, "/nix/store/w#sidecars=00");
+        assert_eq!(
+            web.sidecars.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["log", "proxy"]
+        );
+        assert!(web.slice);
+        assert!(sv.unit_dir.join("ekafleet-web@proxy.service").exists());
+    }
+
+    #[test]
+    fn units_of_a_service_that_is_gone_are_orphans() {
+        let units = [
+            "ekafleet-web.service",
+            "ekafleet-web@proxy.service",
+            "system-ekafleet-web.slice",
+            "ekafleet-gone@proxy.service",
+            "system-ekafleet-gone.slice",
+            "system-ekafleet-my\\x2dapi.slice",
+            "ekafleet-my-api.service",
+            "ekafleet-my-api@log.service",
+            "system-ekafleet.slice",
+            "sshd.service",
+        ];
+        let services: HashSet<&str> = ["web", "my-api"].into();
+        assert_eq!(
+            orphaned_units(units.into_iter(), &services),
+            ["ekafleet-gone@proxy.service", "system-ekafleet-gone.slice"]
+        );
+    }
+
+    #[test]
+    fn sidecar_unit_names_never_read_as_services() {
+        assert_eq!(service_name_from_unit("ekafleet-web@proxy.service"), None);
+        assert_eq!(
+            sidecar_from_unit("ekafleet-web@proxy.service"),
+            Some(("web", "proxy"))
+        );
+        assert_eq!(sidecar_from_unit("ekafleet-web.service"), None);
+        assert_eq!(sidecar_from_unit("ekafleet-@proxy.service"), None);
+        assert_eq!(sidecar_from_unit("ekafleet-web@Proxy.service"), None);
+        assert!(!is_service_name("web@proxy"));
+        assert!(!is_service_name("a/b"));
+    }
+
+    #[test]
+    fn sidecars_make_the_service_state() {
+        use crate::proto::ServiceState::*;
+        assert_eq!(combined_state(ServiceRunning, &[]), ServiceRunning);
+        assert_eq!(
+            combined_state(ServiceRunning, &[ServiceRunning, ServiceRunning]),
+            ServiceRunning
+        );
+        assert_eq!(
+            combined_state(ServiceRunning, &[ServiceRunning, ServiceStarting]),
+            ServiceStarting
+        );
+        assert_eq!(
+            combined_state(ServiceRunning, &[ServiceStopped]),
+            ServiceStarting
+        );
+        assert_eq!(
+            combined_state(ServiceRunning, &[ServiceStarting, ServiceFailed]),
+            ServiceFailed
+        );
+        assert_eq!(
+            combined_state(ServiceFailed, &[ServiceRunning]),
+            ServiceFailed
+        );
+        assert_eq!(combined_state(ServiceStopped, &[]), ServiceStopped);
+    }
+
+    #[test]
+    fn environment_values_stay_values() {
+        assert_eq!(env_directive("A", "b"), "Environment=A=b");
+        assert_eq!(env_directive("A", "b c"), "Environment=\"A=b c\"");
+        assert_eq!(
+            env_directive("A", "say \"hi\" 50% \\o/"),
+            "Environment=\"A=say \\\"hi\\\" 50%% \\\\o/\""
+        );
+        assert_eq!(
+            env_directive("A", "x\nExecStartPre=/bin/evil"),
+            "Environment=\"A=x\\nExecStartPre=/bin/evil\""
         );
     }
 

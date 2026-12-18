@@ -301,10 +301,18 @@ async fn write_rendered(path: &Path, content: &str, mode: u32) -> Result<bool, s
 pub async fn notify(service: &str, change: &TemplateChange) {
     let unit = format!("ekafleet-{service}.service");
     let commands: Vec<Vec<String>> = match change {
+        // Sidecars restart with the service (`PartOf=`).
         TemplateChange::Restart => vec![vec!["try-restart".into(), unit.clone()]],
+        // Sidecars see the same files: they get the signal too.
         TemplateChange::Signal(signals) => signals
             .iter()
-            .map(|s| vec!["kill".into(), "--signal".into(), s.clone(), unit.clone()])
+            .map(|s| {
+                let mut args = vec!["kill".into(), "--signal".into(), s.clone(), unit.clone()];
+                if super::supervisor::is_service_name(service) {
+                    args.push(super::supervisor::sidecar_unit_name(service, "*"));
+                }
+                args
+            })
             .collect(),
     };
     for args in commands {
