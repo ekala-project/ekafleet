@@ -21,4 +21,5 @@
   ha-cluster = import ./ha-cluster.nix { inherit pkgs lib; };
   standalone-host = import ./standalone-host.nix { inherit pkgs lib; };
   otlp = import ./otlp.nix { inherit pkgs lib; };
+  ha-example = import ./ha-example.nix { inherit pkgs lib; };
 }
