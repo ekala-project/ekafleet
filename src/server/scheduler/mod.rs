@@ -2,6 +2,7 @@
 
 mod constraints;
 mod scoring;
+mod storage;
 #[cfg(test)]
 mod tests;
 
@@ -9,11 +10,12 @@ use std::collections::HashMap;
 
 use crate::config::{
     AffinityConfig, JobType, MachineConfig, NodePoolConfig, ResourceConfig, SchedulerAlgorithm,
-    ServiceConfig,
+    ServiceConfig, StorageKind,
 };
 
 use constraints::{passes_constraints, passes_required_spreads, passes_taints};
 use scoring::{compute_score, find_preemption_candidate};
+pub use storage::{NodeStorage, StorageSupport};
 
 /// Maps (service_name, instance_id) → machine_name for currently-running instances.
 /// Used to provide data-locality scoring for Stateful jobs.
@@ -55,9 +57,16 @@ pub struct ResourceRequirements {
     pub cpu: u64,
     pub memory: u64,
     pub disk: u64,
-    /// Total size of the service's volumes (MB). Counted against a node's
-    /// disk only when the node declares a disk capacity.
+    /// Total size of the service's `local` volumes (MB). Counted against a
+    /// node's disk only when the node declares a disk capacity.
     pub volume_disk: u64,
+    /// Total size of the service's `zfs` volumes (MB), counted against the
+    /// node's zfs capacity.
+    pub zfs_volumes: u64,
+    /// The service has zfs volumes: it needs a node with zfs.
+    pub zfs: bool,
+    /// The service has NFS volumes: it needs a node that mounts NFS.
+    pub nfs: bool,
     pub extended: HashMap<String, u64>,
 }
 
@@ -68,26 +77,38 @@ impl ResourceRequirements {
             memory: resources.memory.as_ref().map(|r| r.request).unwrap_or(0),
             disk: resources.disk.as_ref().map(|r| r.request).unwrap_or(0),
             volume_disk: 0,
+            zfs_volumes: 0,
+            zfs: false,
+            nfs: false,
             extended: resources.extended.clone(),
         }
     }
 
     /// The requirements of a service: its resources plus its volumes.
     pub fn for_service(service: &ServiceConfig) -> Self {
+        let size = |kind| {
+            service
+                .volumes
+                .iter()
+                .filter(|v| v.kind() == kind)
+                .map(|v| v.size_mb)
+                .sum()
+        };
         Self {
-            volume_disk: service.volumes.iter().map(|v| v.size_mb).sum(),
+            volume_disk: size(StorageKind::Local),
+            zfs_volumes: size(StorageKind::Zfs),
+            zfs: storage::needs_zfs(service),
+            nfs: storage::needs_nfs(service),
             ..Self::from_config(&service.resources)
         }
     }
 }
 
 /// Whether a service keeps per-node state that two replicas on one node
-/// would share: a `ReadWriteOnce` volume.
+/// would share: a `ReadWriteOnce` volume on the node (`local` or `zfs`).
+/// Such a service's data moves with it.
 pub fn one_replica_per_node(service: &ServiceConfig) -> bool {
-    service
-        .volumes
-        .iter()
-        .any(|v| v.access_mode == crate::config::VolumeAccessMode::ReadWriteOnce)
+    service.volumes.iter().any(|v| v.per_node())
 }
 
 /// A machine candidate during scheduling with tracked allocated resources.
@@ -106,6 +127,10 @@ struct Candidate {
     pub(crate) assigned_services: Vec<String>,
     pub(crate) extended_resources: HashMap<String, u64>,
     pub(crate) allocated_extended: HashMap<String, u64>,
+    /// What the node reported about its storage; `None` until it has.
+    pub(crate) storage: Option<StorageSupport>,
+    /// Total quota (MB) of the zfs volumes placed here.
+    pub(crate) allocated_zfs: u64,
 }
 
 impl Candidate {
@@ -154,6 +179,7 @@ impl Candidate {
         self.allocated_cpu += reqs.cpu;
         self.allocated_memory += reqs.memory;
         self.allocated_disk += self.disk_for(reqs);
+        self.allocated_zfs += reqs.zfs_volumes;
         for (key, val) in &reqs.extended {
             *self.allocated_extended.entry(key.clone()).or_insert(0) += val;
         }
@@ -165,6 +191,7 @@ impl Candidate {
         self.allocated_cpu = self.allocated_cpu.saturating_sub(reqs.cpu);
         self.allocated_memory = self.allocated_memory.saturating_sub(reqs.memory);
         self.allocated_disk = self.allocated_disk.saturating_sub(self.disk_for(reqs));
+        self.allocated_zfs = self.allocated_zfs.saturating_sub(reqs.zfs_volumes);
         for (key, val) in &reqs.extended {
             if let Some(alloc) = self.allocated_extended.get_mut(key) {
                 *alloc = alloc.saturating_sub(*val);
@@ -186,12 +213,31 @@ impl Candidate {
     }
 }
 
-/// Schedule all services across available machines.
+/// Schedule all services across available machines, none of which has
+/// reported its storage: services with zfs or NFS volumes stay where
+/// `current_placements` has them.
 pub fn schedule(
     services: &HashMap<String, ServiceConfig>,
     machines: &HashMap<String, MachineConfig>,
     node_pools: &HashMap<String, NodePoolConfig>,
     current_placements: &CurrentPlacements,
+) -> PlacementPlan {
+    let mut storage = NodeStorage::default();
+    for ((service, _), node) in current_placements {
+        storage.hold(service, node);
+    }
+    schedule_with_storage(services, machines, node_pools, current_placements, &storage)
+}
+
+/// [`schedule`], placing zfs and NFS volumes on the nodes whose `storage`
+/// can hold them. A node that has not reported its storage keeps only the
+/// services `storage` says it holds.
+pub fn schedule_with_storage(
+    services: &HashMap<String, ServiceConfig>,
+    machines: &HashMap<String, MachineConfig>,
+    node_pools: &HashMap<String, NodePoolConfig>,
+    current_placements: &CurrentPlacements,
+    storage: &NodeStorage,
 ) -> PlacementPlan {
     let mut candidates: Vec<Candidate> = machines
         .iter()
@@ -220,6 +266,8 @@ pub fn schedule(
                 allocated_disk: 0,
                 assigned_services: Vec::new(),
                 allocated_extended: HashMap::new(),
+                storage: storage.get(name).cloned(),
+                allocated_zfs: 0,
             }
         })
         .collect();
@@ -269,6 +317,8 @@ pub fn schedule(
         let scheduling = &service_cfg.scheduling;
         let reqs = ResourceRequirements::for_service(service_cfg);
         let exclusive = one_replica_per_node(service_cfg);
+        let storage_refusal =
+            |c: &Candidate| storage::refusal(c, &reqs, storage.holds(service_name, &c.name));
 
         // Expand pool preference into a synthetic affinity
         let mut affinities = scheduling.affinity.clone();
@@ -297,6 +347,17 @@ pub fn schedule(
                     .filter(|(_, c)| passes_taints(c, &scheduling.tolerations))
                     .filter(|(_, c)| {
                         passes_required_spreads(c, &scheduling.spread, service_name, &candidates)
+                    })
+                    .filter(|(_, c)| match storage_refusal(c) {
+                        None => true,
+                        Some(why) => {
+                            blocked.push(BlockedPlacement {
+                                service_name: service_name.to_string(),
+                                instance_id: format!("{}-{}", service_name, c.name),
+                                reason: format!("{} {why}", c.name),
+                            });
+                            false
+                        }
                     })
                     .filter(|(_, c)| c.has_resources_for(&reqs))
                     .map(|(i, _)| i)
@@ -337,6 +398,7 @@ pub fn schedule(
                             !exclusive || !c.assigned_services.iter().any(|s| s == service_name)
                         })
                         .filter(|(_, c)| c.has_resources_for(&reqs))
+                        .filter(|(_, c)| storage_refusal(c).is_none())
                         .map(|(i, _)| i)
                         .collect();
 
@@ -355,6 +417,7 @@ pub fn schedule(
                                 .assigned_services
                                 .iter()
                                 .any(|s| s == service_name))
+                            && storage_refusal(&candidates[preempt_idx]).is_none()
                         {
                             for ev in &evicted {
                                 preemptions.push(ev.clone());
@@ -378,10 +441,24 @@ pub fn schedule(
                             replica,
                             "No machines satisfy constraints"
                         );
+                        // Say which nodes the volumes ruled out.
+                        let refusals: Vec<String> = candidates
+                            .iter()
+                            .filter(|c| {
+                                passes_constraints(c, &scheduling.constraints, service_name)
+                                    && passes_taints(c, &scheduling.tolerations)
+                            })
+                            .filter_map(|c| Some(format!("{} {}", c.name, storage_refusal(c)?)))
+                            .collect();
+                        let reason = if refusals.is_empty() {
+                            "no feasible machines".to_string()
+                        } else {
+                            format!("no feasible machines; {}", refusals.join("; "))
+                        };
                         blocked.push(BlockedPlacement {
                             service_name: service_name.to_string(),
                             instance_id,
-                            reason: "no feasible machines".to_string(),
+                            reason,
                         });
                         continue;
                     }

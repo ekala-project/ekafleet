@@ -1,5 +1,6 @@
 //! Volume snapshot RPCs: routed to the node holding the volume, which
-//! snapshots it locally (see `agent::storage`).
+//! snapshots it locally (see `agent::storage`). NFS volumes have no
+//! snapshots: their data is on the NFS server.
 
 #![allow(clippy::result_large_err)] // tonic::Status, as in every gRPC handler
 
@@ -52,6 +53,9 @@ impl FleetControlService {
         }
         self.require_service_access(&request, &req.service_name)
             .await?;
+        if !list {
+            self.refuse_nfs(&req).await?;
+        }
 
         let nodes = self.snapshot_nodes(&req, list).await?;
         let mut snapshots = Vec::new();
@@ -89,6 +93,32 @@ impl FleetControlService {
             snapshots.extend(result?);
         }
         Ok(VolumeSnapshotResponse { snapshots })
+    }
+
+    /// Refuse to snapshot a volume the current configuration puts on NFS.
+    async fn refuse_nfs(&self, req: &VolumeSnapshotRequest) -> Result<(), Status> {
+        let Some(config) = self
+            .raft_state
+            .current_config()
+            .await
+            .and_then(|revision| revision.config().ok())
+        else {
+            return Ok(());
+        };
+        let volume = config
+            .services
+            .get(&req.service_name)
+            .and_then(|s| s.volumes.iter().find(|v| v.name == req.volume_name));
+        match volume {
+            Some(v) if v.kind() == crate::config::StorageKind::Nfs => {
+                Err(Status::failed_precondition(format!(
+                    "volume '{}' of service '{}' is on NFS (storage class '{}'): \
+                     nfs volumes have no snapshots; snapshot the export on the NFS server",
+                    v.name, req.service_name, v.storage_class
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The node(s) to ask: the one named, else the nodes running the

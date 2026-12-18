@@ -1483,3 +1483,233 @@ fn affinities_take_in_and_not_in() {
         assert_eq!(nodes, expect, "affinity {op} {value}");
     }
 }
+
+fn classed_volume_service(
+    replicas: u32,
+    class: &str,
+    access_mode: &str,
+    size_mb: u64,
+) -> ServiceConfig {
+    let mut service = volume_service(replicas, access_mode, size_mb);
+    service.volumes[0].storage_class = class.into();
+    service
+}
+
+fn zfs_node(capacity_mb: u64) -> StorageSupport {
+    StorageSupport {
+        zfs_capacity_mb: Some(capacity_mb),
+        zfs_error: None,
+        nfs: false,
+    }
+}
+
+fn nfs_node() -> StorageSupport {
+    StorageSupport {
+        nfs: true,
+        ..Default::default()
+    }
+}
+
+fn nodes_of(plan: &PlacementPlan) -> Vec<&str> {
+    let mut nodes: Vec<&str> = plan
+        .placements
+        .iter()
+        .map(|p| p.machine_name.as_str())
+        .collect();
+    nodes.sort();
+    nodes
+}
+
+#[test]
+fn zfs_volumes_go_to_nodes_with_zfs_and_room() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("plain", 4000, 8192, vec![]),
+        make_machine("small", 4000, 8192, vec![]),
+        make_machine("tank", 4000, 8192, vec![]),
+        make_machine("silent", 4000, 8192, vec![]),
+    ]
+    .into();
+    let mut storage = NodeStorage::default();
+    storage.insert("plain", StorageSupport::default());
+    storage.insert("small", zfs_node(1000));
+    storage.insert("tank", zfs_node(5000));
+    let current = CurrentPlacements::new();
+
+    let services = [(
+        "db".to_string(),
+        classed_volume_service(1, "zfs", "ReadWriteOnce", 2048),
+    )]
+    .into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &current, &storage);
+    assert_eq!(nodes_of(&plan), ["tank"]);
+
+    // The quotas placed on a node add up: a second service no longer fits.
+    let services = [
+        (
+            "db".to_string(),
+            classed_volume_service(1, "zfs", "ReadWriteOnce", 3000),
+        ),
+        (
+            "logs".to_string(),
+            classed_volume_service(1, "zfs", "ReadWriteOnce", 3000),
+        ),
+    ]
+    .into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &current, &storage);
+    assert_eq!(plan.placements.len(), 1, "{plan:?}");
+    assert_eq!(plan.placements[0].machine_name, "tank");
+    let reason = &plan.blocked[0].reason;
+    for expected in [
+        "plain has no zfs parent dataset",
+        "small has 1000 MB of 1000 MB zfs capacity left, the zfs volumes need 3000 MB",
+        "tank has 2000 MB of 5000 MB zfs capacity left",
+        "silent has not reported its storage yet",
+    ] {
+        assert!(
+            reason.contains(expected),
+            "missing {expected:?} in {reason}"
+        );
+    }
+
+    // Local volumes do not count against zfs capacity, nor zfs volumes
+    // against the declared disk.
+    let mut disk = make_machine("disk", 4000, 8192, vec![]);
+    disk.1.capacity.disk = 1000;
+    let machines: HashMap<String, MachineConfig> = [disk].into();
+    let mut storage = NodeStorage::default();
+    storage.insert("disk", zfs_node(4000));
+    let services = [(
+        "db".to_string(),
+        classed_volume_service(1, "zfs", "ReadWriteOnce", 3000),
+    )]
+    .into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &current, &storage);
+    assert_eq!(nodes_of(&plan), ["disk"]);
+}
+
+#[test]
+fn a_broken_zfs_parent_dataset_takes_no_volumes() {
+    let machines: HashMap<String, MachineConfig> =
+        [make_machine("tank", 4000, 8192, vec![])].into();
+    let mut storage = NodeStorage::default();
+    storage.insert(
+        "tank",
+        (&crate::proto::StorageCapabilities {
+            zfs: Some(crate::proto::ZfsCapability {
+                parent_dataset: "tank/ek".into(),
+                free_mb: 0,
+                capacity_mb: 0,
+                error: "dataset does not exist".into(),
+            }),
+            nfs: false,
+        })
+            .into(),
+    );
+    let services = [(
+        "db".to_string(),
+        classed_volume_service(1, "zfs", "ReadWriteOnce", 100),
+    )]
+    .into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &HashMap::new(), &storage);
+    assert!(plan.placements.is_empty());
+    assert!(
+        plan.blocked[0]
+            .reason
+            .contains("tank cannot use its zfs parent dataset: dataset does not exist"),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn unreported_storage_keeps_what_runs_there() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("node-1", 4000, 8192, vec![]),
+        make_machine("node-2", 4000, 8192, vec![]),
+    ]
+    .into();
+    let services = [(
+        "db".to_string(),
+        classed_volume_service(1, "zfs", "ReadWriteOnce", 100),
+    )]
+    .into();
+    let current: CurrentPlacements =
+        [(("db".to_string(), "db-0".to_string()), "node-2".to_string())].into();
+    // E.g. right after a server restart, before any heartbeat.
+    let plan = schedule(&services, &machines, &no_pools(), &current);
+    assert_eq!(nodes_of(&plan), ["node-2"]);
+    let plan = schedule(&services, &machines, &no_pools(), &HashMap::new());
+    assert!(plan.placements.is_empty());
+    // Services without zfs or NFS volumes do not care.
+    let services = [("db".to_string(), volume_service(1, "ReadWriteOnce", 100))].into();
+    let plan = schedule(&services, &machines, &no_pools(), &HashMap::new());
+    assert_eq!(plan.placements.len(), 1);
+}
+
+#[test]
+fn nfs_volumes_need_nfs_and_share_nodes() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("node-1", 4000, 8192, vec![]),
+        make_machine("node-2", 4000, 8192, vec![]),
+        make_machine("no-nfs", 4000, 8192, vec![]),
+    ]
+    .into();
+    let mut storage = NodeStorage::default();
+    storage.insert("node-1", nfs_node());
+    storage.insert("node-2", nfs_node());
+    storage.insert("no-nfs", zfs_node(10_000));
+    let current = CurrentPlacements::new();
+
+    // Shared by every replica: several may run on one node, and only
+    // nodes that mount NFS take them.
+    let services = [(
+        "web".to_string(),
+        classed_volume_service(5, "shared", "ReadWriteOnce", 1024),
+    )]
+    .into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &current, &storage);
+    assert_eq!(plan.placements.len(), 5, "{plan:?}");
+    assert!(plan.placements.iter().all(|p| p.machine_name != "no-nfs"));
+    assert!(!one_replica_per_node(&services["web"]));
+
+    // NFS volumes take no disk on the node.
+    let mut tiny = make_machine("tiny", 4000, 8192, vec![]);
+    tiny.1.capacity.disk = 10;
+    let machines: HashMap<String, MachineConfig> = [tiny].into();
+    let mut storage = NodeStorage::default();
+    storage.insert("tiny", nfs_node());
+    let services = [(
+        "web".to_string(),
+        classed_volume_service(1, "shared", "ReadWriteMany", 1024),
+    )]
+    .into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &current, &storage);
+    assert_eq!(nodes_of(&plan), ["tiny"]);
+
+    let mut storage = NodeStorage::default();
+    storage.insert("tiny", StorageSupport::default());
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &current, &storage);
+    assert!(
+        plan.blocked[0].reason.contains("tiny cannot mount NFS"),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn system_jobs_skip_nodes_without_their_storage() {
+    let machines: HashMap<String, MachineConfig> = [
+        make_machine("node-1", 4000, 8192, vec![]),
+        make_machine("node-2", 4000, 8192, vec![]),
+    ]
+    .into();
+    let mut storage = NodeStorage::default();
+    storage.insert("node-1", nfs_node());
+    storage.insert("node-2", StorageSupport::default());
+    let mut agent = classed_volume_service(1, "shared", "ReadWriteMany", 10);
+    agent.scheduling.job_type = JobType::System;
+    let services = [("agent".to_string(), agent)].into();
+    let plan = schedule_with_storage(&services, &machines, &no_pools(), &HashMap::new(), &storage);
+    assert_eq!(nodes_of(&plan), ["node-1"]);
+    assert_eq!(plan.blocked.len(), 1);
+    assert_eq!(plan.blocked[0].instance_id, "agent-node-2");
+    assert!(plan.blocked[0].reason.contains("node-2 cannot mount NFS"));
+}

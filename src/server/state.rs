@@ -78,6 +78,8 @@ struct FleetStateInner {
     /// (node, service) replicas that run but take no traffic: the idle side
     /// of a blue-green cutover.
     hidden: std::collections::HashSet<(String, String)>,
+    /// The storage each node last reported (kept while it is away).
+    storage: HashMap<String, crate::proto::StorageCapabilities>,
 }
 
 struct NodeInfo {
@@ -137,6 +139,7 @@ impl FleetState {
                 assigned: HashMap::new(),
                 joined: Default::default(),
                 hidden: Default::default(),
+                storage: HashMap::new(),
             })),
             reconcile: ReconcileTrigger::new(),
             pending_canaries: super::deployer::PendingCanaryStore::new(),
@@ -461,6 +464,40 @@ impl FleetState {
                 node.available_resources = res;
             }
         }
+    }
+
+    /// Record the storage `node_id` reports. A change in what kind of
+    /// volumes the node can hold (zfs, NFS) reconciles right away, so
+    /// volumes waiting for such a node get placed; capacity changes wait
+    /// for the next periodic reconcile.
+    pub async fn update_storage(&self, node_id: &str, report: crate::proto::StorageCapabilities) {
+        let kinds = |r: &crate::proto::StorageCapabilities| {
+            (
+                r.nfs,
+                r.zfs
+                    .as_ref()
+                    .map(|z| (z.parent_dataset.clone(), z.error.is_empty())),
+            )
+        };
+        let mut state = self.inner.write().await;
+        if !state.nodes.contains_key(node_id) {
+            return;
+        }
+        let changed = state
+            .storage
+            .get(node_id)
+            .is_none_or(|old| kinds(old) != kinds(&report));
+        state.storage.insert(node_id.to_string(), report);
+        drop(state);
+        if changed {
+            tracing::info!(node_id, "Node storage changed");
+            self.reconcile.trigger();
+        }
+    }
+
+    /// The storage every node last reported.
+    pub async fn storage_reports(&self) -> HashMap<String, crate::proto::StorageCapabilities> {
+        self.inner.read().await.storage.clone()
     }
 
     /// Record a node's mesh address once its peer advertisement is accepted.
