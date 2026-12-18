@@ -10,7 +10,10 @@
 //!
 //! - **Ingress**: traffic to a protected service's ports from another node
 //!   (over `wg-fleet`, or into its namespace network) is dropped unless its
-//!   source is listed. Same-node traffic (loopback) is not filtered.
+//!   source is listed. Same-node traffic (loopback) is not filtered. Allowed
+//!   sources are IPv4 (mesh and namespace networks are IPv4), so IPv6
+//!   traffic to those ports is dropped outright: a link-local IPv6 address
+//!   cannot sidestep the source check.
 //! - **Egress**: packets sent by a service's processes, matched by its
 //!   systemd unit's cgroup (`socket cgroupv2`), go through its rules in
 //!   order; unmatched ones are dropped. Loopback and replies on established
@@ -287,6 +290,19 @@ pub fn render(
             "        {to} meta l4proto {{ tcp, udp }} th dport {{ {ports} }}{except} drop comment \"{}\"\n",
             comment(&policy.service)
         ));
+        // `ip daddr`/`ip saddr` match IPv4 only: without this, IPv6 to the
+        // same ports would get past the source check.
+        if namespaced || !sources.is_empty() {
+            let iface = if namespaced {
+                String::new()
+            } else {
+                format!("iifname \"{MESH_IFACE}\" ")
+            };
+            out.push_str(&format!(
+                "        {iface}meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport {{ {ports} }} drop comment \"{}\"\n",
+                comment(&policy.service)
+            ));
+        }
     }
     out.push_str("    }\n");
 
@@ -396,10 +412,20 @@ mod tests {
             ),
             "{ruleset}"
         );
-        // No caller anywhere: nothing from other nodes gets in.
+        // Listed sources are IPv4: IPv6 to the ports is dropped.
+        assert!(
+            ruleset.contains(
+                "iifname \"wg-fleet\" meta nfproto ipv6 meta l4proto { tcp, udp } \
+                 th dport { 5432, 5433 } drop comment \"db\""
+            ),
+            "{ruleset}"
+        );
+        // No caller anywhere: nothing from other nodes gets in, whatever
+        // the family (the rule has no IPv4-only match).
         assert!(ruleset.contains(
             "iifname \"wg-fleet\" meta l4proto { tcp, udp } th dport { 6379 } drop comment \"cache\""
         ), "{ruleset}");
+        assert!(!ruleset.contains("th dport { 6379 } drop comment \"cache\"\n        iifname \"wg-fleet\" meta nfproto ipv6"));
         assert!(!ruleset.contains("junk"));
         assert!(ruleset.contains("policy accept"));
         assert!(!ruleset.contains("policy drop"));
@@ -417,6 +443,12 @@ mod tests {
             ),
             "{ruleset}"
         );
+        // Namespace networks are IPv4: IPv6 (link-local on the bridge) to
+        // the replica's ports is dropped, after loopback is let through.
+        let v6 =
+            "meta nfproto ipv6 meta l4proto { tcp, udp } th dport { 6379 } drop comment \"cache\"";
+        assert!(ruleset.contains(v6), "{ruleset}");
+        assert!(ruleset.find("iif \"lo\" accept") < ruleset.find(v6));
     }
 
     #[test]
