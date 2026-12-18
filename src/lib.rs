@@ -9,6 +9,7 @@ pub mod dns;
 pub mod fsutil;
 pub mod mesh;
 pub mod metrics;
+pub mod oidc;
 pub mod policy;
 pub mod proxy;
 pub mod raft;

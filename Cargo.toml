@@ -93,6 +93,7 @@ openraft = { version = "0.9", features = ["serde", "storage-v2"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "mysql"], default-features = false }
 
 [dev-dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 tempfile = "3"
 assert_cmd = "2"
 predicates = "3"
