@@ -34,7 +34,7 @@ All names are relative to the fleet domain.
 | `<node>.node` | A: the node's mesh address | everyone |
 | `<svc>.service` | A: mesh addresses of nodes with a serving replica; SRV: `<port> <node>.node` per declared port | everyone (default-namespace services) |
 | `<svc>.service` | A: overlay addresses of serving replicas; SRV: `<port> <svc>.service` | nodes running something in the service's namespace |
-| `<name>.external` | A: healthy addresses of the external service; SRV: `<port> <name>.external` | everyone |
+| `<name>.external` | A/AAAA: healthy IPv4/IPv6 addresses of the external service; SRV: `<port> <name>.external` | everyone |
 | `<svc>.<peer>.federation` | A: underlay addresses of the peer's nodes serving the exported service; SRV: `<port> <svc>.<peer>.federation` | everyone |
 
 Namespace records take precedence over fleet-wide records with the same name, and are hidden outside their namespace.
@@ -57,7 +57,7 @@ Services outside the fleet, such as managed databases or SaaS endpoints, can be 
 
 ```nix
 externalServices.orders-db = {
-  addresses = [ "10.0.0.50:5432" "10.0.0.51:5432" ];   # IPv4 ip:port
+  addresses = [ "10.0.0.50:5432" "[2001:db8::50]:5432" ];   # ip:port, IPv6 bracketed
   healthCheck = {
     type = "tcp";        # or "http": GET `path`, passes on 2xx/3xx
     interval = 10;       # seconds (default 10)
@@ -72,6 +72,7 @@ How health checks work:
 - **Failing addresses:** an address that fails two checks in a row is left out of DNS until a check passes again.
 - **When all addresses fail:** the name answers NXDOMAIN.
 - **Without a `healthCheck`:** every address is always served.
+- **IPv6:** IPv4 addresses answer `A` queries and IPv6 addresses `AAAA` queries; a dual-stack service has both. IPv6 addresses are checked over IPv6, so the server needs IPv6 connectivity to them.
 - **Events:** health changes are recorded as `external.unhealthy` and `external.healthy` fleet events, which [event webhooks](../reference/fleet-config.md#eventwebhook) can subscribe to.
 
 ## Federated Services

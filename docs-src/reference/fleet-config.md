@@ -150,7 +150,7 @@ The admin URL (`postgres://…` or `mysql://…`) is set with `ekafleet secret s
 
 ```nix
 externalServices.<name> = {
-  addresses = [ "10.0.0.50:5432" ];  # IPv4 ip:port endpoints (required)
+  addresses = [ "10.0.0.50:5432" ];  # ip:port endpoints, IPv6 as "[2001:db8::50]:5432" (required)
   healthCheck = {                    # optional, checked from the server
     type = "http";                   # "tcp" or "http" (required)
     path = "/health";                # http only (default "/")
@@ -160,7 +160,7 @@ externalServices.<name> = {
 };
 ```
 
-Resolvable as `<name>.external.<domain>`; see [DNS](../operations/dns.md#external-services).
+Resolvable as `<name>.external.<domain>` (`A` for IPv4 addresses, `AAAA` for IPv6 ones); see [DNS](../operations/dns.md#external-services).
 
 ## IdentityConfig
 

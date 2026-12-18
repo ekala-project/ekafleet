@@ -5,7 +5,7 @@
 //! is unreachable. Names outside the fleet domain are forwarded upstream.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
@@ -16,6 +16,7 @@ use crate::proto::{DnsRecord, DnsRecordType};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Records {
     pub a: Vec<Ipv4Addr>,
+    pub aaaa: Vec<Ipv6Addr>,
     /// (port, target name relative to the fleet domain).
     pub srv: Vec<(u16, String)>,
     pub ttl: u32,
@@ -94,6 +95,14 @@ impl DnsResolver {
                             .values
                             .iter()
                             .filter_map(|v| v.parse::<Ipv4Addr>().ok()),
+                    );
+                }
+                Ok(DnsRecordType::Aaaa) => {
+                    entry.aaaa.extend(
+                        record
+                            .values
+                            .iter()
+                            .filter_map(|v| v.parse::<Ipv6Addr>().ok()),
                     );
                 }
                 Ok(DnsRecordType::Srv) => {

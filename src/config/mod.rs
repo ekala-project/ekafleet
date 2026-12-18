@@ -182,7 +182,7 @@ pub struct FederationPeer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExternalServiceConfig {
-    /// `ip:port` endpoints (IPv4).
+    /// `ip:port` endpoints: `203.0.113.5:5432` or `[2001:db8::5]:5432`.
     pub addresses: Vec<String>,
     /// Checked by the server; failing addresses are left out of DNS.
     #[serde(default)]
@@ -192,7 +192,7 @@ pub struct ExternalServiceConfig {
 impl ExternalServiceConfig {
     /// The parsed addresses; [`validate`] rejects configurations where any
     /// does not parse.
-    pub fn endpoints(&self) -> Vec<std::net::SocketAddrV4> {
+    pub fn endpoints(&self) -> Vec<std::net::SocketAddr> {
         self.addresses
             .iter()
             .filter_map(|a| a.parse().ok())
@@ -1698,9 +1698,10 @@ fn validate_external_services(config: &FleetConfig, errors: &mut Vec<String>) {
             errors.push(format!("external service '{name}' needs addresses"));
         }
         for address in &service.addresses {
-            if address.parse::<std::net::SocketAddrV4>().is_err() {
+            if address.parse::<std::net::SocketAddr>().is_err() {
                 errors.push(format!(
-                    "external service '{name}': address '{address}' is not ip:port (IPv4)"
+                    "external service '{name}': address '{address}' is not ip:port \
+                     (IPv6 as [address]:port)"
                 ));
             }
         }
@@ -2379,8 +2380,16 @@ mod nix_module_tests {
         let ok = config(serde_json::json!({
             "orders-db": {"addresses": ["10.0.0.5:5432"], "healthCheck": {"type": "tcp"}},
             "api": {"addresses": ["10.0.0.6:443"], "healthCheck": {"type": "http", "path": "/h"}},
+            "dual": {"addresses": ["10.0.0.7:443", "[2001:db8::7]:443"]},
         }));
         assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+        assert_eq!(
+            ok.external_services["dual"].endpoints(),
+            [
+                "10.0.0.7:443".parse::<std::net::SocketAddr>().unwrap(),
+                "[2001:db8::7]:443".parse().unwrap(),
+            ]
+        );
         assert_eq!(
             ok.external_services["api"]
                 .health_check
@@ -2393,17 +2402,18 @@ mod nix_module_tests {
         let bad = config(serde_json::json!({
             "Bad.Name": {"addresses": ["10.0.0.5:5432"]},
             "empty": {"addresses": []},
-            "host": {"addresses": ["db.example.com:5432", "::1"]},
+            "host": {"addresses": ["db.example.com:5432", "::1", "2001:db8::5:5432"]},
             "kind": {"addresses": ["10.0.0.5:1"], "healthCheck": {"type": "icmp"}},
             "path": {"addresses": ["10.0.0.5:1"], "healthCheck": {"type": "http", "path": "h"}},
             "tcppath": {"addresses": ["10.0.0.5:1"], "healthCheck": {"type": "tcp", "path": "/"}},
             "zero": {"addresses": ["10.0.0.5:1"], "healthCheck": {"type": "tcp", "interval": 0}},
         }));
         let errors = validate(&bad).unwrap_err();
-        assert_eq!(errors.len(), 8, "{errors:#?}");
+        assert_eq!(errors.len(), 9, "{errors:#?}");
         let errors = errors.join("\n");
         for expected in [
             "'Bad.Name': name must be a DNS label",
+            "'2001:db8::5:5432' is not ip:port (IPv6 as [address]:port)",
             "'empty' needs addresses",
             "'db.example.com:5432' is not ip:port",
             "type must be 'tcp' or 'http', not 'icmp'",

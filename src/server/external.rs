@@ -7,7 +7,7 @@
 //! checked yet, and services without a health check, are served as is.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ pub const FAILURES_TO_UNHEALTHY: u32 = 2;
 /// How often due checks are started.
 const TICK: Duration = Duration::from_secs(1);
 
-type Key = (String, SocketAddrV4);
+type Key = (String, SocketAddr);
 
 #[derive(Debug)]
 struct AddressHealth {
@@ -47,7 +47,7 @@ impl ExternalHealth {
     }
 
     /// The addresses of each external service in `config` to publish.
-    pub async fn serving(&self, config: &FleetConfig) -> BTreeMap<String, Vec<SocketAddrV4>> {
+    pub async fn serving(&self, config: &FleetConfig) -> BTreeMap<String, Vec<SocketAddr>> {
         let health = self.inner.lock().await;
         config
             .external_services
@@ -134,7 +134,7 @@ fn http_client() -> HttpClient {
 }
 
 /// Probe `addr` once.
-async fn probe(client: &HttpClient, addr: SocketAddrV4, check: &ExternalHealthCheck) -> bool {
+async fn probe(client: &HttpClient, addr: SocketAddr, check: &ExternalHealthCheck) -> bool {
     let timeout = Duration::from_secs(check.timeout);
     match check.check_type.as_str() {
         "http" => {
@@ -254,7 +254,7 @@ mod tests {
         .unwrap()
     }
 
-    fn addr(s: &str) -> SocketAddrV4 {
+    fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
     }
 
@@ -313,13 +313,14 @@ mod tests {
         assert!(health.inner.lock().await.is_empty());
     }
 
-    #[tokio::test]
-    async fn probes_tcp_and_http() {
+    async fn probes_tcp_and_http_on(bind: &str) {
         let client = http_client();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let std::net::SocketAddr::V4(open) = listener.local_addr().unwrap() else {
-            unreachable!()
+        let Ok(listener) = tokio::net::TcpListener::bind(bind).await else {
+            // No IPv6 loopback in this environment.
+            assert!(bind.starts_with('['), "binding {bind}");
+            return;
         };
+        let open = listener.local_addr().unwrap();
         let tcp = ExternalHealthCheck {
             check_type: "tcp".into(),
             path: None,
@@ -344,13 +345,21 @@ mod tests {
         assert!(probe(&client, open, &http("/ok")).await);
         assert!(!probe(&client, open, &http("/bad")).await);
 
-        let closed = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let std::net::SocketAddr::V4(a) = l.local_addr().unwrap() else {
-                unreachable!()
-            };
-            a
-        };
+        let closed = std::net::TcpListener::bind(bind)
+            .unwrap()
+            .local_addr()
+            .unwrap();
         assert!(!probe(&client, closed, &tcp).await);
+    }
+
+    #[tokio::test]
+    async fn probes_tcp_and_http() {
+        probes_tcp_and_http_on("127.0.0.1:0").await;
+    }
+
+    #[tokio::test]
+    async fn probes_ipv6_addresses() {
+        // `http://[::1]:port/ok`: the address is bracketed in the URI.
+        probes_tcp_and_http_on("[::1]:0").await;
     }
 }

@@ -1350,7 +1350,7 @@ let
     addresses = mkOption {
       type = types.nonEmptyListOf types.str;
       example = [ "10.0.0.50:5432" ];
-      description = "`ip:port` endpoints (IPv4).";
+      description = "`ip:port` endpoints; IPv6 as `[address]:port`.";
     };
     healthCheck = mkOption {
       type = types.nullOr (strictSubmodule {
