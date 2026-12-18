@@ -1,4 +1,5 @@
 pub mod consensus;
+pub mod jobs;
 pub mod state;
 pub mod storage;
 
