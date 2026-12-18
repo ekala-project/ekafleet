@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
+use super::crl::{RevokedSerial, SignedCrl};
 use super::jwt::{JWT_SVID_TTL, JwtSigner};
 use super::root::{CaError, RootCa};
 use super::{CaSigner, SvidSubject};
@@ -40,6 +41,10 @@ enum Request {
         audience: Vec<String>,
     },
     JwtBundle,
+    SignCrls {
+        revoked: Vec<RevokedSerial>,
+        validity_secs: u64,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -58,6 +63,9 @@ enum Response {
     },
     JwtBundle {
         jwks: String,
+    },
+    Crls {
+        crls: Vec<SignedCrl>,
     },
     Error {
         message: String,
@@ -150,6 +158,14 @@ impl CaSigner for DirectCaSigner {
 
     async fn jwt_bundle(&self) -> Result<String, CaError> {
         Ok(self.jwt.jwks())
+    }
+
+    async fn sign_crls(
+        &self,
+        revoked: &[RevokedSerial],
+        validity: std::time::Duration,
+    ) -> Result<Vec<SignedCrl>, CaError> {
+        self.ca.sign_crls(revoked, validity).await
     }
 }
 
@@ -256,6 +272,22 @@ impl CaSigner for RemoteCaSigner {
     async fn jwt_bundle(&self) -> Result<String, CaError> {
         match self.call(&Request::JwtBundle).await? {
             Response::JwtBundle { jwks } => Ok(jwks),
+            Response::Error { message } => Err(CaError::Signing(message)),
+            _ => Err(CaError::Signing("unexpected response type".into())),
+        }
+    }
+
+    async fn sign_crls(
+        &self,
+        revoked: &[RevokedSerial],
+        validity: std::time::Duration,
+    ) -> Result<Vec<SignedCrl>, CaError> {
+        let request = Request::SignCrls {
+            revoked: revoked.to_vec(),
+            validity_secs: validity.as_secs(),
+        };
+        match self.call(&request).await? {
+            Response::Crls { crls } => Ok(crls),
             Response::Error { message } => Err(CaError::Signing(message)),
             _ => Err(CaError::Signing("unexpected response type".into())),
         }
@@ -391,6 +423,20 @@ async fn handle_connection(
             }
         }
         Request::JwtBundle => Response::JwtBundle { jwks: jwt.jwks() },
+        Request::SignCrls {
+            revoked,
+            validity_secs,
+        } => {
+            // A CRL must be short-lived to be useful; refuse anything longer
+            // than a day.
+            let validity = std::time::Duration::from_secs(validity_secs.clamp(60, 86_400));
+            match ca.sign_crls(&revoked, validity).await {
+                Ok(crls) => Response::Crls { crls },
+                Err(e) => Response::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
     };
 
     let resp_bytes = serde_json::to_vec(&resp)?;
@@ -448,6 +494,33 @@ mod tests {
         );
 
         let root = remote.trust_bundle_pem().await.unwrap();
-        assert_eq!(Some(root), keys.0.root_certificate_pem().await);
+        assert_eq!(Some(root.clone()), keys.0.root_certificate_pem().await);
+
+        // CRLs are signed by the daemon's intermediate.
+        let revoked = [RevokedSerial {
+            serial: "01ab".into(),
+            revoked_at: 1_700_000_000,
+        }];
+        let crls = remote
+            .sign_crls(&revoked, crate::ca::crl::CRL_VALIDITY)
+            .await
+            .unwrap();
+        assert_eq!(crls.len(), 1);
+        let roots: Vec<_> = crate::ca::pki::pem_certs(&mut root.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let checked =
+            crate::ca::crl::check_crl(&crls[0].crl_der, &crls[0].issuer_cert_der, &roots).unwrap();
+        assert_eq!(checked.len(), 1);
+        let bad = [RevokedSerial {
+            serial: "xyz".into(),
+            revoked_at: 0,
+        }];
+        assert!(
+            remote
+                .sign_crls(&bad, crate::ca::crl::CRL_VALIDITY)
+                .await
+                .is_err()
+        );
     }
 }

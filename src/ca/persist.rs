@@ -17,6 +17,9 @@ pub(crate) const ROOT_KEY: &str = "ca-key.pem";
 pub(crate) const ROOT_CERT: &str = "ca-cert.pem";
 const INT_KEY: &str = "ca-intermediate-key.pem";
 const INT_CERT: &str = "ca-intermediate-cert.pem";
+/// The intermediate the last rotation replaced, kept to sign its CRL.
+const PREV_INT_KEY: &str = "ca-intermediate-prev-key.pem";
+const PREV_INT_CERT: &str = "ca-intermediate-prev-cert.pem";
 pub(crate) const JWT_KEY: &str = "jwt-signing-key.pk8";
 
 /// Read a (possibly sealed) private key PEM and its certificate. Returns
@@ -59,6 +62,9 @@ pub async fn open_ca(data_dir: &Path, domain: &str) -> anyhow::Result<RootCa> {
         intermediate.as_ref().map(|(_, c)| c.as_str()),
     )
     .await?;
+    if let Some((key, cert)) = read_pair(data_dir, PREV_INT_KEY, PREV_INT_CERT).await? {
+        ca.load_previous_intermediate(&key, &cert).await;
+    }
 
     tokio::fs::create_dir_all(data_dir).await?;
 
@@ -156,6 +162,35 @@ pub async fn persist_intermediate_if_changed(
         .await?;
         crate::fsutil::write_atomic(&data_dir.join(INT_CERT), int_cert.as_bytes(), 0o644).await?;
         tracing::info!("Intermediate CA key and certificate persisted to disk");
+        persist_previous_intermediate(ca, data_dir).await?;
+    }
+    Ok(())
+}
+
+/// Persist the intermediate the current one replaced (for its CRL), or
+/// remove a stale copy when there is none.
+async fn persist_previous_intermediate(ca: &RootCa, data_dir: &Path) -> anyhow::Result<()> {
+    match ca.previous_intermediate_pem().await {
+        Some((cert, key)) => {
+            let key = Zeroizing::new(key);
+            seal::write_maybe_sealed(
+                &data_dir.join(PREV_INT_KEY),
+                key.as_bytes(),
+                "previous intermediate CA key",
+            )
+            .await?;
+            crate::fsutil::write_atomic(&data_dir.join(PREV_INT_CERT), cert.as_bytes(), 0o644)
+                .await?;
+        }
+        None => {
+            for file in [PREV_INT_KEY, PREV_INT_CERT] {
+                match tokio::fs::remove_file(data_dir.join(file)).await {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -241,5 +276,42 @@ mod tests {
             reopened.root_certificate_pem().await,
             ca.root_certificate_pem().await
         );
+    }
+
+    #[tokio::test]
+    async fn rotation_keeps_the_previous_intermediate_for_its_crl() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = open_ca(dir.path(), "test.internal").await.unwrap();
+        let first = ca.intermediate_certificate_pem().await.unwrap();
+        assert!(!dir.path().join(PREV_INT_CERT).exists());
+        // Due (within a week of expiry) but still valid.
+        let soon = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 86_400;
+        ca.set_intermediate_expiry(soon).await;
+        assert!(renew_intermediate_if_due(&ca, dir.path()).await.unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(PREV_INT_CERT)).unwrap(),
+            first
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join(PREV_INT_KEY))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A restart signs CRLs with both again.
+        let reopened = open_ca(dir.path(), "test.internal").await.unwrap();
+        let crls = reopened
+            .sign_crls(&[], crate::ca::crl::CRL_VALIDITY)
+            .await
+            .unwrap();
+        assert_eq!(crls.len(), 2);
     }
 }
