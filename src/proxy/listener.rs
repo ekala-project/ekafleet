@@ -271,15 +271,21 @@ fn is_idempotent(method: &axum::http::Method) -> bool {
     )
 }
 
+/// The host a request is for: its `Host` header, or for HTTP/2 (which
+/// carries it in the `:authority` pseudo-header) its URI's authority.
+fn request_host<B>(req: &axum::http::Request<B>) -> String {
+    req.headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.to_string()))
+        .unwrap_or_default()
+}
+
 /// Handle an incoming proxy request by forwarding it to the resolved upstream.
 /// Preserves HTTP method, headers, and body. Applies circuit breaking and retries.
 async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl IntoResponse {
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let host = request_host(&req);
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| q.to_string());
     let method = req.method().clone();
@@ -521,4 +527,28 @@ async fn forward_request(
         let (parts, body) = resp.into_parts();
         Response::from_parts(parts, Body::new(body))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_host;
+
+    #[test]
+    fn http2_requests_are_routed_by_their_authority() {
+        let http1 = axum::http::Request::builder()
+            .uri("/index.html")
+            .header("host", "www.example.test")
+            .body(())
+            .unwrap();
+        assert_eq!(request_host(&http1), "www.example.test");
+        // HTTP/2 has no Host header, only `:authority`.
+        let http2 = axum::http::Request::builder()
+            .version(axum::http::Version::HTTP_2)
+            .uri("https://www.example.test:8443/index.html")
+            .body(())
+            .unwrap();
+        assert_eq!(request_host(&http2), "www.example.test:8443");
+        let neither = axum::http::Request::builder().uri("/").body(()).unwrap();
+        assert_eq!(request_host(&neither), "");
+    }
 }
