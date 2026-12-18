@@ -1,6 +1,8 @@
+pub mod cloud;
 pub mod cms;
 pub mod der;
 pub mod host_key;
+pub mod http;
 pub mod join_token;
 #[cfg(test)]
 pub(crate) mod testing;
