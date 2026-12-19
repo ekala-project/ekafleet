@@ -105,10 +105,16 @@ pub fn nix32(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Normalise a hash from `nix-store --dump-db` (base-16 SHA-256, or an
-/// already prefixed `sha256:` hash) to `sha256:<nix32>`.
-fn normalise_hash(raw: &str) -> Result<String, CacheError> {
+/// Normalise a SHA-256 hash as Nix prints it (base-16, an already prefixed
+/// `sha256:` hash, or SRI `sha256-<base64>`) to `sha256:<nix32>`.
+pub fn normalise_hash(raw: &str) -> Result<String, CacheError> {
     let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix("sha256-") {
+        return match B64.decode(rest) {
+            Ok(bytes) if bytes.len() == 32 => Ok(format!("sha256:{}", nix32(&bytes))),
+            _ => Err(CacheError::Parse(format!("unrecognised NAR hash {raw}"))),
+        };
+    }
     if let Some(rest) = raw.strip_prefix("sha256:") {
         if rest.len() == 52 && is_nix32(rest) {
             return Ok(raw.to_string());
@@ -396,6 +402,21 @@ mod tests {
         );
         let prefixed = "sha256:1n71v0lypd23hmqq1zbhzcd9v49r8g6n2f0hsyfv99pkgmajraw2";
         assert_eq!(normalise_hash(prefixed).unwrap(), prefixed);
+        let sri = format!(
+            "sha256-{}",
+            B64.encode(
+                (0..32)
+                    .map(|i| u8::from_str_radix(
+                        &"82ab2c557df3a6b49dd7103861cd4339919d1afb70fd80718543b4eb29d8e1d8"
+                            [i * 2..i * 2 + 2],
+                        16
+                    )
+                    .unwrap())
+                    .collect::<Vec<u8>>()
+            )
+        );
+        assert_eq!(normalise_hash(&sri).unwrap(), prefixed);
+        assert!(normalise_hash("sha256-AAAA").is_err());
         assert!(normalise_hash("abc").is_err());
     }
 

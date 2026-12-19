@@ -26,6 +26,7 @@
 - [Cloud Providers](./operations/cloud-providers.md)
 - [DNS & Service Discovery](./operations/dns.md)
 - [High Availability](./operations/high-availability.md)
+- [Upgrading ekafleet](./operations/upgrades.md)
 - [Secrets Management](./operations/secrets.md)
 - [SPIFFE & Workload Identity](./operations/spiffe.md)
 - [Mesh Networking](./operations/mesh.md)

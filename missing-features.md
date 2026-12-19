@@ -38,6 +38,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
+| P2.11 Fleet self-upgrade | Done | `ekafleet upgrade`: signed closure, agents then servers, leader last after a handover; per-host gate + rollback |
 | P3 polish | Done | See list |
 
 ---
@@ -369,6 +370,37 @@ server (`spawn_intermediate_renewal`, `src/ca/persist.rs`). Its key is sealed at
 
 Follow-ups:
 - There is no revocation (CRL/OCSP).
+
+### ~~P2.11 `ekafleet upgrade` only printed manual steps~~ (Done)
+
+**Exists**:
+- `ekafleet upgrade <store-path | flake-ref>` (`cmd_upgrade`,
+  `src/commands.rs`; `handle_upgrade` and `Driver`, `src/server/upgrade.rs`).
+  The leader realises the target, checks its `bin/ekafleet --version`, and
+  serves it from the signed binary cache while the upgrade runs. Agent-only
+  hosts go first in batches (`--max-parallel`), then follower servers' hosts
+  one at a time, then the leader's host after `transfer` moved leadership to
+  an upgraded follower (openraft has no transfer: the leader disables its
+  election timer and asks the follower to stand, `RaftInternal.Elect`).
+- Hosts (`Upgrader`, `src/agent/upgrade.rs`) verify the narinfo signature and
+  NAR hash, arm a transient rollback timer (`ekafleet upgrade-guard`,
+  `run_guard` in `src/upgrade/mod.rs`), add a generation to
+  `/nix/var/nix/profiles/ekafleet` and restart their units. The server
+  confirms a host once it reports the new binary (heartbeat `binary`, and
+  `RaftStatus.binary` for its server); otherwise the host rolls back and the
+  upgrade halts. The record is in the Raft KV store, so a new leader resumes
+  it; `ekafleet upgrade status` and `--dry-run` read and plan it.
+- The NixOS module runs every unit from the profile when it exists; the
+  standalone example's unit always did.
+- Tests: `src/server/upgrade/tests.rs` (plan ordering, gate, rollback,
+  handover over an in-process Raft cluster), `src/agent/upgrade.rs`,
+  `src/upgrade/mod.rs`; `tests/workflow_upgrade.rs`; the `fleet-upgrade` VM
+  test (upgrade of three hosts, then a broken build rolled back and halted).
+
+Follow-ups:
+- Hosts disconnected when the upgrade is planned are skipped, not waited for.
+- Agents from before this feature report no upgrade capability; the first
+  move onto a build with `ekafleet upgrade` is a `nixos-rebuild`.
 
 ---
 

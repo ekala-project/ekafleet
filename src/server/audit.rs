@@ -68,6 +68,8 @@ pub enum AuditAction {
     ConfigValidate,
     /// A server added to or removed from the Raft cluster.
     ClusterMembership,
+    /// A rolling upgrade of ekafleet itself started.
+    Upgrade,
     /// A request whose credentials were missing, invalid or not accepted.
     Authenticate,
     /// An authenticated request refused by RBAC or namespace scope.

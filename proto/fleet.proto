@@ -25,7 +25,19 @@ service RaftInternal {
   // Hold a fleet key the leader is about to rotate to; the leader commits
   // the rotation only once a majority of the servers hold it.
   rpc StageFleetKey(StageFleetKeyRequest) returns (StageFleetKeyResponse);
+  // Start an election on this server now: the leader hands leadership to
+  // an upgraded follower before its own host is upgraded. Honoured only
+  // when the request names this server's current leader and term.
+  rpc Elect(ElectRequest) returns (ElectResponse);
 }
+
+message ElectRequest {
+  // The Raft id of the leader asking, and its term.
+  uint64 leader_id = 1;
+  uint64 term = 2;
+}
+
+message ElectResponse {}
 
 message StageFleetKeyRequest {
   bytes key = 1;
@@ -208,6 +220,63 @@ service FleetControl {
   rpc RaftAddMember(RaftAddMemberRequest) returns (RaftStatusResponse);
   // Remove a server from the cluster. Admin only.
   rpc RaftRemoveMember(RaftRemoveMemberRequest) returns (RaftStatusResponse);
+
+  // Roll the fleet onto another ekafleet build: agent-only nodes first, in
+  // batches, then the follower servers' hosts one at a time, then the
+  // leader's host once leadership has moved to an upgraded follower.
+  // Admin only.
+  rpc Upgrade(UpgradeRequest) returns (UpgradeStatus);
+  // The running or last upgrade.
+  rpc GetUpgrade(GetUpgradeRequest) returns (UpgradeStatus);
+}
+
+message UpgradeRequest {
+  // A store path, or a flake reference the leader builds.
+  string target = 1;
+  // Report the plan without starting it.
+  bool dry_run = 2;
+  // Agent-only nodes upgraded at once (default 1).
+  uint32 max_parallel = 3;
+  // Seconds each node has to reconnect on the new binary (default 180).
+  uint64 deadline_secs = 4;
+}
+
+message GetUpgradeRequest {}
+
+message UpgradeStatus {
+  // Empty when no upgrade was ever started, and for a dry run.
+  string id = 1;
+  string target = 2;
+  // The realised closure, and the canonical path of its ekafleet binary.
+  string store_path = 3;
+  string binary = 4;
+  // What `<binary> --version` printed.
+  string version = 5;
+  // "planned" (dry run), "running", "succeeded" or "failed".
+  string state = 6;
+  string message = 7;
+  string started_by = 8;
+  uint64 started_at = 9;
+  uint64 finished_at = 10;
+  uint32 max_parallel = 11;
+  uint64 deadline_secs = 12;
+  // In upgrade order: batches run one after another.
+  repeated UpgradeNode nodes = 13;
+}
+
+message UpgradeNode {
+  string node_id = 1;
+  // "agent", or "server" for a host running a Raft server.
+  string role = 2;
+  // The Raft id of the host's server; 0 for agent-only nodes.
+  uint64 server_id = 3;
+  uint32 batch = 4;
+  // "pending", "upgrading", "upgraded", "skipped", "blocked" (dry run:
+  // cannot upgrade), "failed" or "rolled-back".
+  string state = 5;
+  string message = 6;
+  // The binary the node ran when the upgrade was planned.
+  string from_binary = 7;
 }
 
 message RaftAddMemberRequest {
@@ -243,6 +312,10 @@ message RaftStatusResponse {
   // "leader", "follower", "candidate", "learner" or "shutdown".
   string state = 7;
   repeated RaftMember members = 8;
+  // Canonical path of the answering server's ekafleet binary, and its
+  // crate version.
+  string binary = 130;
+  string version = 131;
 }
 
 // --- Agent → Server messages ---
@@ -291,7 +364,16 @@ message AgentCommandResponse {
     InspectServiceResult inspect_result = 10;
     SystemRebuildResult rebuild_result = 11;
     VolumeSnapshotResult volume_snapshot_result = 12;
+    UpgradeResult upgrade_result = 130;
   }
+}
+
+// The host switched its ekafleet profile and restarts its units shortly.
+message UpgradeResult {
+  // The profile generation before the switch; 0 when there was no profile.
+  uint64 previous_generation = 1;
+  // The units being restarted.
+  repeated string units = 2;
 }
 
 message ExecCommandResult {
@@ -348,6 +430,21 @@ message Heartbeat {
   // Mesh addresses are server-assigned (MeshAssignment), never self-reported.
   reserved 6;
   reserved "mesh_ip";
+  // Canonical path of the running ekafleet binary (/proc/self/exe).
+  string binary = 130;
+  // Whether this host can be upgraded by `ekafleet upgrade`; absent from
+  // agents older than rolling upgrades.
+  UpgradeCapability upgrade = 131;
+}
+
+message UpgradeCapability {
+  // Empty when the agent can switch its host's ekafleet profile and
+  // restart its units; otherwise why it cannot.
+  string unsupported = 1;
+  // The systemd units restarted to run a new binary.
+  repeated string units = 2;
+  // The Raft id of the server on this host; 0 for none.
+  uint64 local_server_id = 3;
 }
 
 message NodeResources {
@@ -457,7 +554,35 @@ message ServerMessage {
     VolumeSnapshotCommand volume_snapshot_command = 24;
     IngressUpdate ingress = 25;
     DiscardVolumesCommand discard_volumes_command = 26;
+    UpgradeCommand upgrade = 130;
+    UpgradeConfirm upgrade_confirm = 131;
   }
+}
+
+// Switch this host's ekafleet profile to a closure from the binary cache
+// and restart the units that run from it. The agent answers (UpgradeResult)
+// before restarting, and rolls the profile back on its own unless the
+// server confirms the upgrade in time.
+message UpgradeCommand {
+  string correlation_id = 1;
+  // Names the host's rollback timer and confirmation marker.
+  string upgrade_id = 2;
+  // The closure; its narinfo must be signed with `cache_public_key`.
+  string store_path = 3;
+  // Canonical path of the closure's ekafleet binary.
+  string binary = 4;
+  string cache_public_key = 5;
+  // Seconds after the switch at which the host rolls back unless confirmed.
+  uint64 rollback_after_secs = 6;
+}
+
+// The upgraded host passed the server's checks: keep the new profile.
+message UpgradeConfirm {
+  string correlation_id = 1;
+  string upgrade_id = 2;
+  // The binary the host must be running for the confirmation to count, so
+  // a late confirmation never keeps a host that already rolled back.
+  string binary = 3;
 }
 
 // The HTTP routes this node's ingress proxy serves. Each update replaces

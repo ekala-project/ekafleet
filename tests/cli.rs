@@ -479,6 +479,62 @@ fn transit_cert_needs_its_key() {
         .stderr(predicate::str::contains("--key-file"));
 }
 
+// ─── Upgrade subcommand ─────────────────────────────────────────────
+
+#[test]
+fn upgrade_help() {
+    ekafleet()
+        .args(["upgrade", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("--dry-run")
+                .and(predicate::str::contains("--max-parallel"))
+                .and(predicate::str::contains("--deadline"))
+                .and(predicate::str::contains("--auto-approve"))
+                .and(predicate::str::contains("status")),
+        );
+}
+
+#[test]
+fn upgrade_needs_a_target() {
+    ekafleet()
+        .arg("upgrade")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("required"));
+}
+
+#[test]
+fn upgrade_status_takes_no_target() {
+    ekafleet()
+        .args(["upgrade", "status", "/nix/store/x"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unexpected argument"));
+}
+
+#[test]
+fn the_upgrade_guard_is_internal() {
+    ekafleet()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("upgrade-guard").not());
+}
+
+#[test]
+fn agent_takes_its_upgrade_units() {
+    ekafleet()
+        .args(["agent", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("--upgrade-units")
+                .and(predicate::str::contains("--local-server-id")),
+        );
+}
+
 // ─── Client contexts ────────────────────────────────────────────────
 
 /// `ekafleet` with its config file at `config` and no connection settings

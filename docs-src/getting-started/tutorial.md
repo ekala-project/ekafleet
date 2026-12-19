@@ -352,10 +352,12 @@ Restore from a snapshot:
 ekafleet restore backup.bin
 ```
 
-Rolling upgrade with safety snapshot:
+Roll every host onto a new ekafleet build, agent-only hosts first and the leader last, with a local safety snapshot:
 
 ```bash
-ekafleet upgrade /nix/store/new-ekafleet
+ekafleet upgrade github:ekala-project/ekafleet/v0.3.0 --dry-run
+ekafleet upgrade github:ekala-project/ekafleet/v0.3.0
+ekafleet upgrade status
 ```
 
 ## 15. Batch Jobs

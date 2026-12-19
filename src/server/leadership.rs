@@ -48,6 +48,11 @@ impl Leadership {
         }
     }
 
+    /// This server's Raft id.
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
     /// This server leads and its term is confirmed.
     pub fn is_leader(&self) -> bool {
         self.ready.load(Ordering::Acquire)
@@ -201,6 +206,8 @@ pub fn raft_status(raft: &Raft) -> crate::proto::RaftStatusResponse {
                 matched: matched(id),
             })
             .collect(),
+        binary: crate::upgrade::running_binary(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
     }
 }
 

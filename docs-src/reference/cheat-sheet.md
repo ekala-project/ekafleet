@@ -135,7 +135,9 @@ ekafleet transit key rotate orders              # New version; old values still 
 ```bash
 ekafleet snapshot --output backup.bin           # Take Raft snapshot
 ekafleet restore backup.bin                     # Restore from snapshot
-ekafleet upgrade /nix/store/new-ekafleet        # Rolling upgrade with safety snapshot
+ekafleet upgrade /nix/store/...-ekafleet --dry-run  # Plan a rolling ekafleet upgrade
+ekafleet upgrade /nix/store/...-ekafleet        # Upgrade every host, leader last
+ekafleet upgrade status                         # Progress, or the last result
 ```
 
 ## REST API

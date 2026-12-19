@@ -202,7 +202,7 @@ ekafleet is a single binary that consolidates capabilities from 10+ separate too
 | Disaster recovery CLI | **Yes** | **Yes** (etcdctl) | **Yes** (snapshot save/restore) | `ekafleet snapshot` / `ekafleet restore` |
 | Multi-region federation | **Yes** | *Partial* (Federation v2) | **Yes** (multi-region) | Cross-cluster discovery and trust |
 | Rebalancing / descheduler | **Yes** | **Yes** (descheduler) | No | `ekafleet rebalance` plan/apply for stateful drift |
-| Self-upgrade orchestration | **Yes** | **Yes** (kubeadm upgrade) | **Yes** | Foundation via snapshot/restore |
+| Self-upgrade orchestration | **Yes** | **Yes** (kubeadm upgrade) | **Yes** | `ekafleet upgrade`: agents, then servers, leader last; per-host health gate and rollback |
 
 ## API & Developer Experience
 

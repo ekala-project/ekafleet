@@ -102,6 +102,8 @@ ekafleet agent [OPTIONS]
 | `--token` / `--token-file` | | Bearer token; only accepted by `ekafleet dev` |
 | `--data-dir` | `/var/lib/ekafleet` | Data directory for local state |
 | `--ca-cert` | | Path to CA certificate PEM for TLS verification (required to join) |
+| `--upgrade-units` | the agent's own unit | systemd units `ekafleet upgrade` restarts on this host, comma-separated (`EKAFLEET_UPGRADE_UNITS`) |
+| `--local-server-id` | `0` | Raft id of the ekafleet server on this host, so `ekafleet upgrade` orders the host with the servers (`EKAFLEET_LOCAL_SERVER_ID`) |
 
 With no valid node SVID in `--data-dir`, the agent generates a key, exchanges
 the join token for a 24-hour node SVID via `FleetBootstrap.Attest`, and then
@@ -287,14 +289,25 @@ Parameters are passed as `KEY=VALUE` pairs and injected as `DISPATCH_<KEY>` envi
 
 ### `ekafleet upgrade`
 
-Orchestrate a rolling upgrade of ekafleet across the fleet. Takes a pre-upgrade snapshot, queries fleet status, and prints step-by-step instructions.
+Roll the fleet onto another ekafleet build (Admin only, audited). The leader realises the target and serves it from its binary cache; each host switches `/nix/var/nix/profiles/ekafleet` to it and restarts its ekafleet units. Agent-only hosts go first, then follower servers' hosts one at a time, then the leader's host after leadership has moved to an upgraded follower. A host that does not come back on the new build within the deadline rolls back, and the upgrade halts there. See [Upgrading ekafleet](../operations/upgrades.md).
 
 ```
-ekafleet upgrade <STORE_PATH> [OPTIONS]
+ekafleet upgrade <STORE_PATH | FLAKE_REF> [OPTIONS]
+ekafleet upgrade status
 ```
+
+The target is a store path or a flake reference built on the leader (a local path names a path on the leader). The command shows the plan, asks for confirmation, saves a pre-upgrade snapshot locally, then follows the upgrade until it ends, across leader changes. It exits non-zero if the upgrade fails or cannot start.
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--dry-run` | `false` | Show the plan (and any host that blocks it) without starting |
+| `--max-parallel` | `1` | Agent-only hosts upgraded at once (at most 64) |
+| `--deadline` | `180` | Seconds each host has to reconnect on the new build (10 to 3600) |
+| `--auto-approve` | `false` | Start without asking (required without a terminal) |
+| `--detach` | `false` | Return once the upgrade has started; follow it with `upgrade status` |
+| `--snapshot` | `ekafleet-pre-upgrade-<time>.bin` | Where to save the pre-upgrade Raft snapshot (mode 0600) |
+
+`ekafleet upgrade status` shows the running or last upgrade, each host's batch, state and detail (any token that may read the fleet). With `-o json` it prints `null` when no upgrade has run.
 
 ### `ekafleet ssh <machine>`
 

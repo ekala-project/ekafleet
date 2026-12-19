@@ -91,6 +91,8 @@ pub struct FleetControlService {
     pub(super) raft_network: Option<super::raft_rpc::GrpcNetwork>,
     /// The leader's flake watcher (spawned by `serve_grpc`).
     pub(super) flake_watcher: super::flake_watch::FlakeWatcher,
+    /// Wakes the upgrade driver when an upgrade starts.
+    pub(super) upgrade_wake: Arc<tokio::sync::Notify>,
 }
 
 impl FleetControlService {
@@ -145,6 +147,7 @@ impl FleetControlService {
             binary_cache: None,
             raft_network: None,
             flake_watcher: super::flake_watch::FlakeWatcher::new(),
+            upgrade_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -295,7 +298,7 @@ impl FleetControlService {
     }
 
     /// The principal that issued `request`, as recorded in the audit log.
-    fn actor<T>(request: &Request<T>) -> String {
+    pub(super) fn actor<T>(request: &Request<T>) -> String {
         request
             .extensions()
             .get::<super::rbac::TokenIdentity>()
@@ -2298,6 +2301,20 @@ impl FleetControl for FleetControlService {
             .map(Response::new)
     }
 
+    async fn upgrade(
+        &self,
+        request: Request<crate::proto::UpgradeRequest>,
+    ) -> Result<Response<crate::proto::UpgradeStatus>, Status> {
+        self.handle_upgrade(request).await.map(Response::new)
+    }
+
+    async fn get_upgrade(
+        &self,
+        request: Request<crate::proto::GetUpgradeRequest>,
+    ) -> Result<Response<crate::proto::UpgradeStatus>, Status> {
+        self.handle_get_upgrade(request).await.map(Response::new)
+    }
+
     async fn delete_transit_key(
         &self,
         request: Request<crate::proto::DeleteTransitKeyRequest>,
@@ -2690,6 +2707,19 @@ pub async fn serve_grpc(
         .binary_cache
         .is_some()
         .then(|| service.data_dir.join("gcroots"));
+    let upgrade_driver = service
+        .binary_cache
+        .as_ref()
+        .map(|cache| super::upgrade::Driver {
+            raft: service.raft_state.clone(),
+            state: service.state.clone(),
+            events: service.event_store.clone(),
+            network: service.raft_network.clone(),
+            cache_key: cache.public_key(),
+            data_dir: service.data_dir.clone(),
+            id: leadership.id(),
+            wake: service.upgrade_wake.clone(),
+        });
     leadership.spawn_terms(
         shutdown.clone(),
         move |term| {
@@ -2737,6 +2767,9 @@ pub async fn serve_grpc(
                 events: events.clone(),
             }
             .spawn(term.clone());
+            if let Some(driver) = upgrade_driver.clone() {
+                driver.spawn(term.clone());
+            }
             super::dynamic::LeaseManager {
                 raft_state: raft_state.clone(),
                 state: state.clone(),

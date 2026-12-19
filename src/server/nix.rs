@@ -443,6 +443,50 @@ fn resolve_built(
     Ok(result)
 }
 
+/// Build or substitute `installable` (a store path, or a flake reference
+/// such as `github:owner/repo#package`) and return its output paths. With
+/// `out_link` the outputs are rooted there (`<out_link>`, `<out_link>-1`,
+/// ...), so the garbage collector keeps them until the links are removed.
+pub async fn realise(installable: &str, out_link: Option<&Path>) -> Result<Vec<String>, NixError> {
+    if installable.is_empty() || installable.starts_with('-') {
+        return Err(NixError::BuildFailed(format!(
+            "invalid installable {installable:?}"
+        )));
+    }
+    let opts = options();
+    let mut args = vec!["build".to_string(), "--print-out-paths".to_string()];
+    match out_link {
+        Some(link) => {
+            if let Some(dir) = link.parent() {
+                tokio::fs::create_dir_all(dir).await?;
+            }
+            args.push("--out-link".to_string());
+            args.push(link.to_string_lossy().into_owned());
+        }
+        None => args.push("--no-link".to_string()),
+    }
+    args.extend(opts.option_args());
+    args.push(installable.to_string());
+    let printed = run_nix(args, opts.build_timeout, "nix build")
+        .await
+        .map_err(|e| match e {
+            NixError::EvalFailed(msg) => NixError::BuildFailed(msg),
+            other => other,
+        })?;
+    let outputs: Vec<String> = printed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    if outputs.is_empty() {
+        return Err(NixError::ParseError(format!(
+            "nix build printed no output path for {installable}"
+        )));
+    }
+    Ok(outputs)
+}
+
 /// Build a Nix derivation and return the store path.
 pub async fn build(flake_ref: &str) -> Result<String, NixError> {
     let opts = options();

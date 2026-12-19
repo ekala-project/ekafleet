@@ -302,6 +302,8 @@ pub struct AgentArgs {
     pub host_key_file: PathBuf,
     pub mesh: ekafleet::mesh::peers::MeshSettings,
     pub dns: ekafleet::dns::agent::DnsSettings,
+    pub local_server_id: u64,
+    pub upgrade_units: Vec<String>,
 }
 
 /// Agent DNS settings from `--dns-listen`, `--dns-upstream` (comma-separated
@@ -348,6 +350,13 @@ pub async fn cmd_agent(args: AgentArgs) -> anyhow::Result<()> {
         host_key_file: args.host_key_file,
         mesh: args.mesh,
         dns: args.dns,
+        local_server_id: args.local_server_id,
+        upgrade_units: args
+            .upgrade_units
+            .into_iter()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .collect(),
     };
 
     agent::run(config).await?;
@@ -2570,58 +2579,333 @@ pub async fn cmd_service_inspect(
     Ok(())
 }
 
-pub async fn cmd_upgrade(store_path: String, server: String) -> anyhow::Result<()> {
-    let mut client = connect_server(&server).await?;
+/// `ekafleet upgrade` options.
+pub struct UpgradeArgs {
+    pub target: String,
+    pub dry_run: bool,
+    pub max_parallel: u32,
+    pub deadline_secs: u64,
+    pub auto_approve: bool,
+    pub detach: bool,
+    pub snapshot: Option<PathBuf>,
+}
 
-    // Step 1: Take a safety snapshot before upgrading
-    println!("Taking pre-upgrade snapshot...");
-    let snap_resp = client.snapshot(SnapshotRequest {}).await?;
-    let snapshot = snap_resp.into_inner();
-    let snapshot_file = format!(
-        "ekafleet-pre-upgrade-{}.bin",
-        std::time::SystemTime::now()
+/// A store path as given; anything else is a flake reference, with a local
+/// path made absolute (the leader builds it). A local `result` link
+/// resolves to its store path.
+fn upgrade_target(target: &str) -> String {
+    if target.starts_with("/nix/store/") {
+        target.to_string()
+    } else {
+        resolve_flake_ref(target)
+    }
+}
+
+pub async fn cmd_upgrade(
+    args: UpgradeArgs,
+    server: String,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    use std::os::unix::fs::OpenOptionsExt;
+    let json = matches!(output, OutputFormat::Json);
+    let target = upgrade_target(&args.target);
+    let request = |dry_run| ekafleet::proto::UpgradeRequest {
+        target: target.clone(),
+        dry_run,
+        max_parallel: args.max_parallel,
+        deadline_secs: args.deadline_secs,
+    };
+    let mut client = connect_server(&server).await?;
+    if !json {
+        eprintln!("Building {target} on the leader...");
+    }
+    let plan = client.upgrade(request(true)).await?.into_inner();
+    let blocked = upgrade_blocked(&plan);
+    if args.dry_run {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&upgrade_json(&plan))?);
+        } else {
+            print_upgrade(&plan);
+        }
+        if !blocked.is_empty() {
+            anyhow::bail!("the upgrade cannot start: {}", blocked.join("; "));
+        }
+        return Ok(());
+    }
+    if !json {
+        print_upgrade(&plan);
+    }
+    if !blocked.is_empty() {
+        anyhow::bail!("the upgrade cannot start: {}", blocked.join("; "));
+    }
+    if !plan.nodes.iter().any(|n| n.state == "pending") {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&upgrade_json(&plan))?);
+        } else {
+            println!("Every host already runs ekafleet {}.", plan.version);
+        }
+        return Ok(());
+    }
+    if !args.auto_approve {
+        if !std::io::stdin().is_terminal() {
+            anyhow::bail!("Refusing to upgrade without confirmation; pass --auto-approve");
+        }
+        eprint!("Upgrade the fleet to ekafleet {}? [y/N] ", plan.version);
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("Upgrade cancelled.");
+            return Ok(());
+        }
+    }
+
+    // The fleet state as it was, should the upgrade go wrong in a way the
+    // rollback does not cover.
+    let snapshot = client.snapshot(SnapshotRequest {}).await?.into_inner();
+    let path = args.snapshot.unwrap_or_else(|| {
+        let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs()
-    );
-    tokio::fs::write(&snapshot_file, &snapshot.data).await?;
-    println!(
-        "Snapshot saved to {} ({} bytes, Raft index {})",
-        snapshot_file,
-        snapshot.data.len(),
-        snapshot.last_index
-    );
-
-    // Step 2: Query current fleet status for upgrade plan
-    let status_resp = client.status(StatusRequest {}).await?;
-    let status = status_resp.into_inner();
-
-    println!();
-    println!("Upgrade plan:");
-    println!("  New binary: {store_path}");
-    println!("  Nodes to upgrade ({}):", status.nodes.len());
-    for node in &status.nodes {
-        let health = if node.healthy { "healthy" } else { "unhealthy" };
-        println!("    {} ({}) - {}", node.node_id, node.address, health);
+            .as_secs();
+        PathBuf::from(format!("ekafleet-pre-upgrade-{now}.bin"))
+    });
+    {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("cannot write {}: {e}", path.display()))?;
+        file.write_all(&snapshot.data)?;
+        file.sync_all()?;
     }
-
-    println!();
-    println!("To complete the upgrade:");
-    println!("  1. Deploy the new store path to each node:");
-    for node in &status.nodes {
+    if !json {
         println!(
-            "     nix-copy-closure --to {} {store_path}",
-            node.address.split(':').next().unwrap_or(&node.address)
+            "Pre-upgrade snapshot saved to {} (Raft index {}); `ekafleet restore {}` puts it back.",
+            path.display(),
+            snapshot.last_index,
+            path.display()
         );
     }
-    println!("  2. Restart ekafleet on each node (rolling, one at a time):");
-    println!("     - Drain the node: ekafleet drain <node>");
-    println!("     - Switch the binary: nix-env -i {store_path}");
-    println!("     - Restart the service: systemctl restart ekafleet");
-    println!("     - Verify health: ekafleet status");
-    println!("  3. If anything goes wrong, restore from the snapshot:");
-    println!("     ekafleet restore {snapshot_file}");
 
+    let started = client.upgrade(request(false)).await?.into_inner();
+    if args.detach || started.state != "running" {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&upgrade_json(&started))?);
+        } else {
+            println!(
+                "Upgrade {} {}: {}",
+                started.id, started.state, started.message
+            );
+            if started.state == "running" {
+                println!("Follow it with `ekafleet upgrade status`.");
+            }
+        }
+        return Ok(());
+    }
+    if !json {
+        println!("Upgrade {} started.", started.id);
+    }
+    let finished = follow_upgrade(&server, &started.id, !json).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&upgrade_json(&finished))?
+        );
+    } else {
+        println!(
+            "Upgrade {} {}: {}",
+            finished.id, finished.state, finished.message
+        );
+    }
+    if finished.state != "succeeded" {
+        anyhow::bail!("the upgrade {}", finished.state);
+    }
+    Ok(())
+}
+
+/// Poll upgrade `id` until it ends, printing each host's progress (with
+/// `progress`). The leader may change, or restart, along the way.
+async fn follow_upgrade(
+    server: &str,
+    id: &str,
+    progress: bool,
+) -> anyhow::Result<ekafleet::proto::UpgradeStatus> {
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(600);
+    let mut client: Option<FleetClient> = None;
+    let mut seen: std::collections::HashMap<String, (String, String)> = Default::default();
+    let mut lost_since: Option<std::time::Instant> = None;
+    loop {
+        if client.is_none() {
+            client = connect_server(server).await.ok();
+        }
+        let status = match client.as_mut() {
+            Some(c) => c
+                .get_upgrade(ekafleet::proto::GetUpgradeRequest {})
+                .await
+                .map(tonic::Response::into_inner)
+                .ok(),
+            None => None,
+        };
+        match status {
+            Some(status) => {
+                lost_since = None;
+                if status.id != id {
+                    anyhow::bail!("upgrade {id} is no longer the current one ({})", status.id);
+                }
+                for node in &status.nodes {
+                    let now = (node.state.clone(), node.message.clone());
+                    if seen.get(&node.node_id) == Some(&now) {
+                        continue;
+                    }
+                    let first = !seen.contains_key(&node.node_id);
+                    seen.insert(node.node_id.clone(), now);
+                    if progress && !(first && node.state == "pending") {
+                        println!("  {} {}: {}", upgrade_host(node), node.state, node.message);
+                    }
+                }
+                if status.state != "running" {
+                    return Ok(status);
+                }
+            }
+            None => {
+                client = None;
+                let since = *lost_since.get_or_insert_with(|| {
+                    if progress {
+                        println!("  (waiting for the leader; it may be restarting)");
+                    }
+                    std::time::Instant::now()
+                });
+                if since.elapsed() > GIVE_UP {
+                    anyhow::bail!(
+                        "lost the leader for {}; check `ekafleet upgrade status` later",
+                        describe_secs(GIVE_UP.as_secs())
+                    );
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// How a host of an upgrade is named.
+fn upgrade_host(node: &ekafleet::proto::UpgradeNode) -> String {
+    match (node.node_id.as_str(), node.role.as_str()) {
+        ("", _) => format!("server {}", node.server_id),
+        (name, "server") => format!("{name} (server {})", node.server_id),
+        (name, _) => name.to_string(),
+    }
+}
+
+fn upgrade_blocked(status: &ekafleet::proto::UpgradeStatus) -> Vec<String> {
+    status
+        .nodes
+        .iter()
+        .filter(|n| n.state == "blocked")
+        .map(|n| format!("{}: {}", upgrade_host(n), n.message))
+        .collect()
+}
+
+fn upgrade_json(status: &ekafleet::proto::UpgradeStatus) -> serde_json::Value {
+    let opt = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    serde_json::json!({
+        "id": opt(&status.id),
+        "target": status.target,
+        "storePath": status.store_path,
+        "binary": status.binary,
+        "version": status.version,
+        "state": status.state,
+        "message": status.message,
+        "startedBy": opt(&status.started_by),
+        "startedAt": (status.started_at > 0).then_some(status.started_at),
+        "finishedAt": (status.finished_at > 0).then_some(status.finished_at),
+        "maxParallel": status.max_parallel,
+        "deadlineSecs": status.deadline_secs,
+        "nodes": status.nodes.iter().map(|n| serde_json::json!({
+            "node": opt(&n.node_id),
+            "role": n.role,
+            "serverId": (n.server_id > 0).then_some(n.server_id),
+            "batch": (n.batch > 0).then_some(n.batch),
+            "state": n.state,
+            "message": n.message,
+            "fromBinary": opt(&n.from_binary),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn print_upgrade(status: &ekafleet::proto::UpgradeStatus) {
+    if status.id.is_empty() {
+        println!("Upgrade plan ({})", status.message);
+    } else {
+        println!("Upgrade {}: {}", status.id, status.state);
+        if !status.message.is_empty() {
+            println!("  {}", status.message);
+        }
+    }
+    println!("Target:    {}", status.target);
+    println!("Build:     {} (ekafleet {})", status.binary, status.version);
+    if status.started_at > 0 {
+        println!(
+            "Started:   {} by {}",
+            ago(status.started_at),
+            status.started_by
+        );
+    }
+    if status.finished_at > 0 {
+        println!("Finished:  {}", ago(status.finished_at));
+    }
+    println!(
+        "Pace:      {} agent-only host(s) at a time, then servers one by one; {} per host to come back",
+        status.max_parallel,
+        describe_secs(status.deadline_secs)
+    );
+    println!();
+    println!("{:<6} {:<28} {:<12} DETAIL", "BATCH", "HOST", "STATE");
+    for node in &status.nodes {
+        let batch = match node.batch {
+            0 => "-".to_string(),
+            n => n.to_string(),
+        };
+        println!(
+            "{:<6} {:<28} {:<12} {}",
+            batch,
+            upgrade_host(node),
+            node.state,
+            node.message
+        );
+    }
+}
+
+pub async fn cmd_upgrade_status(server: String, output: &OutputFormat) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let status = client
+        .get_upgrade(ekafleet::proto::GetUpgradeRequest {})
+        .await?
+        .into_inner();
+    if matches!(output, OutputFormat::Json) {
+        let json = if status.id.is_empty() {
+            serde_json::Value::Null
+        } else {
+            upgrade_json(&status)
+        };
+        println!("{}", serde_json::to_string_pretty(&json)?);
+        return Ok(());
+    }
+    if status.id.is_empty() {
+        println!("No upgrade has been started.");
+        return Ok(());
+    }
+    print_upgrade(&status);
+    Ok(())
+}
+
+/// `ekafleet upgrade-guard`: run by an upgraded host's rollback timer.
+pub async fn cmd_upgrade_guard(args: ekafleet::upgrade::GuardArgs) -> anyhow::Result<()> {
+    let outcome = ekafleet::upgrade::run_guard(&args, &ekafleet::upgrade::System).await?;
+    tracing::info!(?outcome, store_path = %args.expect, "Upgrade guard done");
     Ok(())
 }
 

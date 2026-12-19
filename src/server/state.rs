@@ -78,6 +78,9 @@ struct FleetStateInner {
     /// (node, service) replicas that run but take no traffic: the idle side
     /// of a blue-green cutover.
     hidden: std::collections::HashSet<(String, String)>,
+    /// The closure of a running `ekafleet upgrade`, which every node may
+    /// fetch from the binary cache.
+    upgrade_root: Option<String>,
 }
 
 struct NodeInfo {
@@ -100,6 +103,21 @@ struct NodeInfo {
     /// WireGuard mesh IP reported via heartbeat. Used by the reconciler to
     /// populate VXLAN tunnel endpoints for cross-node namespace networking.
     mesh_ip: Option<std::net::Ipv4Addr>,
+    /// The ekafleet binary the agent runs, and whether its host can be
+    /// upgraded, as its last heartbeat reported.
+    build: NodeBuild,
+}
+
+/// The ekafleet build a connected agent reported in its heartbeats.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NodeBuild {
+    /// Canonical path of the agent's binary; empty before its first
+    /// heartbeat, and from agents older than rolling upgrades.
+    pub binary: String,
+    /// Crate version of the agent.
+    pub version: String,
+    /// `None` from agents older than rolling upgrades.
+    pub upgrade: Option<crate::proto::UpgradeCapability>,
 }
 
 /// A connected node's state, as far as taking on new work goes.
@@ -137,6 +155,7 @@ impl FleetState {
                 assigned: HashMap::new(),
                 joined: Default::default(),
                 hidden: Default::default(),
+                upgrade_root: None,
             })),
             reconcile: ReconcileTrigger::new(),
             pending_canaries: super::deployer::PendingCanaryStore::new(),
@@ -184,6 +203,7 @@ impl FleetState {
                     .iter()
                     .flat_map(|s| s.store_paths.iter().cloned())
             })
+            .chain(state.upgrade_root.clone())
             .collect();
         paths.sort();
         paths.dedup();
@@ -370,6 +390,7 @@ impl FleetState {
                 schedulable,
                 draining,
                 mesh_ip: None,
+                build: NodeBuild::default(),
             },
         );
 
@@ -461,6 +482,30 @@ impl FleetState {
                 node.available_resources = res;
             }
         }
+    }
+
+    /// Record the build a node's heartbeat reported.
+    pub async fn update_build(&self, node_id: &str, build: NodeBuild) {
+        let mut state = self.inner.write().await;
+        if let Some(node) = state.nodes.get_mut(node_id) {
+            node.build = build;
+        }
+    }
+
+    /// The build each connected node last reported.
+    pub async fn node_builds(&self) -> HashMap<String, NodeBuild> {
+        let state = self.inner.read().await;
+        state
+            .nodes
+            .iter()
+            .map(|(id, info)| (id.to_string(), info.build.clone()))
+            .collect()
+    }
+
+    /// Let every node fetch `root` (an upgrade's closure) from the binary
+    /// cache, or stop for `None`.
+    pub async fn set_upgrade_root(&self, root: Option<String>) {
+        self.inner.write().await.upgrade_root = root;
     }
 
     /// Record a node's mesh address once its peer advertisement is accepted.
@@ -855,6 +900,16 @@ impl FleetState {
                 )))
             }
         }
+    }
+
+    /// Stop waiting for the response to `correlation_id` (its sender gave
+    /// up on [`Self::send_command`] before it finished).
+    pub async fn forget_request(&self, correlation_id: &str) {
+        self.inner
+            .write()
+            .await
+            .pending_requests
+            .remove(correlation_id);
     }
 
     /// Complete a pending request-response correlation.
