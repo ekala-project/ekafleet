@@ -11,7 +11,7 @@
 //! again before configuring peers.
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -39,10 +39,39 @@ pub enum MeshError {
     BadPublicKey,
     #[error("invalid endpoint {0:?}")]
     BadEndpoint(String),
+    #[error("more than {MAX_ENDPOINTS} endpoints advertised")]
+    TooManyEndpoints,
     #[error("advertisement is not signed with the stream's node certificate")]
     CertMismatch,
     #[error(transparent)]
     Advert(#[from] crate::mesh::advert::AdvertError),
+}
+
+/// Endpoints one node may advertise: one per address family is the norm.
+pub const MAX_ENDPOINTS: usize = 4;
+
+/// Every advertised endpoint must be a distinct `ip:port` that another node
+/// can send to: not unspecified, multicast, or link-local (those need a
+/// zone, which differs between nodes).
+fn check_endpoints(peer: &WireguardPeer) -> Result<(), MeshError> {
+    if peer.endpoints.len() + 1 > MAX_ENDPOINTS {
+        return Err(MeshError::TooManyEndpoints);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for endpoint in std::iter::once(&peer.endpoint).chain(&peer.endpoints) {
+        let usable = endpoint.parse::<SocketAddr>().is_ok_and(|addr| {
+            let ip = addr.ip().to_canonical();
+            let link_local = match ip {
+                IpAddr::V4(ip) => ip.is_link_local(),
+                IpAddr::V6(ip) => ip.is_unicast_link_local(),
+            };
+            addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !link_local
+        });
+        if !usable || !seen.insert(endpoint.as_str()) {
+            return Err(MeshError::BadEndpoint(endpoint.clone()));
+        }
+    }
+    Ok(())
 }
 
 /// Verified peer advertisements, by node.
@@ -65,18 +94,21 @@ impl MeshRegistry {
         }
     }
 
-    /// The IPv4 underlay address (WireGuard endpoint) each node advertised.
-    pub async fn underlay_addresses(&self) -> BTreeMap<String, std::net::Ipv4Addr> {
+    /// The underlay addresses (WireGuard endpoints) each node advertised,
+    /// in its preference order.
+    pub async fn underlay_addresses(&self) -> BTreeMap<String, Vec<IpAddr>> {
         self.peers
             .read()
             .await
             .iter()
-            .filter_map(
-                |(node, peer)| match peer.endpoint.parse::<std::net::SocketAddr>() {
-                    Ok(std::net::SocketAddr::V4(addr)) => Some((node.clone(), *addr.ip())),
-                    _ => None,
-                },
-            )
+            .map(|(node, peer)| {
+                let ips = std::iter::once(&peer.endpoint)
+                    .chain(&peer.endpoints)
+                    .filter_map(|e| e.parse::<SocketAddr>().ok())
+                    .map(|addr| addr.ip())
+                    .collect();
+                (node.clone(), ips)
+            })
             .collect()
     }
 
@@ -130,9 +162,7 @@ impl MeshRegistry {
         if !valid_public_key(&peer.public_key) {
             return Err(MeshError::BadPublicKey);
         }
-        if peer.endpoint.parse::<SocketAddr>().is_err() {
-            return Err(MeshError::BadEndpoint(peer.endpoint));
-        }
+        check_endpoints(&peer)?;
         crate::mesh::advert::verify_advert(&peer, &self.domain)?;
         if pem_certificate_der(&peer.signing_cert_pem).as_deref() != Some(stream_cert) {
             return Err(MeshError::CertMismatch);
@@ -291,11 +321,29 @@ mod tests {
     }
 
     fn advert(node_id: &str, allowed_ip: &str, cert_pem: &str, key: &[u8]) -> WireguardPeer {
-        let public_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         let endpoint = "192.0.2.10:51820";
-        let signature =
-            crate::mesh::advert::sign_advert(node_id, &public_key, endpoint, allowed_ip, key)
-                .unwrap();
+        advert_with(node_id, allowed_ip, cert_pem, key, endpoint, &[])
+    }
+
+    fn advert_with(
+        node_id: &str,
+        allowed_ip: &str,
+        cert_pem: &str,
+        key: &[u8],
+        endpoint: &str,
+        endpoints: &[&str],
+    ) -> WireguardPeer {
+        let public_key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let endpoints: Vec<String> = endpoints.iter().map(|e| e.to_string()).collect();
+        let signature = crate::mesh::advert::sign_advert(
+            node_id,
+            &public_key,
+            endpoint,
+            &endpoints,
+            allowed_ip,
+            key,
+        )
+        .unwrap();
         WireguardPeer {
             node_id: node_id.into(),
             public_key,
@@ -304,6 +352,7 @@ mod tests {
             signature,
             signing_cert_pem: cert_pem.into(),
             routed_ips: Vec::new(),
+            endpoints,
         }
     }
 
@@ -448,5 +497,78 @@ mod tests {
         );
         assert!(mesh.peers_for("a").await.peers.is_empty());
         assert_eq!(mesh.peers_for("b").await.peers, vec![good]);
+    }
+
+    #[tokio::test]
+    async fn dual_stack_and_ipv6_only_endpoints() {
+        let raft = FleetStateMachine::new();
+        let mesh = MeshRegistry::new(raft.clone(), DOMAIN);
+        let ip = mesh.assignment("a").await.unwrap().mesh_ip;
+        let allowed = format!("{ip}/32");
+        let (pem, der, key) = node_cert("a");
+        let with = |endpoint: &str, endpoints: &[&str]| {
+            advert_with("a", &allowed, &pem, &key, endpoint, endpoints)
+        };
+
+        for (endpoint, endpoints) in [
+            ("[2001:db8::1]:0", &[][..]),
+            ("[::]:51820", &[]),
+            ("[fe80::1]:51820", &[]),
+            ("[ff02::1]:51820", &[]),
+            ("169.254.0.1:51820", &[]),
+            ("192.0.2.10:51820", &["2001:db8::1:51820"]),
+            ("192.0.2.10:51820", &["192.0.2.10:51820"]),
+        ] {
+            assert!(
+                matches!(
+                    mesh.accept("a", with(endpoint, endpoints), Some(&der))
+                        .await,
+                    Err(MeshError::BadEndpoint(_))
+                ),
+                "{endpoint} {endpoints:?}"
+            );
+        }
+        let many = [
+            "[2001:db8::1]:1",
+            "[2001:db8::2]:1",
+            "[2001:db8::3]:1",
+            "[2001:db8::4]:1",
+        ];
+        assert!(matches!(
+            mesh.accept("a", with("192.0.2.10:51820", &many), Some(&der))
+                .await,
+            Err(MeshError::TooManyEndpoints)
+        ));
+
+        // IPv6 only.
+        mesh.accept("a", with("[2001:db8::10]:51820", &[]), Some(&der))
+            .await
+            .unwrap();
+        assert_eq!(
+            mesh.underlay_addresses().await["a"],
+            ["2001:db8::10".parse::<IpAddr>().unwrap()]
+        );
+        // Dual stack: every address, in the node's order.
+        mesh.accept(
+            "a",
+            with("192.0.2.10:51820", &["[2001:db8::10]:51820"]),
+            Some(&der),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mesh.underlay_addresses().await["a"],
+            [
+                "192.0.2.10".parse::<IpAddr>().unwrap(),
+                "2001:db8::10".parse().unwrap()
+            ]
+        );
+        // Further endpoints are signed: they cannot be swapped in transit.
+        let mut tampered = with("192.0.2.10:51820", &["[2001:db8::10]:51820"]);
+        tampered.endpoints = vec!["[2001:db8::66]:51820".into()];
+        assert!(matches!(
+            mesh.accept("a", tampered, Some(&der)).await,
+            Err(MeshError::Advert(_))
+        ));
     }
 }

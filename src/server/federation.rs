@@ -20,7 +20,7 @@
 //! configured.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -96,10 +96,15 @@ pub struct Document {
 #[serde(rename_all = "camelCase")]
 pub struct ExportedService {
     pub name: String,
-    /// Underlay addresses of the nodes serving it.
+    /// IPv4 underlay addresses of the nodes serving it.
     pub addresses: Vec<Ipv4Addr>,
     #[serde(default)]
     pub ports: Vec<ExportedPort>,
+    /// IPv6 underlay addresses of the nodes serving it. A separate field,
+    /// left out when empty, so peers that predate it still parse the
+    /// document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses6: Vec<Ipv6Addr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -451,7 +456,10 @@ pub fn validate_document(document: &Document, peer: &FederationPeer) -> Result<(
         if !names.insert(service.name.as_str()) {
             return Err(format!("service '{}' is listed twice", service.name));
         }
-        if service.addresses.len() > MAX_ADDRESSES || service.ports.len() > MAX_PORTS {
+        if service.addresses.len() > MAX_ADDRESSES
+            || service.addresses6.len() > MAX_ADDRESSES
+            || service.ports.len() > MAX_PORTS
+        {
             return Err(format!(
                 "service '{}' has too many addresses or ports",
                 service.name
@@ -503,7 +511,7 @@ impl Exporter {
 pub fn exported_services(
     exports: &[String],
     inputs: &DnsInputs,
-    underlay: &BTreeMap<String, Ipv4Addr>,
+    underlay: &BTreeMap<String, Vec<IpAddr>>,
 ) -> Vec<ExportedService> {
     let mut services = Vec::new();
     for name in exports.iter().collect::<BTreeSet<_>>() {
@@ -518,16 +526,22 @@ pub fn exported_services(
                         ports.insert(port.name.clone(), number);
                     }
                 }
-                if inputs.serving.contains(&(node.clone(), spec.name.clone()))
-                    && let Some(ip) = underlay.get(node)
-                {
-                    addresses.insert(*ip);
+                if inputs.serving.contains(&(node.clone(), spec.name.clone())) {
+                    addresses.extend(underlay.get(node).into_iter().flatten().copied());
                 }
             }
         }
+        let (mut v4, mut v6) = (BTreeSet::new(), BTreeSet::new());
+        for ip in addresses {
+            match IpAddr::to_canonical(&ip) {
+                IpAddr::V4(ip) => v4.insert(ip),
+                IpAddr::V6(ip) => v6.insert(ip),
+            };
+        }
         services.push(ExportedService {
             name: name.clone(),
-            addresses: addresses.into_iter().collect(),
+            addresses: v4.into_iter().collect(),
+            addresses6: v6.into_iter().collect(),
             ports: ports
                 .into_iter()
                 .map(|(name, port)| ExportedPort { name, port })

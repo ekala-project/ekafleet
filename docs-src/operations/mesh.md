@@ -32,6 +32,24 @@ When the server sends a `PeerUpdate` message, the agent:
 3. Removes peers that are no longer in the fleet
 4. Configures persistent keepalive (25 seconds) for NAT traversal
 
+## IPv6 Underlay
+
+The mesh overlay (`10.100.0.0/16`) and namespace networks are IPv4, but the underlay that carries the encrypted WireGuard packets between nodes can be IPv4, IPv6, or both:
+
+```nix
+services.ekafleet.agent.mesh.advertiseAddr = [ "203.0.113.10" "2001:db8::10" ];
+```
+
+- A node advertises every listed address (`--advertise-addr`, repeatable), in preference order, inside its signed advertisement: the server and every peer reject an advertisement whose endpoints were changed.
+- Each peer reaches the node on its first address in a family the peer advertises itself. Between two dual-stack nodes the advertising node's order decides; an IPv6-only node reaches a dual-stack node over IPv6, an IPv4-only node over IPv4.
+- Without `advertiseAddr` the agent advertises the local address on its route to the server, so a node that joins over IPv6 (`--join [2001:db8::1]:7400`) is IPv6-only in the mesh. List both addresses to be reachable from both families.
+- Nodes without a family in common cannot reach each other.
+- An IPv6-only node also reaches the server over IPv6: have the server listen on `[::]:7400` (`services.ekafleet.server.grpcListen`; on Linux this accepts IPv4 too) and join with `--join [2001:db8::1]:7400`.
+- Link-local, multicast, and unspecified addresses are refused.
+- An advertisement with more than one address does not verify on agents older than this feature, so upgrade every node before giving any node a second address.
+
+Federation documents export both families of the underlay addresses of nodes serving an exported service: `<svc>.<peer>.federation` answers `A` and `AAAA` queries.
+
 ## Mesh IP Assignment
 
 The server allocates the first free address of `10.100.0.0/16` to a node when it first joins, and keeps it in Raft, so the address survives restarts and failover. A node removed from the configuration gives its address back.

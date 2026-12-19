@@ -25,6 +25,7 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_IN_FLIGHT: usize = 256;
 
 const QTYPE_A: u16 = 1;
+const QTYPE_AAAA: u16 = 28;
 const QTYPE_SRV: u16 = 33;
 const QTYPE_ANY: u16 = 255;
 const CLASS_IN: u16 = 1;
@@ -158,6 +159,11 @@ fn encode_answers(records: &Records, qtype: u16, domain: &str) -> Vec<Vec<u8>> {
     if matches!(qtype, QTYPE_A | QTYPE_ANY) {
         for ip in &records.a {
             answers.push(rr(QTYPE_A, &ip.octets()));
+        }
+    }
+    if matches!(qtype, QTYPE_AAAA | QTYPE_ANY) {
+        for ip in &records.aaaa {
+            answers.push(rr(QTYPE_AAAA, &ip.octets()));
         }
     }
     if matches!(qtype, QTYPE_SRV | QTYPE_ANY) {
@@ -318,6 +324,13 @@ mod tests {
                 ),
                 record("web.service", DnsRecordType::Srv, &["8080 a.node"], ""),
                 record("db.service", DnsRecordType::A, &["10.200.1.2"], "acme"),
+                record("api.external", DnsRecordType::A, &["198.51.100.1"], ""),
+                record(
+                    "api.external",
+                    DnsRecordType::Aaaa,
+                    &["2001:db8::1", "not-an-address"],
+                    "",
+                ),
             ])
             .await;
         resolver
@@ -348,10 +361,51 @@ mod tests {
         assert_eq!(&resp[port_at..port_at + 2], &8080u16.to_be_bytes());
 
         // AAAA: the name exists but has no such records.
-        let resp = handle_query(&query("web.service.fleet.test", 28), &resolver, None)
+        let resp = handle_query(
+            &query("web.service.fleet.test", QTYPE_AAAA),
+            &resolver,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((rcode(&resp), ancount(&resp)), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn answers_aaaa_for_ipv6_addresses() {
+        let resolver = resolver().await;
+        let resp = handle_query(
+            &query("api.external.fleet.test", QTYPE_AAAA),
+            &resolver,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!((rcode(&resp), ancount(&resp)), (0, 1));
+        // TYPE AAAA, CLASS IN, then a 16-byte RDATA (malformed values skipped).
+        let ip: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert!(resp.ends_with(&ip.octets()));
+        assert_eq!(
+            &resp[resp.len() - 18..resp.len() - 16],
+            &16u16.to_be_bytes()
+        );
+        let type_at = resp.len() - 16 - 2 - 4 - 2 - 2;
+        assert_eq!(&resp[type_at..type_at + 2], &QTYPE_AAAA.to_be_bytes());
+
+        // A queries still get only the IPv4 address, ANY gets both.
+        let resp = handle_query(&query("api.external.fleet.test", QTYPE_A), &resolver, None)
             .await
             .unwrap();
-        assert_eq!((rcode(&resp), ancount(&resp)), (0, 0));
+        assert_eq!(ancount(&resp), 1);
+        assert!(resp.ends_with(&[198, 51, 100, 1]));
+        let resp = handle_query(
+            &query("api.external.fleet.test", QTYPE_ANY),
+            &resolver,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ancount(&resp), 2);
     }
 
     #[tokio::test]

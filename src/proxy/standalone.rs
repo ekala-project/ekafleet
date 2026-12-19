@@ -59,7 +59,7 @@ pub async fn run_standalone(config: ProxyConfig) -> anyhow::Result<()> {
     let mut proxy = ProxyListener::for_ingress(&ingress, authorizer)
         .with_resilience(CircuitBreakerRegistry::default(), Default::default());
     if let (Some(addr), Some(tls)) = (config.tls_listen, tls) {
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = super::listener::bind(addr)?;
         proxy = proxy.with_https_port(listener.local_addr()?.port());
         tokio::spawn(proxy.clone().serve_tls(listener, tls));
     }

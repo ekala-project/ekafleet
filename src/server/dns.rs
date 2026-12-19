@@ -26,7 +26,7 @@
 //! A replica is serving when its node reports it running and not unhealthy.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
@@ -60,7 +60,7 @@ pub struct DnsInputs {
     /// (node, service) pairs whose replica is serving.
     pub serving: HashSet<(String, String)>,
     /// Serving addresses of each external service.
-    pub external: BTreeMap<String, Vec<SocketAddrV4>>,
+    pub external: BTreeMap<String, Vec<SocketAddr>>,
     /// Services federation peers export, by (peer, service).
     pub federated: BTreeMap<(String, String), ExportedService>,
 }
@@ -93,6 +93,19 @@ impl DnsInputs {
         }
         inputs
     }
+}
+
+/// Split addresses into sorted, deduplicated IPv4 (A) and IPv6 (AAAA)
+/// record values.
+fn by_family(ips: impl IntoIterator<Item = IpAddr>) -> (Vec<String>, Vec<String>) {
+    let (v4, v6): (BTreeSet<IpAddr>, BTreeSet<IpAddr>) = ips
+        .into_iter()
+        .map(|ip| ip.to_canonical())
+        .partition(IpAddr::is_ipv4);
+    (
+        v4.iter().map(IpAddr::to_string).collect(),
+        v6.iter().map(IpAddr::to_string).collect(),
+    )
 }
 
 /// Every node's record set, sorted so equal inputs give equal snapshots.
@@ -155,8 +168,7 @@ pub fn build_records(inputs: &DnsInputs) -> BTreeMap<String, Vec<DnsRecord>> {
         }
     }
     for (name, endpoints) in &inputs.external {
-        let ips: BTreeSet<String> = endpoints.iter().map(|a| a.ip().to_string()).collect();
-        if ips.is_empty() {
+        if endpoints.is_empty() {
             continue;
         }
         let name = format!("{name}.external");
@@ -164,12 +176,13 @@ pub fn build_records(inputs: &DnsInputs) -> BTreeMap<String, Vec<DnsRecord>> {
             .iter()
             .map(|a| format!("{} {name}", a.port()))
             .collect();
-        fleet.push(record(
-            name.clone(),
-            DnsRecordType::A,
-            ips.into_iter().collect(),
-            "",
-        ));
+        let (v4, v6) = by_family(endpoints.iter().map(SocketAddr::ip));
+        if !v4.is_empty() {
+            fleet.push(record(name.clone(), DnsRecordType::A, v4, ""));
+        }
+        if !v6.is_empty() {
+            fleet.push(record(name.clone(), DnsRecordType::Aaaa, v6, ""));
+        }
         fleet.push(record(
             name,
             DnsRecordType::Srv,
@@ -178,16 +191,23 @@ pub fn build_records(inputs: &DnsInputs) -> BTreeMap<String, Vec<DnsRecord>> {
         ));
     }
     for ((peer, service), exported) in &inputs.federated {
-        if exported.addresses.is_empty() {
+        if exported.addresses.is_empty() && exported.addresses6.is_empty() {
             continue;
         }
         let name = format!("{service}.{peer}.federation");
-        fleet.push(record(
-            name.clone(),
-            DnsRecordType::A,
-            exported.addresses.iter().map(Ipv4Addr::to_string).collect(),
-            "",
-        ));
+        let (v4, v6) = by_family(
+            exported
+                .addresses
+                .iter()
+                .map(|ip| IpAddr::V4(*ip))
+                .chain(exported.addresses6.iter().map(|ip| IpAddr::V6(*ip))),
+        );
+        if !v4.is_empty() {
+            fleet.push(record(name.clone(), DnsRecordType::A, v4, ""));
+        }
+        if !v6.is_empty() {
+            fleet.push(record(name.clone(), DnsRecordType::Aaaa, v6, ""));
+        }
         let srv: BTreeSet<String> = exported
             .ports
             .iter()
@@ -388,6 +408,16 @@ mod tests {
                             name: "http".into(),
                             port: 8080,
                         }],
+                        addresses6: vec!["2001:db8::7".parse().unwrap()],
+                    },
+                ),
+                (
+                    ("west".into(), "v6".into()),
+                    ExportedService {
+                        name: "v6".into(),
+                        addresses: vec![],
+                        ports: vec![],
+                        addresses6: vec!["2001:db8::8".parse().unwrap()],
                     },
                 ),
                 (
@@ -396,6 +426,7 @@ mod tests {
                         name: "idle".into(),
                         addresses: vec![],
                         ports: vec![],
+                        addresses6: vec![],
                     },
                 ),
             ]),
@@ -416,6 +447,19 @@ mod tests {
             ["8080 api.west.federation"]
         );
         assert!(!a.iter().any(|r| r.name == "idle.west.federation"));
+        assert_eq!(
+            find(a, "api.west.federation", DnsRecordType::Aaaa)
+                .unwrap()
+                .values,
+            ["2001:db8::7"]
+        );
+        assert!(find(a, "v6.west.federation", DnsRecordType::A).is_none());
+        assert_eq!(
+            find(a, "v6.west.federation", DnsRecordType::Aaaa)
+                .unwrap()
+                .values,
+            ["2001:db8::8"]
+        );
     }
 
     #[test]
@@ -432,6 +476,15 @@ mod tests {
                 ),
                 // Every address failing: no records at all.
                 ("down".into(), Vec::new()),
+                (
+                    "api".into(),
+                    vec![
+                        "[2001:db8::2]:443".parse().unwrap(),
+                        "198.51.100.1:443".parse().unwrap(),
+                        "[2001:db8::1]:443".parse().unwrap(),
+                    ],
+                ),
+                ("v6only".into(), vec!["[2001:db8::9]:53".parse().unwrap()]),
             ]),
             ..Default::default()
         };
@@ -444,7 +497,31 @@ mod tests {
             find(a, "db.external", DnsRecordType::Srv).unwrap().values,
             ["5432 db.external"]
         );
+        assert!(find(a, "db.external", DnsRecordType::Aaaa).is_none());
         assert!(!a.iter().any(|r| r.name == "down.external"));
+
+        // Dual-stack: A for the IPv4 addresses, AAAA for the IPv6 ones.
+        assert_eq!(
+            find(a, "api.external", DnsRecordType::A).unwrap().values,
+            ["198.51.100.1"]
+        );
+        assert_eq!(
+            find(a, "api.external", DnsRecordType::Aaaa).unwrap().values,
+            ["2001:db8::1", "2001:db8::2"]
+        );
+        assert!(find(a, "v6only.external", DnsRecordType::A).is_none());
+        assert_eq!(
+            find(a, "v6only.external", DnsRecordType::Aaaa)
+                .unwrap()
+                .values,
+            ["2001:db8::9"]
+        );
+        assert_eq!(
+            find(a, "v6only.external", DnsRecordType::Srv)
+                .unwrap()
+                .values,
+            ["53 v6only.external"]
+        );
     }
 
     #[test]

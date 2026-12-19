@@ -328,14 +328,20 @@ in
 
       proxyListen = lib.mkOption {
         type = lib.types.str;
-        default = "0.0.0.0:8080";
-        description = "Listen address of the ingress proxy.";
+        default = "[::]:8080";
+        description = ''
+          Listen address of the ingress proxy (plain HTTP; TCP routes listen
+          on its address too). `[::]` accepts IPv4 and IPv6 clients, falling
+          back to IPv4 on hosts without IPv6. It also answers the HTTP-01
+          challenges of `tls.acme` routes, which the certificate authority
+          sends to port 80: use `[::]:80` on the nodes their hosts name.
+        '';
       };
 
       proxyTlsListen = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "0.0.0.0:443";
+        example = "[::]:443";
         description = ''
           HTTPS listen address of the ingress proxy, for routes with `tls`.
           When set, plain-HTTP requests for those routes are redirected
@@ -387,12 +393,20 @@ in
         };
 
         advertiseAddr = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "203.0.113.10";
+          type = lib.types.coercedTo (lib.types.nullOr lib.types.str) (a: if a == null then [ ] else [ a ]) (
+            lib.types.listOf lib.types.str
+          );
+          default = [ ];
+          example = [
+            "203.0.113.10"
+            "2001:db8::10"
+          ];
           description = ''
-            Address other nodes reach this node's mesh port on. Defaults to
-            the local address the agent uses to reach the server.
+            Underlay addresses other nodes reach this node's mesh port on,
+            in preference order. IPv6 works like IPv4; a dual-stack node
+            lists one address per family, and each peer uses the first
+            address in a family it has itself. Defaults to the local address
+            the agent uses to reach the server (one family only).
           '';
         };
 
@@ -741,9 +755,9 @@ in
             meshArgs =
               if cfg.agent.mesh.enable then
                 "--mesh-port ${toString cfg.agent.mesh.port}"
-                + lib.optionalString (
-                  cfg.agent.mesh.advertiseAddr != null
-                ) " --advertise-addr ${lib.escapeShellArg cfg.agent.mesh.advertiseAddr}"
+                + lib.concatMapStrings (
+                  addr: " --advertise-addr ${lib.escapeShellArg addr}"
+                ) cfg.agent.mesh.advertiseAddr
               else
                 "--no-mesh";
             dnsArgs =

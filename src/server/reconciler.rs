@@ -1599,6 +1599,7 @@ mod tests {
             external_services: HashMap::new(),
             federation: Default::default(),
             ingress: HashMap::new(),
+            acme: None,
         }
     }
 

@@ -264,6 +264,7 @@ pub async fn serve_http(
         .route("/v1/kv", get(rest_kv_list))
         .route("/v1/metrics/services/{name}", get(rest_service_metrics))
         .route("/v1/cloud/instances", get(rest_cloud_instances))
+        .route("/v1/certificates", get(rest_certificates))
         .route("/ui/", get(ui_handler))
         .route("/ui/{*path}", get(ui_handler))
         .with_state(api_state)
@@ -1165,6 +1166,26 @@ async fn rest_cloud_instances(
     axum::Json(serde_json::json!({
         "cloud_instances": instances,
         "count": instances.len(),
+    }))
+}
+
+/// GET /v1/certificates — ACME certificates of `tls.acme` ingress hosts.
+async fn rest_certificates(
+    axum::extract::State(state): axum::extract::State<HttpApiState>,
+) -> axum::Json<serde_json::Value> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let certificates: Vec<serde_json::Value> =
+        super::acme::certificate_statuses(&state.raft_state, now)
+            .await
+            .iter()
+            .map(super::acme::status_json)
+            .collect();
+    axum::Json(serde_json::json!({
+        "count": certificates.len(),
+        "certificates": certificates,
     }))
 }
 

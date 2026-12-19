@@ -9,6 +9,10 @@
 //! ingress proxy (see [`crate::proxy::routes`]). Like DNS records, a set
 //! is sent when it changes and re-sent periodically for agents that
 //! restarted.
+//!
+//! Every node also gets the HTTP-01 challenges of the pending ACME orders
+//! (see [`super::acme`]), whichever routes it serves: the certificate
+//! authority validates through whichever node the host's DNS names.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
@@ -21,12 +25,16 @@ use super::state::FleetState;
 use crate::config::FleetConfig;
 use crate::proto::server_message::Payload as ServerPayload;
 use crate::proto::{
-    IngressRateLimit, IngressRoute, IngressSplitBackends, IngressUpdate, ServerMessage,
+    AcmeChallenge, IngressRateLimit, IngressRoute, IngressSplitBackends, IngressUpdate,
+    ServerMessage,
 };
 use crate::raft::state::FleetStateMachine;
 
 /// How often routes are recomputed.
 const PUBLISH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a node was last sent (routes and ACME challenges), and when.
+type Sent = (Vec<IngressRoute>, Vec<AcmeChallenge>, Instant);
 
 /// Unchanged route sets are re-sent this often.
 const RESEND_INTERVAL: Duration = Duration::from_secs(30);
@@ -80,6 +88,11 @@ pub fn build_routes(
                             .map(|b| b.iter().cloned().collect())
                             .unwrap_or_default()
                     };
+                    let (tls_cert_secret, tls_key_secret) = route
+                        .tls
+                        .as_ref()
+                        .and_then(|tls| tls.secrets(&route.host))
+                        .unwrap_or_default();
                     route.served_by(node, pool).then(|| IngressRoute {
                         name: name.to_string(),
                         host: route.host.clone(),
@@ -101,16 +114,8 @@ pub fn build_routes(
                         }),
                         client_ip_affinity: route.affinity
                             == Some(crate::config::IngressAffinity::ClientIp),
-                        tls_cert_secret: route
-                            .tls
-                            .as_ref()
-                            .map(|t| t.cert_secret.clone())
-                            .unwrap_or_default(),
-                        tls_key_secret: route
-                            .tls
-                            .as_ref()
-                            .map(|t| t.key_secret.clone())
-                            .unwrap_or_default(),
+                        tls_cert_secret,
+                        tls_key_secret,
                         allowed_callers: route
                             .allowed_callers
                             .iter()
@@ -130,7 +135,7 @@ pub struct IngressPublisher {
     raft_state: FleetStateMachine,
     /// PEM of the fleet root CA, for routes with allowed callers.
     client_ca: String,
-    sent: Mutex<HashMap<String, (Vec<IngressRoute>, Instant)>>,
+    sent: Mutex<HashMap<String, Sent>>,
 }
 
 impl IngressPublisher {
@@ -165,14 +170,16 @@ impl IngressPublisher {
             .map(|n| (n.node_id, n.pool))
             .collect();
         let mut routes = build_routes(&config, &nodes, &DnsInputs::gather(&self.state).await);
+        let challenges = super::acme::pending_challenges(&self.raft_state).await;
 
         let mut sent = self.sent.lock().await;
         sent.retain(|node, _| connected.contains(node));
         let mut count = 0;
         for node in connected {
             let set = routes.remove(&node).unwrap_or_default();
-            if let Some((previous, at)) = sent.get(&node)
+            if let Some((previous, previous_challenges, at)) = sent.get(&node)
                 && *previous == set
+                && *previous_challenges == challenges
                 && at.elapsed() < RESEND_INTERVAL
             {
                 continue;
@@ -181,10 +188,11 @@ impl IngressPublisher {
                 payload: Some(ServerPayload::Ingress(IngressUpdate {
                     routes: set.clone(),
                     client_ca: self.client_ca.clone(),
+                    acme_challenges: challenges.clone(),
                 })),
             };
             if self.state.send_to_agent(&node, msg).await {
-                sent.insert(node, (set, Instant::now()));
+                sent.insert(node, (set, challenges.clone(), Instant::now()));
                 count += 1;
             }
         }
@@ -392,5 +400,116 @@ mod tests {
         let routes = build_routes(&config, &nodes, &DnsInputs::default());
         assert_eq!(routes["a"].len(), 1);
         assert!(routes["a"][0].backends.is_empty());
+    }
+
+    #[test]
+    fn acme_routes_use_the_acme_managers_secrets() {
+        let config: FleetConfig = serde_json::from_value(serde_json::json!({
+            "name": "t",
+            "domain": "fleet.test",
+            "services": {"web": {"command": "/bin/web", "ports": {"http": {"port": 8080}}}},
+            "ingress": {"site": {
+                "host": "www.example.com", "service": "web", "port": "http",
+                "tls": {"acme": true},
+            }},
+        }))
+        .unwrap();
+        let nodes = BTreeMap::from([("a".to_string(), "default".to_string())]);
+        let routes = build_routes(&config, &nodes, &DnsInputs::default());
+        assert_eq!(
+            (
+                routes["a"][0].tls_cert_secret.as_str(),
+                routes["a"][0].tls_key_secret.as_str()
+            ),
+            ("acme.www.example.com.crt", "acme.www.example.com.key")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_node_gets_the_pending_acme_challenges() {
+        use crate::raft::state::{AcmeChallenge as Challenge, AcmeHost, AcmeOrder, Command};
+        let state = FleetState::new();
+        let raft = FleetStateMachine::new();
+        raft.apply_config(Command::ApplyConfig {
+            flake_ref: ".".into(),
+            config_json: serde_json::json!({
+                "name": "t",
+                "domain": "fleet.test",
+                "services": {"web": {"command": "/bin/web", "ports": {"http": {"port": 8080}}}},
+                "ingress": {"site": {
+                    "host": "www.example.com", "service": "web", "port": "http",
+                    "tls": {"acme": true}, "nodes": ["a"],
+                }},
+            })
+            .to_string(),
+            applied_at: 1,
+            applied_by: "test".into(),
+            rollback_of: None,
+            closures: Default::default(),
+            images: Default::default(),
+            watch: None,
+        })
+        .await
+        .unwrap();
+        let mut rx_a = state
+            .register_agent("a", "127.0.0.1:1".into(), "default".into())
+            .await;
+        let mut rx_b = state
+            .register_agent("b", "127.0.0.1:2".into(), "default".into())
+            .await;
+        let publisher = IngressPublisher::new(state.clone(), raft.clone(), String::new());
+        assert_eq!(publisher.publish().await, 2);
+        rx_a.try_recv().unwrap();
+        rx_b.try_recv().unwrap();
+
+        let ordering = |challenges: Vec<Challenge>| AcmeHost {
+            order: Some(AcmeOrder {
+                url: "https://ca.example.net/order/1".into(),
+                directory: "https://ca.example.net/dir".into(),
+                challenges,
+                started_at: 10,
+                ready_at: 0,
+            }),
+            ..Default::default()
+        };
+        let challenge = Challenge {
+            token: "tok".into(),
+            key_authorization: "tok.thumb".into(),
+        };
+        raft.put_acme_host(
+            "www.example.com",
+            Some(ordering(vec![challenge])),
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+        // The challenge goes to node b too, which serves no route for the
+        // host: the certificate authority may reach any node.
+        assert_eq!(publisher.publish().await, 2);
+        for rx in [&mut rx_a, &mut rx_b] {
+            let Some(ServerPayload::Ingress(update)) = rx.try_recv().unwrap().payload else {
+                panic!("expected an IngressUpdate");
+            };
+            assert_eq!(
+                update.acme_challenges,
+                [AcmeChallenge {
+                    host: "www.example.com".into(),
+                    token: "tok".into(),
+                    key_authorization: "tok.thumb".into(),
+                }]
+            );
+        }
+        assert_eq!(publisher.publish().await, 0, "unchanged update re-sent");
+
+        // Withdrawn once the order is no longer pending.
+        raft.put_acme_host("www.example.com", Some(ordering(vec![])), vec![], vec![])
+            .await
+            .unwrap();
+        assert_eq!(publisher.publish().await, 2);
+        let Some(ServerPayload::Ingress(update)) = rx_b.try_recv().unwrap().payload else {
+            panic!("expected an IngressUpdate");
+        };
+        assert!(update.acme_challenges.is_empty());
     }
 }

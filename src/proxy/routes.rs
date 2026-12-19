@@ -3,7 +3,8 @@
 //! The agent writes the routes the server assigned this node (from the
 //! fleet configuration's `ingress`) to [`ROUTES_FILE`]; the unprivileged
 //! proxy polls it and swaps its routing table and upstream pools when it
-//! changes. Routes carry no secrets, so the file is world-readable.
+//! changes. Routes carry no secrets, so the file is world-readable (ACME
+//! key authorizations are served to anyone asking anyway).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -43,6 +44,55 @@ pub struct RoutesFile {
     /// PEM of the fleet root CA, for routes with allowed callers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_ca: String,
+    /// HTTP-01 challenges of pending ACME orders, answered on the
+    /// plain-HTTP listener.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acme_challenges: Vec<AcmeChallenge>,
+}
+
+/// An HTTP-01 challenge: `GET http://<host>/.well-known/acme-challenge/<token>`
+/// is answered with `key_authorization`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct AcmeChallenge {
+    /// Lower case.
+    pub host: String,
+    pub token: String,
+    pub key_authorization: String,
+}
+
+/// Whether `s` is non-empty base64url (RFC 8555 tokens and thumbprints).
+fn is_base64url(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl AcmeChallenge {
+    /// From the server's update; `None` (logged) unless the token and key
+    /// authorization have RFC 8555's shape (`token.thumbprint`).
+    fn from_proto(c: &crate::proto::AcmeChallenge) -> Option<Self> {
+        let host = c.host.to_ascii_lowercase();
+        let valid = !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            && is_base64url(&c.token)
+            && c.key_authorization
+                .strip_prefix(&c.token)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(is_base64url);
+        if !valid {
+            tracing::warn!(host = %c.host, token = %c.token, "Ignoring a malformed ACME challenge");
+            return None;
+        }
+        Some(Self {
+            host,
+            token: c.token.clone(),
+            key_authorization: c.key_authorization.clone(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -162,7 +212,17 @@ impl RoutesFile {
         } else {
             String::new()
         };
-        Self { routes, client_ca }
+        let mut acme_challenges: Vec<AcmeChallenge> = update
+            .acme_challenges
+            .iter()
+            .filter_map(AcmeChallenge::from_proto)
+            .collect();
+        acme_challenges.sort_by(|a, b| (&a.host, &a.token).cmp(&(&b.host, &b.token)));
+        Self {
+            routes,
+            client_ca,
+            acme_challenges,
+        }
     }
 
     /// Write to `path` unless it already holds exactly these routes.
@@ -239,6 +299,10 @@ impl RoutesFile {
             .replace(&self.routes, previous.map_or(&[][..], |p| &p.routes))
             .await;
         ingress.router.update_routes(&table).await;
+        ingress
+            .routes
+            .set_acme_challenges(&self.acme_challenges)
+            .await;
         if let Some(tls) = &ingress.tls {
             tls.load(self).await;
         }
@@ -302,6 +366,7 @@ mod tests {
                 ..Default::default()
             }],
             client_ca: "CA".into(),
+            ..Default::default()
         }
     }
 
@@ -414,6 +479,7 @@ mod tests {
                 split,
             ],
             client_ca: String::new(),
+            ..Default::default()
         }
         .write(&path)
         .await
@@ -472,6 +538,152 @@ mod tests {
         shutdown.cancel();
     }
 
+    #[tokio::test]
+    async fn the_wildcard_listener_is_dual_stack() {
+        // A backend that answers with the X-Forwarded-For it saw.
+        let app = axum::Router::new().fallback(|headers: axum::http::HeaderMap| async move {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let ingress = Ingress::default();
+        RoutesFile {
+            routes: vec![http_route("site", "*", "/", vec![backend])],
+            client_ca: String::new(),
+            ..Default::default()
+        }
+        .apply(None, &ingress)
+        .await;
+        let listener = crate::proxy::listener::bind("[::]:0".parse().unwrap()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ipv6 = listener.local_addr().unwrap().is_ipv6();
+        let authorizer = SpiffeAuthorizer::new("fleet.test");
+        tokio::spawn(ProxyListener::for_ingress(&ingress, authorizer).serve(listener));
+
+        let client = reqwest::Client::new();
+        let forwarded_for = |url: String| {
+            let client = client.clone();
+            async move { client.get(url).send().await.unwrap().text().await.unwrap() }
+        };
+        // IPv4 clients reach the IPv6 wildcard socket and are seen as IPv4,
+        // not as `::ffff:127.0.0.1`.
+        assert_eq!(
+            forwarded_for(format!("http://127.0.0.1:{port}/")).await,
+            "127.0.0.1"
+        );
+        if ipv6 {
+            assert_eq!(forwarded_for(format!("http://[::1]:{port}/")).await, "::1");
+        }
+    }
+
+    #[test]
+    fn malformed_acme_challenges_are_dropped() {
+        let challenge =
+            |host: &str, token: &str, key_authorization: &str| crate::proto::AcmeChallenge {
+                host: host.into(),
+                token: token.into(),
+                key_authorization: key_authorization.into(),
+            };
+        let update = IngressUpdate {
+            acme_challenges: vec![
+                challenge("WWW.Example.com", "tok_1-a", "tok_1-a.thumb-print_"),
+                challenge("www.example.com", "../etc", "../etc.thumb"),
+                challenge("www.example.com", "tok2", "other.thumb"),
+                challenge("www.example.com", "tok3", "tok3."),
+                challenge("bad host", "tok4", "tok4.thumb"),
+            ],
+            ..Default::default()
+        };
+        let file = RoutesFile::from_update(&update, &HashMap::new());
+        assert_eq!(
+            file.acme_challenges,
+            [AcmeChallenge {
+                host: "www.example.com".into(),
+                token: "tok_1-a".into(),
+                key_authorization: "tok_1-a.thumb-print_".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn acme_challenges_are_answered_over_plain_http_only_while_pending() {
+        let site = backend("site").await;
+        let ingress = Ingress::default();
+        let challenge = AcmeChallenge {
+            host: "www.example.com".into(),
+            token: "tok1".into(),
+            key_authorization: "tok1.thumb".into(),
+        };
+        // A TLS route: other plain-HTTP requests are redirected to HTTPS.
+        let route = Route {
+            tls: Some("digest".into()),
+            ..http_route("site", "www.example.com", "/", vec![site])
+        };
+        let mut file = RoutesFile {
+            routes: vec![route],
+            acme_challenges: vec![challenge],
+            ..Default::default()
+        };
+        file.apply(None, &ingress).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let authorizer = SpiffeAuthorizer::new("fleet.test");
+        tokio::spawn(
+            ProxyListener::for_ingress(&ingress, authorizer)
+                .with_https_port(8443)
+                .serve(listener),
+        );
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let get = |host: &'static str, path: &'static str| {
+            let client = client.clone();
+            async move {
+                let resp = client
+                    .get(format!("http://{proxy}{path}"))
+                    .header("host", host)
+                    .send()
+                    .await
+                    .unwrap();
+                (resp.status().as_u16(), resp.text().await.unwrap())
+            }
+        };
+        let path = "/.well-known/acme-challenge/tok1";
+        assert_eq!(
+            get("WWW.example.com:80", path).await,
+            (200, "tok1.thumb".into())
+        );
+        // Another token, host or method falls through to routing.
+        assert_eq!(
+            get("www.example.com", "/.well-known/acme-challenge/tok2")
+                .await
+                .0,
+            308
+        );
+        assert_eq!(get("api.example.com", path).await.0, 404);
+        let post = client
+            .post(format!("http://{proxy}{path}"))
+            .header("host", "www.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post.status().as_u16(), 308);
+
+        // Withdrawn with the next routes.
+        let previous = file.clone();
+        file.acme_challenges.clear();
+        file.apply(Some(&previous), &ingress).await;
+        assert_eq!(get("www.example.com", path).await.0, 308);
+    }
+
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -505,6 +717,7 @@ mod tests {
         RoutesFile {
             routes: vec![route],
             client_ca: String::new(),
+            ..Default::default()
         }
         .write(&path)
         .await
@@ -619,6 +832,7 @@ mod tests {
         RoutesFile {
             routes: vec![open, guarded],
             client_ca: fleet_ca.root_certificate_pem().await.unwrap(),
+            ..Default::default()
         }
         .write(&path)
         .await

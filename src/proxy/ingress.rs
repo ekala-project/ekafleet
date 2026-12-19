@@ -17,7 +17,7 @@ use tokio::sync::RwLock;
 use super::l4::TcpRoutes;
 use super::ratelimit::{RateLimitConfig, RateLimiter};
 use super::router::ProxyRouter;
-use super::routes::Route;
+use super::routes::{AcmeChallenge, Route};
 use super::tls::IngressTls;
 use super::upstream::UpstreamPool;
 
@@ -191,6 +191,8 @@ pub struct RouteTable {
 struct Tables {
     options: HashMap<String, Arc<RouteOptions>>,
     tcp: HashMap<u16, String>,
+    /// (host, token) → key authorization of pending ACME challenges.
+    acme: HashMap<(String, String), String>,
 }
 
 impl RouteTable {
@@ -227,6 +229,29 @@ impl RouteTable {
             .iter()
             .filter_map(|r| Some((r.tcp_port?, r.name.clone())))
             .collect();
+    }
+
+    /// Answer exactly these ACME challenges.
+    pub async fn set_acme_challenges(&self, challenges: &[AcmeChallenge]) {
+        self.inner.write().await.acme = challenges
+            .iter()
+            .map(|c| {
+                (
+                    (c.host.clone(), c.token.clone()),
+                    c.key_authorization.clone(),
+                )
+            })
+            .collect();
+    }
+
+    /// The key authorization answering `token` for `host` (lower case).
+    pub async fn acme_challenge(&self, host: &str, token: &str) -> Option<String> {
+        self.inner
+            .read()
+            .await
+            .acme
+            .get(&(host.to_string(), token.to_string()))
+            .cloned()
     }
 
     /// Forget idle clients' rate-limit state on every route.
@@ -344,6 +369,21 @@ mod tests {
             .mark_unhealthy("site", other.parse().unwrap())
             .await;
         assert_eq!(options.pick(&upstream, client).await.unwrap().1, mine);
+
+        // An IPv4 client seen through a dual-stack socket is the same
+        // client, and one IPv6 /64 is one client.
+        assert_eq!(
+            options
+                .pick(&upstream, ip("::ffff:192.0.2.7"))
+                .await
+                .unwrap()
+                .1,
+            mine
+        );
+        let (_, v6) = options.pick(&upstream, ip("2001:db8::1")).await.unwrap();
+        for host in ["2001:db8::2", "2001:db8::ffff:1"] {
+            assert_eq!(options.pick(&upstream, ip(host)).await.unwrap().1, v6);
+        }
     }
 
     #[tokio::test]

@@ -20,4 +20,6 @@
   fleet-module = import ./fleet-module.nix { inherit pkgs lib; };
   ha-cluster = import ./ha-cluster.nix { inherit pkgs lib; };
   standalone-host = import ./standalone-host.nix { inherit pkgs lib; };
+  acme = import ./acme.nix { inherit pkgs lib; };
+  ipv6 = import ./ipv6.nix { inherit pkgs lib; };
 }

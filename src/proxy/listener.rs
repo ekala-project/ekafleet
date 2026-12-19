@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -17,6 +17,9 @@ use crate::proxy::mtls::SpiffeAuthorizer;
 use crate::proxy::router::ProxyRouter;
 use crate::proxy::tls::IngressTls;
 use crate::proxy::upstream::UpstreamPool;
+
+/// Where HTTP-01 challenges are fetched (RFC 8555 §8.3).
+pub const ACME_CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 
 /// HTTP reverse proxy listener that routes requests to backend services
 /// based on the ProxyRouter configuration. Supports all HTTP methods,
@@ -83,9 +86,9 @@ impl ProxyListener {
         self
     }
 
-    /// Start the HTTP proxy listener on the given address.
+    /// Start the HTTP proxy listener on the given address (see [`bind`]).
     pub async fn start(self, bind_addr: SocketAddr) -> Result<(), std::io::Error> {
-        let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+        let listener = bind(bind_addr)?;
         self.serve(listener).await
     }
 
@@ -176,10 +179,53 @@ impl ProxyListener {
     }
 }
 
+/// Bind a TCP listener on `addr`. The IPv6 wildcard `[::]` is dual-stack:
+/// it accepts IPv4 clients too, whatever `net.ipv6.bindv6only` says, and
+/// on a host without IPv6 it falls back to `0.0.0.0` on the same port.
+pub fn bind(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let wildcard6 = addr.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let listen = |addr: SocketAddr| -> std::io::Result<tokio::net::TcpListener> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        if wildcard6 && addr.is_ipv6() {
+            socket.set_only_v6(false)?;
+        }
+        socket.set_reuse_address(true)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(1024)?;
+        tokio::net::TcpListener::from_std(socket.into())
+    };
+    match listen(addr) {
+        Err(e)
+            if wildcard6
+                && matches!(
+                    e.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
+                ) =>
+        {
+            let fallback = SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port());
+            tracing::warn!(addr = %addr, fallback = %fallback, error = %e, "No IPv6 on this host; listening on IPv4 only");
+            listen(fallback)
+        }
+        result => result,
+    }
+}
+
+/// `addr` with an IPv4-mapped IPv6 address (`::ffff:192.0.2.1`, how a
+/// dual-stack listener sees IPv4 clients) turned back into IPv4, so client
+/// addresses look the same whichever socket accepted them.
+pub fn canonical_client(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
+}
+
 /// The next connection; `None` after a (logged) accept error.
 async fn accept(listener: &tokio::net::TcpListener) -> Option<(tokio::net::TcpStream, SocketAddr)> {
     match listener.accept().await {
-        Ok(accepted) => Some(accepted),
+        Ok((stream, client)) => Some((stream, canonical_client(client))),
         Err(e) => {
             tracing::warn!(error = %e, "Proxy accept failed");
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -228,19 +274,47 @@ fn is_idempotent(method: &axum::http::Method) -> bool {
     )
 }
 
+/// The host a request is for: its `Host` header, or for HTTP/2 (which
+/// carries it in the `:authority` pseudo-header) its URI's authority.
+fn request_host<B>(req: &axum::http::Request<B>) -> String {
+    req.headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.to_string()))
+        .unwrap_or_default()
+}
+
 /// Handle an incoming proxy request by forwarding it to the resolved upstream.
 /// Preserves HTTP method, headers, and body. Applies circuit breaking and retries.
 async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl IntoResponse {
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let host = request_host(&req);
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| q.to_string());
     let method = req.method().clone();
     let conn = req.extensions().get::<ConnInfo>().cloned();
+
+    // HTTP-01 challenges of pending ACME orders, ahead of routing (and of
+    // the redirect of TLS routes to HTTPS).
+    if let Some(token) = path.strip_prefix(ACME_CHALLENGE_PATH)
+        && (method == axum::http::Method::GET || method == axum::http::Method::HEAD)
+        && !conn.as_ref().is_some_and(|c| c.tls)
+        && let Some(key_authorization) = state
+            .routes
+            .acme_challenge(
+                &super::router::host_without_port(&host).to_ascii_lowercase(),
+                token,
+            )
+            .await
+    {
+        tracing::info!(host = %host, token = %token, "Answered an ACME challenge");
+        return (
+            [(axum::http::header::CONTENT_TYPE, "text/plain")],
+            key_authorization,
+        )
+            .into_response();
+    }
+
     let client_ip = conn
         .as_ref()
         .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |c| c.client.ip());
@@ -478,4 +552,28 @@ async fn forward_request(
         let (parts, body) = resp.into_parts();
         Response::from_parts(parts, Body::new(body))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_host;
+
+    #[test]
+    fn http2_requests_are_routed_by_their_authority() {
+        let http1 = axum::http::Request::builder()
+            .uri("/index.html")
+            .header("host", "www.example.test")
+            .body(())
+            .unwrap();
+        assert_eq!(request_host(&http1), "www.example.test");
+        // HTTP/2 has no Host header, only `:authority`.
+        let http2 = axum::http::Request::builder()
+            .version(axum::http::Version::HTTP_2)
+            .uri("https://www.example.test:8443/index.html")
+            .body(())
+            .unwrap();
+        assert_eq!(request_host(&http2), "www.example.test:8443");
+        let neither = axum::http::Request::builder().uri("/").body(()).unwrap();
+        assert_eq!(request_host(&neither), "");
+    }
 }

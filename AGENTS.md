@@ -49,6 +49,7 @@ validation checks.
 | Certificate Authority | `src/ca/` | Root + intermediate CA keys, leaf issuance, SPIFFE SVIDs |
 | Secret Storage | `src/secrets/`, `src/server/dynamic.rs` | AES-256-GCM encryption, per-agent HKDF key derivation, AAD binding, dynamic DB admin URLs (never logged) |
 | Auth & RBAC | `src/server/api.rs`, `src/server/rbac.rs` | mTLS SPIFFE ID extraction, bearer tokens, namespace-scoped RBAC |
+| ACME certificates | `src/server/acme.rs`, `src/proxy/listener.rs` | Account + certificate keys sealed under the fleet key as reserved `_fleet` `acme.*` secrets, issued chains checked against key and host, challenges answered on plain HTTP only |
 | Transit Encryption | `src/secrets/transit.rs`, `src/server/transit.rs` | Keys sealed under the fleet key, name+version AAD, workload access limited to declared `transitKeys` |
 | Seal Module | `src/server/seal.rs` | PBKDF2+AES-256-GCM envelope encryption for key material at rest |
 | Workload Attestation | `src/spiffe/workload_attestor.rs` | Cgroup-only attestation (no env var fallback), PID→service mapping |
@@ -99,6 +100,7 @@ src/
 │   ├── dns.rs           # Builds per-node DNS records (services, nodes, external, federation)
 │   ├── external.rs      # Health checks for `externalServices`
 │   ├── ingress.rs       # Per-node ingress routes + serving backends → IngressUpdate
+│   ├── acme.rs          # Leader orders + renews `tls.acme` route certificates (HTTP-01)
 │   ├── dynamic.rs       # Lease manager: issue/renew/drop dynamic DB users; lease RPCs
 │   ├── rebalance.rs     # Stateful drift: `ekafleet rebalance` move plan/apply + settle
 │   ├── moves.rs         # Volume moves: destination pre-flight, revert on unhealthy, discard left-over copies
@@ -199,7 +201,7 @@ src/
 ├── proxy/
 │   ├── mod.rs           # Proxy module
 │   ├── router.rs        # L7 HTTP reverse proxy
-│   ├── routes.rs        # Ingress routes file (agent writes, proxy polls)
+│   ├── routes.rs        # Ingress routes file + pending ACME challenges (agent writes, proxy polls)
 │   ├── ingress.rs       # Per-route options: split, client-IP affinity, rate limit, callers
 │   ├── tls.rs           # Route certificates (agent writes, proxy serves by SNI)
 │   ├── l4.rs            # L4 TCP routes (tcpPort)
@@ -284,7 +286,7 @@ tests/
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, acme, ipv6)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths
@@ -317,7 +319,7 @@ Do not commit with attribution lines (no `Co-Authored-By`).
 - **`#[allow(dead_code)]`** on modules in `lib.rs` is intentional during buildout.
   Do not remove these unless you've verified all items in the module are used.
 - **CLI commands**: `server`, `agent`, `dev`, `plan`, `apply`, `status`, `drift`,
-  `rollback`, `flake-watch show/stop/check`, `capacity`, `services`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
+  `rollback`, `flake-watch show/stop/check`, `capacity`, `services`, `certificates`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
   `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
   `acl token create/list/revoke`, `secret set/list/delete/versions/rollback/leases/revoke`,
   `transit key create/rotate/list/delete`, `transit encrypt/decrypt`, `generation list/switch/diff`,

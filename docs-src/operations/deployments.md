@@ -205,6 +205,7 @@ Event types:
 | `deploy.started`, `deploy.succeeded`, `deploy.failed`, `deploy.rolled_back` | Per-service deployments |
 | `drain.started`, `drain.completed` | A node is drained, and later has no instances left |
 | `node.connected`, `node.left` | Agents connect, or are evicted after missing heartbeats |
+| `acme.issued`, `acme.failed` | An ACME certificate of a `tls.acme` ingress route is issued, or an order fails ([details](proxy.md#acme-certificates)) |
 
 Each body is the event (`id`, `type`, `timestamp`, `fleet`, `level`,
 `category`, `service`, `node`, `message`). Headers include

@@ -1,4 +1,5 @@
 pub mod access_audit;
+pub mod acme;
 pub mod admission;
 mod agent_msg;
 pub mod alerts;

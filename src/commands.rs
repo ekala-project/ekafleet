@@ -123,7 +123,7 @@ async fn connect_one(
         }
         // When connecting by IP, the CA validates the chain but SNI/hostname
         // verification needs a name; use the server's canonical identity.
-        if server.starts_with(|c: char| c.is_ascii_digit()) {
+        if server.parse::<std::net::SocketAddr>().is_ok() {
             tls = tls.domain_name("ekafleet");
         }
         tonic::transport::Endpoint::from_shared(format!("https://{server}"))?
@@ -798,6 +798,60 @@ pub async fn cmd_capacity(server: String) -> anyhow::Result<()> {
                 pool.name, pool.machine_count, alloc_cpu, sched_cpu, alloc_mem, sched_mem
             );
         }
+    }
+    Ok(())
+}
+
+pub async fn cmd_certificates(server: String, output: &OutputFormat) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let certificates = client
+        .list_certificates(ekafleet::proto::ListCertificatesRequest {})
+        .await?
+        .into_inner()
+        .certificates;
+    if matches!(output, OutputFormat::Json) {
+        let json: Vec<_> = certificates
+            .iter()
+            .map(ekafleet::server::acme::status_json)
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&json)?);
+        return Ok(());
+    }
+    if certificates.is_empty() {
+        println!("No ingress route has `tls.acme`.");
+        return Ok(());
+    }
+    let time = |t: u64| {
+        if t == 0 {
+            "-".to_string()
+        } else {
+            format_unix_time(t)
+        }
+    };
+    println!(
+        "{:<32} {:<9} {:<21} {:<21} NOTE",
+        "HOST", "STATE", "EXPIRES", "RENEWS"
+    );
+    for c in &certificates {
+        let note = if !c.last_error.is_empty() {
+            format!(
+                "{} failure(s), next attempt {}: {}",
+                c.failures,
+                time(c.next_attempt),
+                c.last_error
+            )
+        } else if c.order_started_at > 0 {
+            format!("ordering since {}", ago(c.order_started_at))
+        } else {
+            String::new()
+        };
+        println!(
+            "{:<32} {:<9} {:<21} {:<21} {note}",
+            c.host,
+            c.state,
+            time(c.not_after),
+            time(c.renew_at)
+        );
     }
     Ok(())
 }

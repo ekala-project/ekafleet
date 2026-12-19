@@ -146,6 +146,12 @@ When rotation is triggered, the server:
 3. Persists the new key to disk
 4. Pushes new HKDF-derived keys to every connected agent
 
+Stored secrets include the server-managed `_fleet` ones: the ACME account
+key (`acme.account`) and the certificates and keys of `tls.acme` ingress
+routes (`acme.<host>.crt`, `acme.<host>.key`; see
+[ACME Certificates](proxy.md#acme-certificates)), which `ekafleet secret
+set/delete/rollback` refuse to touch.
+
 The response reports how many agents were notified. Agents that reconnect after rotation receive the current key automatically. Secret plaintext values are unchanged — only the encryption key protecting them is rotated.
 
 Rotate the fleet key periodically or after any suspected compromise of an agent node.

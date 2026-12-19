@@ -57,7 +57,7 @@ impl TcpRoutes {
             if listening.contains_key(&port) {
                 continue;
             }
-            let listener = match TcpListener::bind((self.ip, port)).await {
+            let listener = match super::listener::bind((self.ip, port).into()) {
                 Ok(listener) => listener,
                 Err(e) => {
                     tracing::warn!(port, error = %e, "Cannot listen for a TCP route");
@@ -81,6 +81,7 @@ async fn accept_loop(listener: TcpListener, port: u16, ingress: Ingress, stop: C
         };
         match accepted {
             Ok((inbound, client)) => {
+                let client = super::listener::canonical_client(client);
                 let ingress = ingress.clone();
                 tokio::spawn(async move {
                     if let Err(e) = forward(inbound, client, port, &ingress).await {

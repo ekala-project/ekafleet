@@ -208,6 +208,10 @@ service FleetControl {
   rpc RaftAddMember(RaftAddMemberRequest) returns (RaftStatusResponse);
   // Remove a server from the cluster. Admin only.
   rpc RaftRemoveMember(RaftRemoveMemberRequest) returns (RaftStatusResponse);
+
+  // Certificates of `tls.acme` ingress hosts: validity, order progress
+  // and the last error.
+  rpc ListCertificates(ListCertificatesRequest) returns (ListCertificatesResponse);
 }
 
 message RaftAddMemberRequest {
@@ -467,6 +471,15 @@ message IngressUpdate {
   // PEM of the fleet root CA, which client SVIDs of routes with
   // allowed_callers chain to.
   string client_ca = 2;
+  // HTTP-01 responses of pending ACME orders, answered by every proxy at
+  // /.well-known/acme-challenge/<token> for the host.
+  repeated AcmeChallenge acme_challenges = 160;
+}
+
+message AcmeChallenge {
+  string host = 1;
+  string token = 2;
+  string key_authorization = 3;
 }
 
 message IngressRoute {
@@ -950,6 +963,11 @@ message WireguardPeer {
   // server from placement, not by the node, so outside `signature`; agents
   // accept only single addresses in the namespace network.
   repeated string routed_ips = 7;
+  // Further underlay endpoints (`ip:port`) after `endpoint`, in preference
+  // order: a dual-stack node advertises one per address family. Peers pick
+  // the first endpoint in a family they have. Covered by `signature` when
+  // not empty (appended to the canonical bytes).
+  repeated string endpoints = 160;
 }
 
 // The complete network policy of one node; it replaces the previous one.
@@ -1794,4 +1812,34 @@ message CacheNarRequest {
 
 message CacheNarChunk {
   bytes data = 1;
+}
+
+message ListCertificatesRequest {}
+
+message ListCertificatesResponse {
+  repeated CertificateStatus certificates = 1;
+}
+
+message CertificateStatus {
+  // Host name the certificate is for.
+  string host = 1;
+  // Ingress routes serving the host.
+  repeated string routes = 2;
+  // "valid", "ordering", "pending" (no certificate yet), "failed" (no
+  // certificate, retrying) or "expired".
+  string state = 3;
+  // Validity of the current certificate (Unix seconds; 0: none).
+  uint64 not_before = 4;
+  uint64 not_after = 5;
+  // When it is renewed (two thirds through its validity).
+  uint64 renew_at = 6;
+  uint64 issued_at = 7;
+  // Directory that issued it.
+  string directory = 8;
+  // Unix seconds the current order was placed; 0: none in progress.
+  uint64 order_started_at = 9;
+  // Orders failed in a row, the last error, and when it is retried.
+  uint32 failures = 10;
+  string last_error = 11;
+  uint64 next_attempt = 12;
 }

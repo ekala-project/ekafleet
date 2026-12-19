@@ -75,8 +75,9 @@ enum Command {
 
     /// Standalone service mesh proxy daemon (process-isolated, unprivileged)
     Proxy {
-        /// HTTP listen address for proxied traffic
-        #[arg(long, default_value = "0.0.0.0:8080")]
+        /// HTTP listen address for proxied traffic (TCP routes listen on
+        /// its address too). The default `[::]` accepts IPv4 and IPv6.
+        #[arg(long, default_value = "[::]:8080")]
         listen: String,
 
         /// SPIFFE trust domain for mTLS authorization
@@ -223,9 +224,16 @@ enum Command {
         #[arg(long, requires = "embedded_agent")]
         agent_data_dir: Option<PathBuf>,
 
-        /// Mesh address other nodes reach the embedded agent on
-        #[arg(long, env = "EKAFLEET_ADVERTISE_ADDR", requires = "embedded_agent")]
-        advertise_addr: Option<std::net::IpAddr>,
+        /// Underlay addresses other nodes reach the embedded agent's mesh
+        /// port on, in preference order (repeat or comma-separate for a
+        /// dual-stack node)
+        #[arg(
+            long,
+            env = "EKAFLEET_ADVERTISE_ADDR",
+            requires = "embedded_agent",
+            value_delimiter = ','
+        )]
+        advertise_addr: Vec<std::net::IpAddr>,
 
         /// UDP port of the embedded agent's WireGuard mesh interface
         #[arg(long, env = "EKAFLEET_MESH_PORT", default_value_t = 51820)]
@@ -299,10 +307,13 @@ enum Command {
         #[arg(long)]
         ca_cert: Option<PathBuf>,
 
-        /// Address other nodes reach this node's WireGuard mesh port on.
-        /// Defaults to the local address used to reach the server.
-        #[arg(long, env = "EKAFLEET_ADVERTISE_ADDR")]
-        advertise_addr: Option<std::net::IpAddr>,
+        /// Underlay addresses other nodes reach this node's WireGuard mesh
+        /// port on, in preference order: repeat (or comma-separate) to
+        /// advertise an IPv4 and an IPv6 address on a dual-stack node; each
+        /// peer uses the first in an address family it has. Defaults to
+        /// the local address used to reach the server.
+        #[arg(long, env = "EKAFLEET_ADVERTISE_ADDR", value_delimiter = ',')]
+        advertise_addr: Vec<std::net::IpAddr>,
 
         /// UDP port of the WireGuard mesh interface
         #[arg(long, env = "EKAFLEET_MESH_PORT", default_value_t = 51820)]
@@ -388,6 +399,10 @@ enum Command {
 
     /// Resource utilization report
     Capacity {},
+
+    /// ACME certificates of `tls.acme` ingress routes: state, expiry,
+    /// renewal time and the last error
+    Certificates {},
 
     /// Service placement listing
     Services {},
@@ -1290,7 +1305,7 @@ async fn main() -> anyhow::Result<()> {
                     data_dir: agent_data_dir.unwrap_or_else(|| data_dir.join("agent")),
                     mesh: ekafleet::mesh::peers::MeshSettings {
                         enabled: !no_mesh,
-                        advertise_addr,
+                        advertise_addrs: advertise_addr,
                         listen_port: mesh_port,
                     },
                     dns: commands::dns_settings(dns_listen, dns_upstream, no_dns)?,
@@ -1351,7 +1366,7 @@ async fn main() -> anyhow::Result<()> {
                 host_key_file,
                 mesh: ekafleet::mesh::peers::MeshSettings {
                     enabled: !no_mesh,
-                    advertise_addr,
+                    advertise_addrs: advertise_addr,
                     listen_port: mesh_port,
                 },
                 dns: commands::dns_settings(dns_listen, dns_upstream, no_dns)?,
@@ -1383,6 +1398,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Rollback { to } => commands::cmd_rollback(to, server).await?,
 
         Command::Capacity {} => commands::cmd_capacity(server).await?,
+        Command::Certificates {} => commands::cmd_certificates(server, &cli.output).await?,
 
         Command::Services {} => commands::cmd_services(server).await?,
 

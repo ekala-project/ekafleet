@@ -80,9 +80,17 @@ async fn apply_ingress(
                 Ok(digest) => {
                     tls.insert(route.name.clone(), digest);
                 }
-                Err(e) => {
-                    tracing::error!(route = %route.name, error = %e, "Cannot install route certificate")
-                }
+                // E.g. a renewed certificate whose key has not arrived
+                // yet: keep serving the installed pair meanwhile.
+                Err(e) => match certs.installed(&route.name).await {
+                    Some(digest) => {
+                        tracing::info!(route = %route.name, error = %e, "Route keeps its installed certificate until the new one is complete");
+                        tls.insert(route.name.clone(), digest);
+                    }
+                    None => {
+                        tracing::error!(route = %route.name, error = %e, "Cannot install route certificate")
+                    }
+                },
             },
             (Err(e), _) | (_, Err(e)) => {
                 tracing::error!(route = %route.name, error = %e, "Cannot read route certificate")
