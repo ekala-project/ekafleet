@@ -458,6 +458,10 @@ message ServerMessage {
     IngressUpdate ingress = 25;
     DiscardVolumesCommand discard_volumes_command = 26;
   }
+  // W3C trace context (`traceparent`, `tracestate`) of the server span
+  // that sent this message, when the server exports traces over OTLP. The
+  // agent handles the message in a child span. Empty otherwise.
+  map<string, string> trace_context = 180;
 }
 
 // The HTTP routes this node's ingress proxy serves. Each update replaces

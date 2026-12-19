@@ -170,6 +170,7 @@ impl SecretPublisher {
                         encrypted_key: derived.to_vec(),
                         version: fleet_key.version,
                     })),
+                    ..Default::default()
                 };
                 if !self.state.send_to_agent(&node, msg).await {
                     continue;
@@ -180,6 +181,7 @@ impl SecretPublisher {
                 let version = update.version;
                 let msg = ServerMessage {
                     payload: Some(ServerPayload::Secret(update)),
+                    ..Default::default()
                 };
                 if !self.state.send_to_agent(&node, msg).await {
                     break;

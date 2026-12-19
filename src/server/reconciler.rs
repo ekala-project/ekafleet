@@ -983,6 +983,7 @@ async fn migrate_volumes(
     };
     let command = |payload| crate::proto::ServerMessage {
         payload: Some(payload),
+        ..Default::default()
     };
     let run = |node: &str, payload, correlation_id: String, timeout| {
         let node = node.to_string();
@@ -1034,6 +1035,16 @@ async fn migrate_volumes(
 }
 
 /// Execute a reconciliation plan.
+#[tracing::instrument(
+    name = "reconcile",
+    skip_all,
+    fields(
+        creates = plan.creates.len() as i64,
+        updates = plan.updates.len() as i64,
+        destroys = plan.destroys.len() as i64,
+        reschedules = plan.reschedules.len() as i64,
+    )
+)]
 async fn apply_plan(
     desired: &FleetConfig,
     plan: &ReconcilePlan,

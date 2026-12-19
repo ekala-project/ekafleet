@@ -172,6 +172,7 @@ pub async fn notify_agents(
                 encrypted_key: derived.to_vec(),
                 version,
             })),
+            ..Default::default()
         };
         if state.send_to_agent(node, msg).await {
             notified += 1;

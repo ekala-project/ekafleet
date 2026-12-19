@@ -139,6 +139,7 @@ pub(super) async fn process_agent_message(
                                 },
                                 request_type: req.request_type,
                             })),
+                            ..Default::default()
                         };
                         state.send_to_agent(node_id, response).await;
                         tracing::info!(
@@ -166,6 +167,7 @@ pub(super) async fn process_agent_message(
                     node_id,
                     ServerMessage {
                         payload: Some(ServerPayload::JwtSvid(response)),
+                        ..Default::default()
                     },
                 )
                 .await;

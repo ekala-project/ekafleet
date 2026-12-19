@@ -126,6 +126,16 @@ impl Default for FleetState {
     }
 }
 
+/// `msg` carrying the trace context of the span sending it, so the agent
+/// handles it in a child span. Unchanged when traces are not exported or
+/// the sender set a context already.
+fn stamp_trace_context(mut msg: ServerMessage) -> ServerMessage {
+    if msg.trace_context.is_empty() {
+        msg.trace_context = crate::telemetry::propagation::current_context_map();
+    }
+    msg
+}
+
 impl FleetState {
     pub fn new() -> Self {
         Self {
@@ -215,9 +225,10 @@ impl FleetState {
             state.assigned.insert(node_id.to_string(), desired.clone());
             state.nodes.get(node_id).map(|n| n.tx.clone())
         };
-        let msg = ServerMessage {
+        let msg = stamp_trace_context(ServerMessage {
             payload: Some(crate::proto::server_message::Payload::DesiredState(desired)),
-        };
+            ..Default::default()
+        });
         let delivered = match tx {
             Some(tx) => tx.send(msg).await.is_ok(),
             None => false,
@@ -272,6 +283,7 @@ impl FleetState {
         }
         let msg = ServerMessage {
             payload: Some(crate::proto::server_message::Payload::Deploy(cmd)),
+            ..Default::default()
         };
         self.send_to_agent(node_id, msg).await
     }
@@ -545,6 +557,7 @@ impl FleetState {
 
     /// Send a message to a specific agent.
     pub async fn send_to_agent(&self, node_id: &str, msg: ServerMessage) -> bool {
+        let msg = stamp_trace_context(msg);
         let state = self.inner.read().await;
         if let Some(node) = state.nodes.get(node_id) {
             node.tx.send(msg).await.is_ok()
@@ -557,6 +570,7 @@ impl FleetState {
     /// Clones senders under a read lock, then sends outside the lock to avoid
     /// holding it across .await points.
     pub async fn broadcast(&self, msg: ServerMessage) {
+        let msg = stamp_trace_context(msg);
         let senders: Vec<(NodeId, mpsc::Sender<ServerMessage>)> = {
             let state = self.inner.read().await;
             state
@@ -1151,6 +1165,7 @@ mod tests {
                     correlation_id: cid.clone(),
                 },
             )),
+            ..Default::default()
         };
 
         let state2 = state.clone();
@@ -1193,6 +1208,7 @@ mod tests {
                     correlation_id: cid.clone(),
                 },
             )),
+            ..Default::default()
         };
 
         // Don't complete the request — it should time out.
@@ -1202,6 +1218,49 @@ mod tests {
         assert!(resp.is_err());
         let status = resp.unwrap_err();
         assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    }
+
+    #[tokio::test]
+    async fn messages_carry_the_trace_context_of_the_span_sending_them() {
+        use tracing::Instrument;
+        let state = FleetState::new();
+        let mut rx = state
+            .register_agent("node-1", "127.0.0.1:5000".into(), "default".into())
+            .await;
+        let message = || ServerMessage {
+            payload: Some(ServerPayload::Peers(Default::default())),
+            ..Default::default()
+        };
+
+        // Not exported: nothing is attached.
+        state.send_to_agent("node-1", message()).await;
+        assert!(rx.recv().await.unwrap().trace_context.is_empty());
+
+        let (subscriber, provider, exporter) =
+            crate::telemetry::propagation::tests::exporting_subscriber();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let span = tracing::info_span!("deploy");
+        state
+            .send_to_agent("node-1", message())
+            .instrument(span.clone())
+            .await;
+        state
+            .assign_desired_state("node-1", Default::default())
+            .instrument(span.clone())
+            .await;
+        state.broadcast(message()).instrument(span.clone()).await;
+        drop(span);
+        let spans = crate::telemetry::propagation::tests::finished(&provider, &exporter);
+        let deploy = &spans[0];
+        let traceparent = format!(
+            "00-{}-{}-01",
+            deploy.span_context.trace_id(),
+            deploy.span_context.span_id()
+        );
+        for _ in 0..3 {
+            let msg = rx.recv().await.unwrap();
+            assert_eq!(msg.trace_context["traceparent"], traceparent);
+        }
     }
 
     #[tokio::test]
@@ -1215,6 +1274,7 @@ mod tests {
                     correlation_id: cid.clone(),
                 },
             )),
+            ..Default::default()
         };
 
         let resp = state

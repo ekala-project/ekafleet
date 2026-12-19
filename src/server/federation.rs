@@ -418,6 +418,7 @@ pub fn trust_bundle_message(
             jwt_bundle_jwks: jwks.as_bytes().to_vec(),
             federated_bundles: federated,
         })),
+        ..Default::default()
     }
 }
 

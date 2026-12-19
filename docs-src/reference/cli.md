@@ -137,6 +137,21 @@ ekafleet proxy [OPTIONS]
 | `--data-dir` | `/var/lib/ekafleet` | Data directory (for SVID material) |
 | `--routes-file` | `/run/ekafleet/ingress-routes.json` | Ingress routes written by the agent; polled for changes |
 
+### OpenTelemetry export
+
+`ekafleet server`, `agent`, `proxy` and `dev` export their traces over OTLP
+when given an endpoint; see [Distributed Tracing](../operations/observability.md#distributed-tracing).
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--otlp-endpoint` | | Collector base URL, `http://` or `https://`, without credentials (`EKAFLEET_OTLP_ENDPOINT`); nothing is exported unless set |
+| `--otlp-protocol` | `grpc` | `grpc` or `http/protobuf` (`EKAFLEET_OTLP_PROTOCOL`) |
+| `--otlp-headers` | | Headers sent with every export, `name=value` comma-separated and percent-encoded (`EKAFLEET_OTLP_HEADERS`); prefer `--otlp-headers-file` |
+| `--otlp-headers-file` | | File holding the headers, one per line or comma-separated (`EKAFLEET_OTLP_HEADERS_FILE`) |
+| `--otlp-ca-cert` | | PEM bundle trusted for an `https://` collector, besides the system roots (`EKAFLEET_OTLP_CA_CERT`) |
+
+The headers and CA options need `--otlp-endpoint`.
+
 ## Deployment
 
 ### `ekafleet plan`

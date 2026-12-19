@@ -259,6 +259,7 @@ fn split_flake_ref(flake_ref: &str) -> (&str, &str) {
     }
 }
 
+#[tracing::instrument(name = "nix", skip_all, fields(otel.name = %what))]
 async fn run_nix(args: Vec<String>, timeout: Duration, what: &str) -> Result<String, NixError> {
     let fut = tokio::process::Command::new("nix")
         .args(&args)

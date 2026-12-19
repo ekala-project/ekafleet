@@ -2,6 +2,10 @@
 
 ekafleet provides a NixOS module at `nix/module.nix` for declarative deployment on EkaOS and NixOS machines.
 
+[NixOS Module Options](generated/nixos-options.md) lists every option with its
+type, default and description, generated from the module itself; the tables
+below cover the common ones.
+
 The module always deploys the **process-isolated topology**: security-sensitive subsystems (CA signer, proxy) run as separate systemd services with maximum hardening. There is no toggle for monolithic mode — the NixOS module is the production deployment path.
 
 ## Server Node
@@ -101,6 +105,19 @@ than 24 hours needs a new token.
 | `proxyListen` | string | `0.0.0.0:8080` | Ingress proxy listen address |
 | `proxyOpenFirewall` | bool | `false` | Open the ingress proxy's port in the firewall (for nodes serving `ingress` routes) |
 | `mesh.trustInterface` | bool | `true` | Trust `wg-fleet` in the firewall, so nodes reach each other's service ports over the mesh |
+
+## Trace Export
+
+`services.ekafleet.otlp` exports the traces of every ekafleet unit on the
+host (server, agent, proxy) to an OpenTelemetry collector; see
+[Distributed Tracing](../operations/observability.md#distributed-tracing).
+
+| Option | Type | Default | Description |
+|--------|------|---------|-------------|
+| `otlp.endpoint` | null or string | `null` | Collector base URL, e.g. `http://otel-collector:4317`; nothing is exported when null |
+| `otlp.protocol` | `"grpc"` or `"http/protobuf"` | `"grpc"` | OTLP transport |
+| `otlp.headersFile` | null or path | `null` | Headers sent with every export (`name=value` per line, percent-encoded), via `LoadCredential` so it may be root-only |
+| `otlp.caCert` | null or path | `null` | PEM bundle trusted for an `https://` collector besides the system roots (via `LoadCredential`) |
 
 ## Combined Node (Server + Agent)
 

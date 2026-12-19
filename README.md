@@ -177,6 +177,20 @@ ekafleet restore     Restore from snapshot
 ekafleet completions Generate shell completions (bash/zsh/fish)
 ```
 
+## Examples
+
+| Example | What it shows |
+|---------|---------------|
+| [`examples/ha-cluster`](examples/ha-cluster) | Three Raft servers and two workers through the NixOS module: key bundle, join tokens, web → backend over fleet DNS, a Workload API client |
+| [`examples/self-hosted`](examples/self-hosted) | A bare-metal fleet: rack-aware spread, rolling updates, a disruption budget |
+| [`examples/single-cloud`](examples/single-cloud) | AWS with an autoscaled worker pool |
+| [`examples/multi-cloud`](examples/multi-cloud) | Multiple regions across AWS and GCP |
+| [`examples/standalone-nonnixos`](examples/standalone-nonnixos) | The agent on a non-NixOS host with Nix |
+| [`examples/custodial-hosting`](examples/custodial-hosting) | A multi-tenant hosting platform from the service catalog |
+
+The [documentation](docs-src/SUMMARY.md) covers operations and reference,
+including every [NixOS module option](docs-src/reference/generated/nixos-options.md).
+
 ## License
 
 [MPL-2.0](LICENSE)

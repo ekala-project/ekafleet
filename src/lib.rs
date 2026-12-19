@@ -15,6 +15,7 @@ pub mod raft;
 pub mod secrets;
 pub mod server;
 pub mod spiffe;
+pub mod telemetry;
 pub mod tls;
 
 pub mod proto {

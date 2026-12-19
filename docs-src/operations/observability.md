@@ -278,9 +278,87 @@ Webhook payloads are JSON with `event`, `data`, and `timestamp` fields. Delivery
 
 ## Distributed Tracing
 
-The reverse proxy propagates W3C Trace Context headers (`traceparent` / `tracestate`) through the request chain. When an incoming request has a `traceparent` header, the proxy generates a child span ID while preserving the trace ID. When no trace context is present, the proxy generates a new one.
+The server, agent and ingress proxy can export their traces to an
+OpenTelemetry collector over OTLP. Export is off by default: without an
+endpoint, no exporter runs and no trace context is added to anything.
 
-This enables integration with OpenTelemetry, Jaeger, and other distributed tracing systems for end-to-end request visibility across fleet services.
+On NixOS, one setting covers every ekafleet unit on the host:
+
+```nix
+services.ekafleet.otlp = {
+  endpoint = "https://otel-collector.internal:4317";
+  protocol = "grpc";                     # or "http/protobuf" (port 4318)
+  headersFile = "/run/keys/otlp-headers"; # e.g. authorization=Bearer%20...
+  caCert = ./collector-ca.pem;           # extra roots for https://
+};
+```
+
+Elsewhere, pass `--otlp-endpoint` (or `EKAFLEET_OTLP_ENDPOINT`) and the
+related flags to `ekafleet server`, `agent`, `proxy` or `dev`; see the
+[CLI reference](../reference/cli.md#opentelemetry-export).
+
+- **Endpoint** is the collector's base URL. With `http/protobuf`, spans are
+  POSTed to `<endpoint>/v1/traces` (an endpoint already ending in
+  `/v1/traces` is used as is). With `grpc`, the URL must not have a path.
+  The endpoint is logged, so `user:password@` in it is refused: send
+  credentials as headers.
+- **Headers** go with every export, typically the collector's credentials.
+  The file holds `name=value` pairs, one per line or comma-separated, with
+  values percent-encoded as in `OTEL_EXPORTER_OTLP_HEADERS`. Header values
+  are never logged.
+- **TLS** to an `https://` collector uses the same post-quantum hybrid
+  key exchange as every other ekafleet link, trusting the system roots plus
+  the optional CA bundle.
+
+Each process reports itself with these resource attributes:
+
+| Attribute | Value |
+|-----------|-------|
+| `service.name` | `ekafleet-server`, `ekafleet-agent` or `ekafleet-proxy` |
+| `service.namespace` | `ekafleet` |
+| `service.version` | the ekafleet version |
+| `service.instance.id`, `ekafleet.node` | the node name (the agent's `--node-name`, else the hostname) |
+| `host.name` | the hostname |
+
+`OTEL_RESOURCE_ATTRIBUTES` adds attributes, and the standard
+`OTEL_TRACES_SAMPLER` / `OTEL_TRACES_SAMPLER_ARG` and `OTEL_BSP_*` batch
+settings apply. Export failures are logged (target `opentelemetry_sdk`)
+and never block the control plane; spans still buffered when a process is
+stopped with SIGTERM are flushed first, for up to 10 seconds.
+
+### What is traced
+
+| Span | Where |
+|------|-------|
+| `fleet.FleetControl/<Method>`, `fleet.FleetBootstrap/<Method>` | every gRPC request to the server (CLI, agents, federation) |
+| `<METHOD> <route>` (e.g. `GET /v1/status`) | every REST API request except `/health` and `/metrics` |
+| `apply`, `nix`, `reconcile`, `deploy` | config applies, the Nix evaluations and builds they run, reconciliation passes and deployments |
+| `agent <Message>` (e.g. `agent DeployCommand`) | each message the agent handles from the server, including the work it starts |
+| `<METHOD> <service>` | each request through the ingress proxy, with its upstream address and response status |
+
+Log lines emitted inside a span are attached to it as span events. Only
+ekafleet's own spans at INFO and above are exported, independent of
+`RUST_LOG`; log output is unchanged.
+
+### Trace context
+
+Traces cross process boundaries with W3C Trace Context
+(`traceparent` / `tracestate`):
+
+- **Callers to the server**: a gRPC or REST request carrying `traceparent`
+  is handled in a child span of the caller's.
+- **Server to agent**: every message the server sends an agent carries the
+  context of the span that sent it, so an agent's work on a command nests
+  under the API request or deployment that asked for it.
+- **Through the proxy**: a request carrying `traceparent` is a child of the
+  caller's span, else the root of a new trace. The upstream request carries
+  the proxy span's context in place of the caller's, so the service's own
+  spans nest under the proxy's. Without export, the proxy passes the
+  headers through untouched.
+
+Raft traffic between servers and health and metrics scrapes are not
+traced. Traces only: ekafleet does not export metrics or logs over OTLP
+(metrics are on the Prometheus endpoint above).
 
 ## Health Status
 

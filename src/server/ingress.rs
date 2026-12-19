@@ -182,6 +182,7 @@ impl IngressPublisher {
                     routes: set.clone(),
                     client_ca: self.client_ca.clone(),
                 })),
+                ..Default::default()
             };
             if self.state.send_to_agent(&node, msg).await {
                 sent.insert(node, (set, Instant::now()));

@@ -297,7 +297,11 @@ pub async fn serve_http(
             }),
         )
         .merge(hook_routes)
-        .merge(authenticated_routes);
+        .merge(authenticated_routes)
+        // A span per request when traces are exported.
+        .layer(axum::middleware::from_fn(
+            crate::telemetry::rest::trace_requests,
+        ));
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
 

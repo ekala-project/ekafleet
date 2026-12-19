@@ -29,9 +29,20 @@
         ];
       };
 
+      optionsDoc = import ./nix/options-doc.nix {
+        pkgs = legacyPackages;
+        inherit (legacyPackages) lib;
+      };
+
       packages = {
         default = legacyPackages.ekaos-fleet;
         ekaos-fleet = legacyPackages.ekaos-fleet;
+        # The generated option references in docs-src/reference/generated.
+        options-docs = optionsDoc.docs;
+      };
+      apps.update-options-docs = {
+        type = "app";
+        program = "${optionsDoc.update}/bin/update-options-docs";
       };
       devShells.default = legacyPackages.dev-shell;
       formatter =
@@ -79,10 +90,19 @@
           };
         in
         {
-          checks = import ./nix/tests {
-            inherit pkgs;
-            inherit (pkgs) lib;
-          };
+          checks =
+            import ./nix/tests {
+              inherit pkgs;
+              inherit (pkgs) lib;
+            }
+            // {
+              # The committed option references match the modules.
+              options-docs =
+                (import ./nix/options-doc.nix {
+                  inherit pkgs;
+                  inherit (pkgs) lib;
+                }).check;
+            };
         }
       )
     );

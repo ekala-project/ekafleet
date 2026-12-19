@@ -71,6 +71,9 @@ enum Command {
         /// Name of the in-process agent's node (defaults to the short hostname)
         #[arg(long, env = "EKAFLEET_NODE_NAME")]
         node_name: Option<String>,
+
+        #[command(flatten)]
+        otlp: ekafleet::telemetry::OtlpArgs,
     },
 
     /// Standalone service mesh proxy daemon (process-isolated, unprivileged)
@@ -99,6 +102,9 @@ enum Command {
         /// Route certificates written by the agent
         #[arg(long, default_value = ekafleet::proxy::tls::TLS_DIR)]
         tls_dir: PathBuf,
+
+        #[command(flatten)]
+        otlp: ekafleet::telemetry::OtlpArgs,
     },
 
     /// Standalone CA signing daemon (process-isolated, no network)
@@ -248,6 +254,9 @@ enum Command {
         /// Run no DNS listeners
         #[arg(long, env = "EKAFLEET_NO_DNS")]
         no_dns: bool,
+
+        #[command(flatten)]
+        otlp: ekafleet::telemetry::OtlpArgs,
     },
 
     /// Start in agent mode (data plane)
@@ -326,6 +335,9 @@ enum Command {
         /// Run no DNS listeners
         #[arg(long, env = "EKAFLEET_NO_DNS")]
         no_dns: bool,
+
+        #[command(flatten)]
+        otlp: ekafleet::telemetry::OtlpArgs,
     },
 
     /// Show desired-vs-actual diff
@@ -1174,20 +1186,51 @@ enum ImagesAction {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        // No color escapes in the journal or other non-terminal sinks.
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
     // Before any TLS: tonic's client channels use the process default.
     ekafleet::tls::install_default();
 
     let cli = Cli::parse();
+    let telemetry = std::sync::Arc::new(ekafleet::telemetry::init(otlp_export(&cli.command)?)?);
+    telemetry.flush_on_sigterm();
+    let result = run(cli).await;
+    telemetry.shutdown();
+    result
+}
 
+/// The OTLP export a daemon command asks for, and who it exports as.
+fn otlp_export(
+    command: &Command,
+) -> anyhow::Result<
+    Option<(
+        ekafleet::telemetry::OtlpConfig,
+        ekafleet::telemetry::ServiceIdentity,
+    )>,
+> {
+    use ekafleet::telemetry::Role;
+    let (otlp, role, node_name) = match command {
+        Command::Server {
+            otlp, node_name, ..
+        }
+        | Command::Dev {
+            otlp, node_name, ..
+        } => (otlp, Role::Server, node_name),
+        Command::Agent {
+            otlp, node_name, ..
+        } => (otlp, Role::Agent, node_name),
+        Command::Proxy { otlp, .. } => (otlp, Role::Proxy, &None),
+        _ => return Ok(None),
+    };
+    let Some(config) = otlp.config()? else {
+        return Ok(None);
+    };
+    let identity = ekafleet::telemetry::ServiceIdentity {
+        role,
+        node_name: commands::node_name_or_hostname(node_name.clone())?,
+    };
+    Ok(Some((config, identity)))
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     // Resolve the connection context once (config file + env + CLI flags) and
     // install it process-wide so `connect_server` picks up TLS/auth/namespace.
     let client_cfg = client_config::ClientConfig::load()?;
@@ -1215,6 +1258,7 @@ async fn main() -> anyhow::Result<()> {
             routes_file,
             tls_listen,
             tls_dir,
+            otlp: _,
         } => {
             commands::cmd_proxy(ekafleet::proxy::standalone::ProxyConfig {
                 listen: listen.parse()?,
@@ -1239,6 +1283,7 @@ async fn main() -> anyhow::Result<()> {
             listen,
             no_agent,
             node_name,
+            otlp: _,
         } => {
             let agent = if no_agent {
                 None
@@ -1283,6 +1328,7 @@ async fn main() -> anyhow::Result<()> {
             dns_listen,
             dns_upstream,
             no_dns,
+            otlp: _,
         } => {
             let agent = if embedded_agent {
                 Some(ekafleet::server::EmbeddedAgentConfig {
@@ -1340,6 +1386,7 @@ async fn main() -> anyhow::Result<()> {
             dns_listen,
             dns_upstream,
             no_dns,
+            otlp: _,
         } => {
             commands::cmd_agent(commands::AgentArgs {
                 join,

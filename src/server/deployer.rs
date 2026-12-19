@@ -110,6 +110,11 @@ pub struct DeploymentPlan {
 }
 
 /// Execute a deployment plan against the fleet.
+#[tracing::instrument(
+    name = "deploy",
+    skip_all,
+    fields(service = %plan.service_name, strategy = ?plan.strategy)
+)]
 pub async fn execute(
     state: &FleetState,
     plan: DeploymentPlan,

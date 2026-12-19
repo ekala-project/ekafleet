@@ -222,6 +222,61 @@ pub(super) async fn converge_services(
     }
 }
 
+/// What a server message is, for its span's name.
+pub(super) fn payload_kind(payload: &ServerPayload) -> &'static str {
+    match payload {
+        ServerPayload::DesiredState(_) => "DesiredState",
+        ServerPayload::Deploy(_) => "Deploy",
+        ServerPayload::Secret(_) => "Secret",
+        ServerPayload::Dns(_) => "Dns",
+        ServerPayload::Cert(_) => "Cert",
+        ServerPayload::Peers(_) => "Peers",
+        ServerPayload::Policy(_) => "Policy",
+        ServerPayload::TrustBundle(_) => "TrustBundle",
+        ServerPayload::AttestChallenge(_) => "AttestChallenge",
+        ServerPayload::FleetKey(_) => "FleetKey",
+        ServerPayload::ExecCommand(_) => "ExecCommand",
+        ServerPayload::LogsCommand(_) => "LogsCommand",
+        ServerPayload::ListGenerationsCommand(_) => "ListGenerationsCommand",
+        ServerPayload::SwitchGenerationCommand(_) => "SwitchGenerationCommand",
+        ServerPayload::DiffGenerationsCommand(_) => "DiffGenerationsCommand",
+        ServerPayload::SystemGcCommand(_) => "SystemGcCommand",
+        ServerPayload::SystemRebootCommand(_) => "SystemRebootCommand",
+        ServerPayload::SystemRebuildCommand(_) => "SystemRebuildCommand",
+        ServerPayload::InspectServiceCommand(_) => "InspectServiceCommand",
+        ServerPayload::MigrateVolumeCommand(_) => "MigrateVolumeCommand",
+        ServerPayload::JwtSvid(_) => "JwtSvid",
+        ServerPayload::Mesh(_) => "Mesh",
+        ServerPayload::ExportVolumesCommand(_) => "ExportVolumesCommand",
+        ServerPayload::VolumeSnapshotCommand(_) => "VolumeSnapshotCommand",
+        ServerPayload::Ingress(_) => "Ingress",
+        ServerPayload::DiscardVolumesCommand(_) => "DiscardVolumesCommand",
+    }
+}
+
+/// The span the agent handles `msg` in: a child of the server span that
+/// sent it, when the message carries one.
+pub(super) fn message_span(msg: &crate::proto::ServerMessage) -> tracing::Span {
+    let kind = msg.payload.as_ref().map_or("Empty", payload_kind);
+    let span = tracing::info_span!(
+        "agent.message",
+        otel.name = %format_args!("agent {kind}"),
+        otel.kind = "consumer",
+        message = kind,
+    );
+    crate::telemetry::propagation::set_parent_from_map(&span, &msg.trace_context);
+    span
+}
+
+/// Run a command in the background, in the span of the message that asked
+/// for it.
+fn spawn_command<F>(command: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(tracing::Instrument::in_current_span(command));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_server_message(
     payload: ServerPayload,
@@ -720,7 +775,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::ExecCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let timeout = Duration::from_secs(cmd.timeout_seconds.max(5) as u64);
                 let result =
                     crate::agent::exec::exec_in_service(&cmd.service_name, &cmd.command, timeout)
@@ -753,7 +808,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::LogsCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let lines = if cmd.lines == 0 { 100 } else { cmd.lines };
                 if cmd.follow {
                     // For follow mode, stream chunks from journalctl
@@ -838,7 +893,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::ListGenerationsCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = list_nix_generations().await;
                 let response = match result {
                     Ok(generations) => AgentCommandResponse {
@@ -866,7 +921,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::SwitchGenerationCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = switch_nix_generation(cmd.generation, &cmd.action).await;
                 let response = match result {
                     Ok(message) => AgentCommandResponse {
@@ -894,7 +949,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::DiffGenerationsCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = diff_nix_generations(cmd.gen_a, cmd.gen_b).await;
                 let response = match result {
                     Ok(diff) => AgentCommandResponse {
@@ -922,7 +977,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::SystemGcCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = run_nix_gc(cmd.dry_run).await;
                 let response = match result {
                     Ok((freed_bytes, output)) => AgentCommandResponse {
@@ -951,7 +1006,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::SystemRebootCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 // Send the success response before initiating the reboot.
                 let resp = AgentCommandResponse {
                     correlation_id,
@@ -978,7 +1033,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::SystemRebuildCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = run_nixos_rebuild().await;
                 let response = match result {
                     Ok(output) => AgentCommandResponse {
@@ -1006,7 +1061,7 @@ pub(super) async fn handle_server_message(
         ServerPayload::InspectServiceCommand(cmd) => {
             let correlation_id = cmd.correlation_id.clone();
             let tx = tx.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = inspect_systemd_service(&cmd.service_name).await;
                 let response = match result {
                     Ok(info) => AgentCommandResponse {
@@ -1033,7 +1088,7 @@ pub(super) async fn handle_server_message(
             let tx = tx.clone();
             let volumes = volumes.clone();
             let node_identity = node_identity.clone();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let result = super::migrate::pull(
                     &volumes,
                     &node_identity,
@@ -1124,7 +1179,7 @@ pub(super) async fn handle_server_message(
                 images.clone(),
             );
             let node = node_id.to_string();
-            tokio::spawn(async move {
+            spawn_command(async move {
                 let (supervisor, local_state, secret_injector, templates, dns, volumes, images) =
                     &ctx;
                 let result = volume_snapshot(&cmd, volumes, || async {
@@ -1576,6 +1631,38 @@ fn apply_deploy(local: &mut LocalState, cmd: &crate::proto::DeployCommand) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_are_handled_in_a_child_of_the_span_that_sent_them() {
+        let (subscriber, provider, exporter) =
+            crate::telemetry::propagation::tests::exporting_subscriber();
+        tracing::subscriber::with_default(subscriber, || {
+            let traced = crate::proto::ServerMessage {
+                payload: Some(ServerPayload::ExecCommand(Default::default())),
+                trace_context: [(
+                    "traceparent".to_string(),
+                    "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
+                )]
+                .into(),
+            };
+            drop(message_span(&traced));
+            // A message from a server that does not export starts a trace.
+            drop(message_span(&crate::proto::ServerMessage::default()));
+        });
+        let spans = crate::telemetry::propagation::tests::finished(&provider, &exporter);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].name, "agent ExecCommand");
+        assert_eq!(spans[0].parent_span_id.to_string(), "b7ad6b7169203331");
+        assert_eq!(
+            spans[0].span_context.trace_id().to_string(),
+            "0af7651916cd43dd8448eb211c80319c"
+        );
+        assert_eq!(spans[1].name, "agent Empty");
+        assert_eq!(
+            spans[1].parent_span_id,
+            opentelemetry::trace::SpanId::INVALID
+        );
+    }
 
     #[test]
     fn a_deploy_before_the_desired_state_changes_nothing() {

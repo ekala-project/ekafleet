@@ -538,6 +538,7 @@ impl FleetControl for FleetControlService {
                         encrypted_key: derived.to_vec(),
                         version: fk.version,
                     })),
+                    ..Default::default()
                 };
                 let _ = self.state.send_to_agent(&node_id, key_msg).await;
             }
@@ -548,10 +549,12 @@ impl FleetControl for FleetControlService {
         if let Some(assignment) = self.mesh.assignment(&node_id).await {
             let msg = ServerMessage {
                 payload: Some(ServerPayload::Mesh(assignment)),
+                ..Default::default()
             };
             let _ = self.state.send_to_agent(&node_id, msg).await;
             let msg = ServerMessage {
                 payload: Some(ServerPayload::Peers(self.mesh.peers_for(&node_id).await)),
+                ..Default::default()
             };
             let _ = self.state.send_to_agent(&node_id, msg).await;
         }
@@ -562,6 +565,7 @@ impl FleetControl for FleetControlService {
         if let Some(desired) = self.state.assigned_desired_state(&node_id).await {
             let msg = ServerMessage {
                 payload: Some(ServerPayload::DesiredState(desired)),
+                ..Default::default()
             };
             let _ = self.state.send_to_agent(&node_id, msg).await;
             self.state.assignments_changed().trigger();
@@ -1419,6 +1423,7 @@ impl FleetControl for FleetControlService {
                 command: req.command.clone(),
                 timeout_seconds: timeout_secs,
             })),
+            ..Default::default()
         };
 
         let resp = self
@@ -1504,6 +1509,7 @@ impl FleetControl for FleetControlService {
                         lines,
                         follow,
                     })),
+                    ..Default::default()
                 };
 
                 match state
@@ -2826,22 +2832,28 @@ pub async fn serve_grpc(
     tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(Duration::from_secs(20)))
         .http2_keepalive_timeout(Some(Duration::from_secs(10)))
-        .add_service(super::leadership::LeaderOnly::new(
-            FleetBootstrapServer::new(bootstrap),
-            leadership.clone(),
+        // A span per request when traces are exported. Not for Raft's
+        // heartbeats and replication between servers.
+        .add_service(crate::telemetry::grpc::GrpcTrace::new(
+            super::leadership::LeaderOnly::new(
+                FleetBootstrapServer::new(bootstrap),
+                leadership.clone(),
+            ),
         ))
         .add_service(
             crate::proto::raft_internal_server::RaftInternalServer::new(raft_service)
                 .max_decoding_message_size(super::raft_rpc::MAX_MESSAGE)
                 .max_encoding_message_size(super::raft_rpc::MAX_MESSAGE),
         )
-        .add_service(super::leadership::LeaderOnly::new(
-            super::access_audit::AuditDenials::new(
-                FleetControlServer::with_interceptor(service, interceptor),
-                audit_log,
-                service_token_store_for_audit,
+        .add_service(crate::telemetry::grpc::GrpcTrace::new(
+            super::leadership::LeaderOnly::new(
+                super::access_audit::AuditDenials::new(
+                    FleetControlServer::with_interceptor(service, interceptor),
+                    audit_log,
+                    service_token_store_for_audit,
+                ),
+                leadership,
             ),
-            leadership,
         ))
         .serve_with_incoming_shutdown(incoming, shutdown.cancelled())
         .await?;

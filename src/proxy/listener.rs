@@ -7,6 +7,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use tracing::Instrument;
 
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -230,7 +231,29 @@ fn is_idempotent(method: &axum::http::Method) -> bool {
 
 /// Handle an incoming proxy request by forwarding it to the resolved upstream.
 /// Preserves HTTP method, headers, and body. Applies circuit breaking and retries.
-async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl IntoResponse {
+async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> Response {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let client_ip = req
+        .extensions()
+        .get::<ConnInfo>()
+        .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |c| c.client.ip());
+    let span = super::tracing_ctx::request_span(
+        req.method(),
+        host,
+        req.uri().path(),
+        client_ip,
+        req.headers(),
+    );
+    let response = proxy_request(state, req).instrument(span.clone()).await;
+    super::tracing_ctx::record_response(&span, response.status());
+    response
+}
+
+async fn proxy_request(state: ProxyState, req: Request) -> Response {
     let host = req
         .headers()
         .get("host")
@@ -264,6 +287,8 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl In
             HeaderValue::from_static(if conn.tls { "https" } else { "http" }),
         );
     }
+    let span = tracing::Span::current();
+    super::tracing_ctx::propagate(&span, &mut original_headers);
 
     // Buffer the body so it can be replayed on retries
     let body_bytes = match axum::body::to_bytes(req.into_body(), 10 * 1024 * 1024).await {
@@ -279,6 +304,8 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl In
             return StatusCode::NOT_FOUND.into_response();
         }
     };
+
+    super::tracing_ctx::record_route(&span, &method, &resolved.service_name);
 
     let options = state.routes.get(&resolved.service_name).await;
     if let Some(options) = &options {
@@ -330,6 +357,8 @@ async fn proxy_handler(State(state): State<ProxyState>, req: Request) -> impl In
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
     };
+
+    span.record("upstream.address", endpoint.to_string());
 
     // Forward the full request with retry logic
     let max_attempts = state.retry_config.max_retries + 1;

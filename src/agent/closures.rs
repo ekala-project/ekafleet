@@ -51,6 +51,12 @@ impl tonic::service::Interceptor for AgentAuth {
         if let Some(bearer) = &self.bearer {
             req.metadata_mut().insert("authorization", bearer.clone());
         }
+        // A request made while handling a server message (fetching its
+        // closures, say) continues that message's trace.
+        crate::telemetry::propagation::inject_metadata(
+            &tracing::Span::current(),
+            req.metadata_mut(),
+        );
         Ok(req)
     }
 }

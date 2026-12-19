@@ -41,6 +41,7 @@ impl ApplyPipeline {
     /// Apply `flake_ref` as `actor`, changing the watch as `watch` says.
     /// Progress goes to `send`; returns the recorded revision, or why it was
     /// not recorded.
+    #[tracing::instrument(name = "apply", skip_all, fields(%flake_ref, %actor))]
     pub async fn run<F, Fut>(
         &self,
         flake_ref: &str,

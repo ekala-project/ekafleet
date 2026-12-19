@@ -51,6 +51,10 @@ A rotation (the `RotateFleetKey` RPC; there is no CLI command for it yet) runs o
 
 ## Forming a cluster
 
+[`examples/ha-cluster`](https://github.com/ekala-project/ekafleet/tree/master/examples/ha-cluster)
+walks through a complete cluster with the NixOS module: three servers, a key
+bundle, workers joining with join tokens, and a deployment.
+
 Start every server with the same `--peers` and its own `--node-id`:
 
 ```sh
