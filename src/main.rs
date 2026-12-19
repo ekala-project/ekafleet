@@ -326,6 +326,12 @@ enum Command {
         /// Run no DNS listeners
         #[arg(long, env = "EKAFLEET_NO_DNS")]
         no_dns: bool,
+
+        /// ZFS dataset under which `zfs` volumes get their datasets
+        /// (`<dataset>/<service>/<volume>`); without it, zfs volumes are not
+        /// placed on this node
+        #[arg(long, env = "EKAFLEET_ZFS_PARENT_DATASET")]
+        zfs_parent_dataset: Option<String>,
     },
 
     /// Show desired-vs-actual diff
@@ -1340,6 +1346,7 @@ async fn main() -> anyhow::Result<()> {
             dns_listen,
             dns_upstream,
             no_dns,
+            zfs_parent_dataset,
         } => {
             commands::cmd_agent(commands::AgentArgs {
                 join,
@@ -1355,6 +1362,7 @@ async fn main() -> anyhow::Result<()> {
                     listen_port: mesh_port,
                 },
                 dns: commands::dns_settings(dns_listen, dns_upstream, no_dns)?,
+                zfs_parent_dataset,
             })
             .await?
         }

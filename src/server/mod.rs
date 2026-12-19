@@ -697,6 +697,8 @@ async fn spawn_embedded_agent(
         host_key_file: crate::attestation::host_key::DEFAULT_HOST_KEY.into(),
         mesh: agent.mesh,
         dns: agent.dns,
+        // The embedded agent keeps to local volumes.
+        zfs_parent_dataset: None,
     };
     tracing::info!(node = %agent.node_name, server = %server_addr, "Starting embedded agent");
     tokio::spawn(async move {

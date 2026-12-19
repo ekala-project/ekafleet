@@ -348,6 +348,27 @@ message Heartbeat {
   // Mesh addresses are server-assigned (MeshAssignment), never self-reported.
   reserved 6;
   reserved "mesh_ip";
+  // The storage classes this node can provide (zfs, nfs).
+  StorageCapabilities storage = 170;
+}
+
+message StorageCapabilities {
+  // Unset when the agent has no ZFS parent dataset configured.
+  ZfsCapability zfs = 1;
+  // The agent can mount NFS exports (runs as root, mount.nfs on its PATH).
+  bool nfs = 2;
+}
+
+message ZfsCapability {
+  // The parent dataset volumes are created under.
+  string parent_dataset = 1;
+  // Space available to new data under the parent dataset.
+  uint64 free_mb = 2;
+  // Space used under the parent dataset plus `free_mb`.
+  uint64 capacity_mb = 3;
+  // Why the parent dataset is unusable (then zfs volumes are not placed
+  // here); empty when it is.
+  string error = 4;
 }
 
 message NodeResources {
@@ -583,6 +604,9 @@ message MigrateVolumeCommand {
   string source_addr = 3;
   // SPIFFE ID the source must present.
   string source_spiffe_id = 4;
+  // The service's volumes: zfs volumes arrive as `zfs send` streams (see
+  // agent::migrate), local ones as a tar archive.
+  repeated VolumeMount volumes = 170;
 }
 
 // Sent to the node a stateful service leaves: stop the service and allow
@@ -818,6 +842,18 @@ message VolumeMount {
   string storage_class = 4;
   string access_mode = 5;
   bool reclaim_retain = 6;
+  // Set for a volume of an `nfs` storage class (`storage_class` names it).
+  NfsVolumeSource nfs = 170;
+}
+
+// A volume on an NFS export: the directory `<path>/<service>/<volume>`.
+message NfsVolumeSource {
+  // Host name or IP address of the NFS server.
+  string server = 1;
+  // The exported directory (absolute).
+  string path = 2;
+  // Extra mount options; the agent always adds nosuid,nodev.
+  repeated string options = 3;
 }
 
 message LifecycleHooks {

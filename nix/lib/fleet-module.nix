@@ -349,17 +349,23 @@ let
       type = types.ints.unsigned;
       default = 1024;
       description = ''
-        Requested size in MB. Advisory: it is counted against the node's
-        disk capacity when scheduling, not enforced on disk.
+        Requested size in MB. For `local` volumes it is advisory: counted
+        against the node's disk capacity when scheduling, not enforced on
+        disk. For `zfs` volumes it is the dataset's quota, and counted
+        against the node's zfs capacity.
       '';
     };
     storageClass = mkOption {
-      type = types.enum [ "local" ];
+      type = types.str;
       default = "local";
       description = ''
-        Storage class. Only `local` exists: a directory on the node,
-        bind-mounted at `mountPath`, moved along when the service is
-        rescheduled (stateful services with `migrate.migrateOnReschedule`).
+        Storage class. `local`: a directory on the node. `zfs`: a dataset
+        under the node's `services.ekafleet.agent.zfs.parentDataset`, with
+        snapshots and moves by `zfs send`. Both are bind-mounted at
+        `mountPath` and moved along when the service is rescheduled
+        (stateful services with `migrate.migrateOnReschedule`). Any other
+        value names a `storageClasses` entry (NFS), shared by every node
+        and never moved.
       '';
     };
     accessMode = mkOption {
@@ -369,8 +375,10 @@ let
       ];
       default = "ReadWriteOnce";
       description = ''
-        `ReadWriteOnce`: at most one replica of the service per node (each
-        node has its own copy). `ReadWriteMany`: replicas on one node share it.
+        `ReadWriteOnce`: for `local` and `zfs`, at most one replica of the
+        service per node (each node has its own copy); for NFS, a single
+        replica in the fleet. `ReadWriteMany`: replicas share the volume (on
+        one node, or anywhere for NFS).
       '';
     };
     reclaimRetain = mkOption {
@@ -378,8 +386,41 @@ let
       default = true;
       description = ''
         Keep the volume's data on a node the service no longer runs on.
-        When false, the data and its snapshots are deleted there.
+        When false, the data and its snapshots are deleted there. NFS
+        volumes are never deleted and must keep this true.
       '';
+    };
+  };
+
+  # `StorageClassConfig`.
+  storageClass = strictSubmodule {
+    type = mkOption {
+      type = types.enum [ "nfs" ];
+      description = "`nfs`: a directory on an NFS export, mounted by the agent.";
+    };
+    server = mkOption {
+      type = types.str;
+      example = "nfs.example.com";
+      description = "NFS server: a hostname or an IP address.";
+    };
+    path = mkOption {
+      type = types.str;
+      example = "/export/fleet";
+      description = ''
+        Exported directory. Each volume lives in `<path>/<service>/<volume>`;
+        agents create that directory, so the export must let root on the
+        nodes create directories (e.g. `no_root_squash`) or have them
+        created in advance.
+      '';
+    };
+    options = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [
+        "vers=4.2"
+        "hard"
+      ];
+      description = "Extra mount options. `nosuid` and `nodev` are always added.";
     };
   };
 
@@ -1503,6 +1544,14 @@ in
       type = types.attrsOf secretEngine;
       default = { };
       description = "Database engines issuing `dynamic` secrets, keyed by name.";
+    };
+    storageClasses = mkOption {
+      type = types.attrsOf storageClass;
+      default = { };
+      description = ''
+        Named storage classes for volumes, keyed by name (a DNS label;
+        `local` and `zfs` are built in).
+      '';
     };
     externalServices = mkOption {
       type = types.attrsOf externalService;

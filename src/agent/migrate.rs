@@ -8,9 +8,20 @@
 //! the source, and the source serves only the destination it was granted.
 //!
 //! Protocol, over TLS 1.2+: the client sends one JSON line
-//! `{"service": "<name>"}`; the server answers `OK` or `ERR <reason>` on a
-//! line, followed (after `OK`) by a tar archive of the service's volume
-//! directory and a TLS close.
+//! `{"service": "<name>", "version": 2, "zfs": [{"volume": .., "base_guid": ..}]}`
+//! naming the zfs volumes it takes and the GUID of its latest snapshot of
+//! each. The server answers `ERR <reason>`, or `OK 2` followed by sections:
+//! a JSON header line (`{"kind":"tar"}`, `{"kind":"zfs","volume":..,
+//! "incremental":..}` or `{"kind":"end"}`) and, except for `end`, a body
+//! of frames (4-byte big-endian length, then that many bytes) closed by an
+//! empty frame. `tar` carries the local volume directory, `zfs` one
+//! dataset's `zfs send` stream: incremental from the snapshot the client
+//! named when the server has it, else full. A transfer is complete only
+//! with its `end` section.
+//!
+//! A version 1 request (no `version`) is answered `OK` and a bare tar
+//! archive ending in a TLS close, as before zfs volumes; such a peer cannot
+//! take zfs volumes.
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -25,8 +36,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use super::storage::VolumeManager;
+use super::storage::{VolumeKind, VolumeManager};
 use super::types::NodeIdentity;
+use crate::proto::VolumeMount;
 use crate::proxy::mtls::SpiffeAuthorizer;
 
 /// TCP port of every agent's volume transfer listener (mesh only).
@@ -56,6 +68,36 @@ pub enum TransferError {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PullRequest {
     service: String,
+    /// Absent in version 1 requests.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    version: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    zfs: Vec<ZfsWant>,
+}
+
+/// A zfs volume the destination takes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ZfsWant {
+    volume: String,
+    /// GUID of the destination's latest snapshot of the volume (empty:
+    /// none, send a full stream).
+    #[serde(default)]
+    base_guid: String,
+}
+
+/// The header of a version 2 section.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum Section {
+    Tar,
+    Zfs { volume: String, incremental: bool },
+    End,
+}
+
+const PROTOCOL_VERSION: u32 = 2;
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 fn provider() -> Arc<CryptoProvider> {
@@ -244,28 +286,122 @@ async fn serve_one(
     let line = read_line(&mut stream).await?;
     let request: PullRequest = serde_json::from_str(&line)
         .map_err(|e| TransferError::Protocol(format!("bad request: {e}")))?;
-    let service = request.service;
-    let refuse = |reason: &str| format!("ERR {reason}\n");
+    let service = request.service.clone();
     if crate::secrets::validate_name("service", &service).is_err()
         || !volumes.take_export(&service, &peer_id)
     {
         tracing::warn!(peer = %peer_id, service = %service, "Volume pull refused: not granted");
-        stream
-            .write_all(refuse("no export of this service is granted to you").as_bytes())
-            .await?;
-        stream.shutdown().await?;
-        return Err(TransferError::Refused(format!("{peer_id} for {service}")));
+        return refuse(&mut stream, "no export of this service is granted to you").await;
     }
     let dir = volumes.service_dir(&service);
-    if !dir.is_dir() {
-        stream
-            .write_all(refuse("the service has no volumes here").as_bytes())
-            .await?;
+    let has_local = dir.is_dir();
+    // Only the granted service's datasets, under this node's parent.
+    let zfs_here = match volumes.zfs() {
+        Some(zfs) => zfs
+            .service_volumes(&service)
+            .await
+            .map_err(|e| TransferError::Io(std::io::Error::other(e.to_string())))?,
+        None => Vec::new(),
+    };
+    if request.version < PROTOCOL_VERSION {
+        if !zfs_here.is_empty() {
+            return refuse(
+                &mut stream,
+                "the service has zfs volumes, which your agent cannot receive",
+            )
+            .await;
+        }
+        if !has_local {
+            return refuse(&mut stream, "the service has no volumes here").await;
+        }
+        stream.write_all(b"OK\n").await?;
+        let sent = send_tar(&mut stream, dir, false).await?;
         stream.shutdown().await?;
-        return Err(TransferError::Refused(format!("{service} has no volumes")));
+        tracing::info!(peer = %peer_id, service = %service, bytes = sent, "Volumes exported");
+        return Ok(());
     }
-    stream.write_all(b"OK\n").await?;
 
+    let mut wants: Vec<&ZfsWant> = Vec::new();
+    for want in &request.zfs {
+        if crate::secrets::validate_name("volume", &want.volume).is_err()
+            || wants.iter().any(|w| w.volume == want.volume)
+        {
+            return refuse(&mut stream, "bad zfs volume list").await;
+        }
+        if zfs_here.contains(&want.volume) {
+            wants.push(want);
+        }
+    }
+    if !has_local && wants.is_empty() {
+        return refuse(&mut stream, "the service has no volumes here").await;
+    }
+    stream.write_all(b"OK 2\n").await?;
+    let mut sent: u64 = 0;
+    if has_local {
+        write_header(&mut stream, &Section::Tar).await?;
+        sent += send_tar(&mut stream, dir, true).await?;
+    }
+    let mut snapshots = Vec::new();
+    if let Some(zfs) = volumes.zfs() {
+        for want in wants {
+            let Some(send) = zfs
+                .send(&service, &want.volume, Some(want.base_guid.as_str()))
+                .await
+                .map_err(|e| TransferError::Io(std::io::Error::other(e.to_string())))?
+            else {
+                continue;
+            };
+            write_header(
+                &mut stream,
+                &Section::Zfs {
+                    volume: want.volume.clone(),
+                    incremental: send.incremental,
+                },
+            )
+            .await?;
+            let mut stdout = send.stream.stdout;
+            let bytes = copy_to_frames(&mut stdout, &mut stream).await?;
+            // A failed send must not look complete: drop the connection
+            // before the end section.
+            send.stream
+                .done
+                .await
+                .map_err(|e| TransferError::Io(std::io::Error::other(e.to_string())))?;
+            write_frame(&mut stream, &[]).await?;
+            tracing::info!(service = %service, volume = %want.volume, incremental = send.incremental, bytes, "ZFS volume sent");
+            sent += bytes;
+            snapshots.push((want.volume.clone(), send.snapshot));
+        }
+    }
+    write_header(&mut stream, &Section::End).await?;
+    stream.shutdown().await?;
+    if let Some(zfs) = volumes.zfs() {
+        for (volume, snapshot) in snapshots {
+            zfs.finish_send(&service, &volume, &snapshot).await;
+        }
+    }
+    tracing::info!(peer = %peer_id, service = %service, bytes = sent, "Volumes exported");
+    Ok(())
+}
+
+async fn refuse<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    stream: &mut BufReader<S>,
+    reason: &str,
+) -> Result<(), TransferError> {
+    stream
+        .write_all(format!("ERR {reason}\n").as_bytes())
+        .await?;
+    stream.shutdown().await?;
+    Err(TransferError::Refused(reason.to_string()))
+}
+
+/// Send a tar archive of `dir`: bare (version 1) or as frames ending in
+/// an empty one. Bytes sent.
+async fn send_tar<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    dir: std::path::PathBuf,
+    framed: bool,
+) -> Result<u64, TransferError> {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
     let packer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let mut builder = tar::Builder::new(ChannelWriter::new(tx));
@@ -275,65 +411,103 @@ async fn serve_one(
     });
     let mut sent: u64 = 0;
     while let Some(chunk) = rx.recv().await {
-        tokio::time::timeout(STALL_TIMEOUT, stream.write_all(&chunk))
-            .await
-            .map_err(|_| TransferError::Stalled)??;
+        if framed {
+            write_frame(stream, &chunk).await?;
+        } else {
+            tokio::time::timeout(STALL_TIMEOUT, stream.write_all(&chunk))
+                .await
+                .map_err(|_| TransferError::Stalled)??;
+        }
         sent += chunk.len() as u64;
     }
     // A failed archive must not look complete: drop the connection without
-    // a TLS close so the receiver sees a truncated stream.
+    // a TLS close (or the closing frame) so the receiver sees a truncated
+    // stream.
     packer.await.map_err(std::io::Error::other)??;
-    stream.shutdown().await?;
-    tracing::info!(peer = %peer_id, service = %service, bytes = sent, "Volumes exported");
+    if framed {
+        write_frame(stream, &[]).await?;
+    }
+    Ok(sent)
+}
+
+async fn write_header<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    section: &Section,
+) -> Result<(), TransferError> {
+    let mut line = serde_json::to_vec(section).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    tokio::time::timeout(STALL_TIMEOUT, stream.write_all(&line))
+        .await
+        .map_err(|_| TransferError::Stalled)??;
     Ok(())
 }
 
-/// Pull `service`'s volumes from the agent at `source_addr`, which must
-/// present `source_id`, and install them in place of any local copy.
-/// Returns the bytes received.
-pub async fn pull(
-    volumes: &VolumeManager,
-    identity: &RwLock<NodeIdentity>,
-    source_addr: &str,
-    source_id: &str,
-    service: &str,
-) -> Result<u64, TransferError> {
-    crate::secrets::validate_name("service", service).map_err(TransferError::Protocol)?;
-    let config = client_config(material(identity, volumes.ca_pem()).await?, source_id)?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let tcp = tokio::time::timeout(STALL_TIMEOUT, tokio::net::TcpStream::connect(source_addr))
-        .await
-        .map_err(|_| TransferError::Stalled)??;
-    let name = ServerName::try_from("ekafleet-volumes").expect("static server name");
-    let tls = tokio::time::timeout(STALL_TIMEOUT, connector.connect(name, tcp))
-        .await
-        .map_err(|_| TransferError::Stalled)??;
-    let mut stream = BufReader::new(tls);
-    let mut request = serde_json::to_vec(&PullRequest {
-        service: service.to_string(),
+async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    data: &[u8],
+) -> Result<(), TransferError> {
+    let len =
+        u32::try_from(data.len()).map_err(|_| TransferError::Protocol("frame too large".into()))?;
+    tokio::time::timeout(STALL_TIMEOUT, async {
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(data).await
     })
-    .map_err(std::io::Error::other)?;
-    request.push(b'\n');
-    stream.write_all(&request).await?;
-    stream.flush().await?;
-    let status = read_line(&mut stream).await?;
-    if let Some(reason) = status.strip_prefix("ERR ") {
-        return Err(TransferError::Refused(reason.to_string()));
-    }
-    if status != "OK" {
-        return Err(TransferError::Protocol(format!(
-            "unexpected status {status:?}"
-        )));
-    }
+    .await
+    .map_err(|_| TransferError::Stalled)??;
+    Ok(())
+}
 
-    let incoming = volumes.incoming_dir(service);
-    match tokio::fs::remove_dir_all(&incoming).await {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+/// Copy `reader` to `stream` as frames (without the closing empty frame).
+async fn copy_to_frames<R, W>(reader: &mut R, stream: &mut W) -> Result<u64, TransferError>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; CHUNK];
+    let mut total: u64 = 0;
+    loop {
+        let n = tokio::time::timeout(STALL_TIMEOUT, reader.read(&mut buf))
+            .await
+            .map_err(|_| TransferError::Stalled)??;
+        if n == 0 {
+            return Ok(total);
+        }
+        write_frame(stream, &buf[..n]).await?;
+        total += n as u64;
     }
-    tokio::fs::create_dir_all(&incoming).await?;
+}
+
+/// The next frame of a body; `None` at its closing empty frame.
+async fn read_frame<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buf: &mut Vec<u8>,
+) -> Result<Option<usize>, TransferError> {
+    let mut len = [0u8; 4];
+    tokio::time::timeout(STALL_TIMEOUT, stream.read_exact(&mut len))
+        .await
+        .map_err(|_| TransferError::Stalled)??;
+    let len = u32::from_be_bytes(len) as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > CHUNK {
+        return Err(TransferError::Protocol(format!("frame of {len} bytes")));
+    }
+    buf.resize(len, 0);
+    tokio::time::timeout(STALL_TIMEOUT, stream.read_exact(&mut buf[..len]))
+        .await
+        .map_err(|_| TransferError::Stalled)??;
+    Ok(Some(len))
+}
+
+/// Unpack a tar archive fed through the returned sender into `target`.
+fn start_unpack(
+    target: std::path::PathBuf,
+) -> (
+    mpsc::Sender<Vec<u8>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
-    let target = incoming.clone();
     let unpacker = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         let mut archive = tar::Archive::new(ChannelReader::new(rx));
         archive.set_preserve_permissions(true);
@@ -346,6 +520,120 @@ pub async fn pull(
         std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
         Ok(())
     });
+    (tx, unpacker)
+}
+
+async fn fresh_incoming(
+    volumes: &VolumeManager,
+    service: &str,
+) -> Result<std::path::PathBuf, TransferError> {
+    let incoming = volumes.incoming_dir(service);
+    match tokio::fs::remove_dir_all(&incoming).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    tokio::fs::create_dir_all(&incoming).await?;
+    Ok(incoming)
+}
+
+fn volume_error(e: super::storage::VolumeError) -> TransferError {
+    TransferError::Io(std::io::Error::other(e.to_string()))
+}
+
+/// Pull `service`'s volumes from the agent at `source_addr`, which must
+/// present `source_id`, and install them in place of any local copy.
+/// `declared` are the service's volumes: its zfs ones are received as
+/// datasets. Returns the bytes received.
+pub async fn pull(
+    volumes: &VolumeManager,
+    identity: &RwLock<NodeIdentity>,
+    source_addr: &str,
+    source_id: &str,
+    service: &str,
+    declared: &[VolumeMount],
+) -> Result<u64, TransferError> {
+    crate::secrets::validate_name("service", service).map_err(TransferError::Protocol)?;
+    let mut zfs_volumes: Vec<&VolumeMount> = Vec::new();
+    for volume in declared {
+        match VolumeKind::of(volume) {
+            Ok(VolumeKind::Zfs) => {
+                crate::secrets::validate_name("volume", &volume.name)
+                    .map_err(TransferError::Protocol)?;
+                zfs_volumes.push(volume);
+            }
+            Ok(_) => {}
+            Err(e) => return Err(volume_error(e)),
+        }
+    }
+    let mut wants = Vec::new();
+    if !zfs_volumes.is_empty() {
+        let zfs = volumes.zfs().ok_or_else(|| {
+            TransferError::Refused(
+                "the service has zfs volumes and this node has no ZFS parent dataset".into(),
+            )
+        })?;
+        for volume in &zfs_volumes {
+            wants.push(ZfsWant {
+                volume: volume.name.clone(),
+                base_guid: zfs
+                    .latest_guid(service, &volume.name)
+                    .await
+                    .map_err(volume_error)?
+                    .unwrap_or_default(),
+            });
+        }
+    }
+
+    let config = client_config(material(identity, volumes.ca_pem()).await?, source_id)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let tcp = tokio::time::timeout(STALL_TIMEOUT, tokio::net::TcpStream::connect(source_addr))
+        .await
+        .map_err(|_| TransferError::Stalled)??;
+    let name = ServerName::try_from("ekafleet-volumes").expect("static server name");
+    let tls = tokio::time::timeout(STALL_TIMEOUT, connector.connect(name, tcp))
+        .await
+        .map_err(|_| TransferError::Stalled)??;
+    let mut stream = BufReader::new(tls);
+    let mut request = serde_json::to_vec(&PullRequest {
+        service: service.to_string(),
+        version: PROTOCOL_VERSION,
+        zfs: wants.clone(),
+    })
+    .map_err(std::io::Error::other)?;
+    request.push(b'\n');
+    stream.write_all(&request).await?;
+    stream.flush().await?;
+    let status = read_line(&mut stream).await?;
+    if let Some(reason) = status.strip_prefix("ERR ") {
+        return Err(TransferError::Refused(reason.to_string()));
+    }
+    let received = match status.as_str() {
+        // A source from before zfs volumes: a bare tar archive.
+        "OK" if zfs_volumes.is_empty() => pull_tar(volumes, service, &mut stream).await?,
+        "OK" => {
+            return Err(TransferError::Refused(
+                "the source's agent cannot send zfs volumes".into(),
+            ));
+        }
+        "OK 2" => pull_sections(volumes, service, &zfs_volumes, &wants, &mut stream).await?,
+        _ => {
+            return Err(TransferError::Protocol(format!(
+                "unexpected status {status:?}"
+            )));
+        }
+    };
+    tracing::info!(service, source = %source_id, bytes = received, "Volumes imported");
+    Ok(received)
+}
+
+/// Version 1: a tar archive up to the TLS close.
+async fn pull_tar<S: tokio::io::AsyncRead + Unpin>(
+    volumes: &VolumeManager,
+    service: &str,
+    stream: &mut BufReader<S>,
+) -> Result<u64, TransferError> {
+    let incoming = fresh_incoming(volumes, service).await?;
+    let (tx, unpacker) = start_unpack(incoming.clone());
     let mut received: u64 = 0;
     let mut buf = vec![0u8; CHUNK];
     let read_result: Result<(), TransferError> = async {
@@ -373,8 +661,172 @@ pub async fn pull(
     volumes
         .install_incoming(service)
         .await
+        .map_err(volume_error)?;
+    Ok(received)
+}
+
+/// Version 2: sections up to `end`, installed only once all arrived.
+async fn pull_sections<S: tokio::io::AsyncRead + Unpin>(
+    volumes: &VolumeManager,
+    service: &str,
+    zfs_volumes: &[&VolumeMount],
+    wants: &[ZfsWant],
+    stream: &mut BufReader<S>,
+) -> Result<u64, TransferError> {
+    let mut received_tar = false;
+    let mut received_zfs: Vec<(&VolumeMount, bool)> = Vec::new();
+    let mut bytes: u64 = 0;
+    let result: Result<(), TransferError> = async {
+        loop {
+            let header = read_line(stream).await?;
+            let section: Section = serde_json::from_str(&header)
+                .map_err(|e| TransferError::Protocol(format!("bad section: {e}")))?;
+            match section {
+                Section::End => return Ok(()),
+                Section::Tar => {
+                    if received_tar {
+                        return Err(TransferError::Protocol("two tar sections".into()));
+                    }
+                    received_tar = true;
+                    bytes += receive_tar_section(volumes, service, stream).await?;
+                }
+                Section::Zfs {
+                    volume,
+                    incremental,
+                } => {
+                    let Some(declared) = zfs_volumes.iter().find(|v| v.name == volume) else {
+                        return Err(TransferError::Protocol(format!(
+                            "zfs volume '{volume}' was not asked for"
+                        )));
+                    };
+                    if received_zfs.iter().any(|(v, _)| v.name == volume) {
+                        return Err(TransferError::Protocol(format!(
+                            "zfs volume '{volume}' sent twice"
+                        )));
+                    }
+                    let offered = wants
+                        .iter()
+                        .any(|w| w.volume == volume && !w.base_guid.is_empty());
+                    if incremental && !offered {
+                        return Err(TransferError::Protocol(format!(
+                            "incremental stream for '{volume}' without a base"
+                        )));
+                    }
+                    let zfs = volumes.zfs().expect("zfs volumes need ZFS (checked)");
+                    received_zfs.push((declared, incremental));
+                    bytes +=
+                        receive_zfs_section(zfs, service, &volume, incremental, stream).await?;
+                }
+            }
+        }
+    }
+    .await;
+    let installed = match result {
+        Ok(()) => install_sections(volumes, service, received_tar, &received_zfs).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = installed {
+        let _ = tokio::fs::remove_dir_all(volumes.incoming_dir(service)).await;
+        if let Some(zfs) = volumes.zfs() {
+            for (volume, incremental) in &received_zfs {
+                if !incremental {
+                    zfs.abort_receive(service, &volume.name).await;
+                }
+            }
+        }
+        return Err(e);
+    }
+    Ok(bytes)
+}
+
+async fn install_sections(
+    volumes: &VolumeManager,
+    service: &str,
+    tar: bool,
+    zfs_received: &[(&VolumeMount, bool)],
+) -> Result<(), TransferError> {
+    if let Some(zfs) = volumes.zfs() {
+        for (volume, incremental) in zfs_received {
+            zfs.finish_receive(service, volume, *incremental)
+                .await
+                .map_err(volume_error)?;
+        }
+    }
+    if tar {
+        volumes
+            .install_incoming(service)
+            .await
+            .map_err(volume_error)?;
+    }
+    Ok(())
+}
+
+async fn receive_tar_section<S: tokio::io::AsyncRead + Unpin>(
+    volumes: &VolumeManager,
+    service: &str,
+    stream: &mut S,
+) -> Result<u64, TransferError> {
+    let incoming = fresh_incoming(volumes, service).await?;
+    let (tx, unpacker) = start_unpack(incoming);
+    let mut buf = Vec::with_capacity(CHUNK);
+    let mut received: u64 = 0;
+    let read_result: Result<(), TransferError> = async {
+        while let Some(n) = read_frame(stream, &mut buf).await? {
+            received += n as u64;
+            if tx.send(buf[..n].to_vec()).await.is_err() {
+                return Err(TransferError::Protocol("tar section not unpacked".into()));
+            }
+        }
+        Ok(())
+    }
+    .await;
+    drop(tx);
+    let unpacked = unpacker.await.map_err(std::io::Error::other)?;
+    // The unpacker's error explains a refused chunk best.
+    unpacked?;
+    read_result?;
+    Ok(received)
+}
+
+async fn receive_zfs_section<S: tokio::io::AsyncRead + Unpin>(
+    zfs: &super::storage::zfs::Zfs,
+    service: &str,
+    volume: &str,
+    incremental: bool,
+    stream: &mut S,
+) -> Result<u64, TransferError> {
+    let receive = zfs
+        .receive(service, volume, incremental)
+        .await
+        .map_err(volume_error)?;
+    let mut stdin = receive.stdin;
+    let mut buf = Vec::with_capacity(CHUNK);
+    let mut received: u64 = 0;
+    let fed: Result<(), TransferError> = async {
+        while let Some(n) = read_frame(stream, &mut buf).await? {
+            received += n as u64;
+            tokio::time::timeout(STALL_TIMEOUT, stdin.write_all(&buf[..n]))
+                .await
+                .map_err(|_| TransferError::Stalled)??;
+        }
+        stdin.shutdown().await?;
+        Ok(())
+    }
+    .await;
+    drop(stdin);
+    // zfs receive's own error explains a broken pipe best.
+    receive
+        .done
+        .await
         .map_err(|e| TransferError::Io(std::io::Error::other(e.to_string())))?;
-    tracing::info!(service, source = %source_id, bytes = received, "Volumes imported");
+    fed?;
+    tracing::info!(
+        service,
+        volume,
+        incremental,
+        bytes = received,
+        "ZFS volume received"
+    );
     Ok(received)
 }
 
@@ -476,6 +928,7 @@ impl Read for ChannelReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::storage::runner::mock::MockRunner;
     use crate::ca::root::RootCa;
     use std::path::Path;
 
@@ -494,6 +947,11 @@ mod tests {
 
     /// A node with an SVID for `name` issued by `ca`.
     async fn node(ca: &RootCa, name: &str) -> Node {
+        node_with(ca, name, None).await
+    }
+
+    /// A node whose zfs commands (parent `tank/ek`) go to `runner`.
+    async fn node_with(ca: &RootCa, name: &str, runner: Option<Arc<MockRunner>>) -> Node {
         let dir = tempfile::tempdir().unwrap();
         let csr = crate::ca::csr::generate_node_csr(None, name).unwrap();
         let (cert, chain, _) = ca
@@ -511,10 +969,16 @@ mod tests {
             String::from_utf8(chain).unwrap()
         ));
         identity.key_pem = Some(zeroize::Zeroizing::new(csr.keypair.serialize_pem()));
-        let volumes = Arc::new(VolumeManager::new(
-            dir.path(),
-            ca.root_certificate_pem().await,
-        ));
+        let volumes = Arc::new(match runner {
+            None => VolumeManager::new(dir.path(), ca.root_certificate_pem().await),
+            Some(runner) => VolumeManager::with_storage(
+                dir.path(),
+                ca.root_certificate_pem().await,
+                Some("tank/ek"),
+                runner,
+            )
+            .unwrap(),
+        });
         Node {
             volumes,
             identity: Arc::new(RwLock::new(identity)),
@@ -564,19 +1028,19 @@ mod tests {
         let addr = listen(&a, &stop).await;
 
         // Nothing granted yet.
-        let err = pull(&b.volumes, &b.identity, &addr, &a.id, "db")
+        let err = pull(&b.volumes, &b.identity, &addr, &a.id, "db", &[])
             .await
             .unwrap_err();
         assert!(matches!(err, TransferError::Refused(_)), "{err}");
 
         a.volumes.grant_export("db", &b.id, Duration::from_secs(60));
         // Another node cannot use B's grant.
-        let err = pull(&c.volumes, &c.identity, &addr, &a.id, "db")
+        let err = pull(&c.volumes, &c.identity, &addr, &a.id, "db", &[])
             .await
             .unwrap_err();
         assert!(matches!(err, TransferError::Refused(_)), "{err}");
         // B refuses a source presenting the wrong identity.
-        let err = pull(&b.volumes, &b.identity, &addr, &c.id, "db")
+        let err = pull(&b.volumes, &b.identity, &addr, &c.id, "db", &[])
             .await
             .unwrap_err();
         assert!(
@@ -584,7 +1048,7 @@ mod tests {
             "{err}"
         );
 
-        let bytes = pull(&b.volumes, &b.identity, &addr, &a.id, "db")
+        let bytes = pull(&b.volumes, &b.identity, &addr, &a.id, "db", &[])
             .await
             .unwrap();
         assert!(bytes > 3 * CHUNK as u64);
@@ -605,7 +1069,7 @@ mod tests {
         assert!(!b.volumes.incoming_dir("db").exists());
 
         // The grant was used up.
-        let err = pull(&b.volumes, &b.identity, &addr, &a.id, "db")
+        let err = pull(&b.volumes, &b.identity, &addr, &a.id, "db", &[])
             .await
             .unwrap_err();
         assert!(matches!(err, TransferError::Refused(_)), "{err}");
@@ -628,7 +1092,7 @@ mod tests {
 
         // Mallory trusts its own CA, so it rejects A; and A rejects it.
         assert!(
-            pull(&mallory.volumes, &mallory.identity, &addr, &a.id, "db")
+            pull(&mallory.volumes, &mallory.identity, &addr, &a.id, "db", &[])
                 .await
                 .is_err()
         );
@@ -637,12 +1101,210 @@ mod tests {
             ca.root_certificate_pem().await,
         ));
         assert!(
-            pull(&trusting, &mallory.identity, &addr, &a.id, "db")
+            pull(&trusting, &mallory.identity, &addr, &a.id, "db", &[])
                 .await
                 .is_err()
         );
         // The grant is still there for the real B.
         assert!(a.volumes.take_export("db", &b_id));
+        stop.cancel();
+    }
+
+    fn zfs_volume(name: &str) -> VolumeMount {
+        VolumeMount {
+            name: name.into(),
+            mount_path: format!("/var/lib/{name}"),
+            size_mb: 64,
+            storage_class: "zfs".into(),
+            access_mode: "ReadWriteOnce".into(),
+            reclaim_retain: true,
+            nfs: None,
+        }
+    }
+
+    /// A source with `tank/ek/db/data` and a move snapshot of GUID 4242,
+    /// whose `zfs send` streams `stream` (or fails).
+    fn source_zfs(stream: Result<String, String>) -> Arc<MockRunner> {
+        Arc::new(MockRunner::new(move |cmd| {
+            if cmd.contains("-t filesystem") {
+                Ok("tank/ek/db\t0\tnone\tno\t-\ntank/ek/db/data\t0\t/x\tyes\toff\n".into())
+            } else if cmd.contains("-t snapshot") {
+                Ok("tank/ek/db/data@move-20240101T000000Z\t4242\t1\t1\n".into())
+            } else if cmd.starts_with("zfs send") {
+                stream.clone()
+            } else {
+                Ok(String::new())
+            }
+        }))
+    }
+
+    /// A destination whose copy of the volume has the snapshot `guid`
+    /// (none: no copy).
+    fn destination_zfs(guid: Option<&'static str>) -> Arc<MockRunner> {
+        Arc::new(MockRunner::new(move |cmd| {
+            if cmd.contains("-t snapshot") {
+                Ok(guid
+                    .map(|g| format!("tank/ek/db/data@move-20240101T000000Z\t{g}\t1\t1\n"))
+                    .unwrap_or_default())
+            } else if cmd.contains("-t filesystem") {
+                Ok("tank/ek/db/data\t0\t/x\tno\toff\n".into())
+            } else {
+                Ok(String::new())
+            }
+        }))
+    }
+
+    async fn eventually(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn zfs_volumes_move_as_send_streams_next_to_local_ones() {
+        let ca = ca("fleet.test").await;
+        let stream = "z".repeat(3 * CHUNK + 7);
+        let a_zfs = source_zfs(Ok(stream.clone()));
+        let a = node_with(&ca, "a", Some(a_zfs.clone())).await;
+        let data = a.volumes.service_dir("db").join("cache");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("f"), "local").unwrap();
+        let stop = CancellationToken::new();
+        let addr = listen(&a, &stop).await;
+        let declared = [zfs_volume("data")];
+
+        // B has the snapshot the source moved from last time: incremental.
+        let b_zfs = destination_zfs(Some("4242"));
+        let b = node_with(&ca, "b", Some(b_zfs.clone())).await;
+        a.volumes.grant_export("db", &b.id, Duration::from_secs(60));
+        let bytes = pull(&b.volumes, &b.identity, &addr, &a.id, "db", &declared)
+            .await
+            .unwrap();
+        assert!(bytes > stream.len() as u64);
+        let mountpoint = b.volumes.zfs().unwrap().mountpoint("db", "data");
+        assert_eq!(
+            b_zfs
+                .written(&format!(
+                    "zfs receive -u -o mountpoint={} -F tank/ek/db/data",
+                    mountpoint.display()
+                ))
+                .unwrap(),
+            stream.as_bytes()
+        );
+        let calls = b_zfs.calls();
+        assert!(
+            calls.contains(&format!(
+                "zfs set mountpoint={} quota=64M ekafleet:reclaim=off tank/ek/db/data",
+                mountpoint.display()
+            )),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"zfs mount tank/ek/db/data".to_string()),
+            "{calls:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.volumes.service_dir("db").join("cache/f")).unwrap(),
+            "local"
+        );
+        let sent = a_zfs
+            .calls()
+            .into_iter()
+            .find(|c| c.starts_with("zfs send"))
+            .unwrap();
+        assert!(
+            sent.starts_with(
+                "zfs send -i tank/ek/db/data@move-20240101T000000Z tank/ek/db/data@move-"
+            ),
+            "{sent}"
+        );
+        // The source keeps only the snapshot it sent as the next base.
+        eventually("the old move snapshot to go", || {
+            a_zfs
+                .calls()
+                .contains(&"zfs destroy tank/ek/db/data@move-20240101T000000Z".to_string())
+        })
+        .await;
+
+        // C has no copy: a full stream, received aside and swapped in.
+        let c_zfs = destination_zfs(None);
+        let c = node_with(&ca, "c", Some(c_zfs.clone())).await;
+        a.volumes.grant_export("db", &c.id, Duration::from_secs(60));
+        pull(&c.volumes, &c.identity, &addr, &a.id, "db", &declared)
+            .await
+            .unwrap();
+        assert_eq!(
+            c_zfs
+                .written("zfs receive -u -o mountpoint=none tank/ek/db/data:incoming")
+                .unwrap(),
+            stream.as_bytes()
+        );
+        let calls = c_zfs.calls();
+        let rename = calls
+            .iter()
+            .position(|c| c == "zfs rename tank/ek/db/data:incoming tank/ek/db/data")
+            .unwrap();
+        let destroy = calls
+            .iter()
+            .position(|c| c == "zfs destroy -r tank/ek/db/data")
+            .unwrap();
+        assert!(destroy < rename, "{calls:?}");
+        stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_leaves_nothing_installed() {
+        let ca = ca("fleet.test").await;
+        let a = node_with(&ca, "a", Some(source_zfs(Err("I/O error".into())))).await;
+        let stop = CancellationToken::new();
+        let addr = listen(&a, &stop).await;
+        let c_zfs = destination_zfs(None);
+        let c = node_with(&ca, "c", Some(c_zfs.clone())).await;
+        a.volumes.grant_export("db", &c.id, Duration::from_secs(60));
+        assert!(
+            pull(
+                &c.volumes,
+                &c.identity,
+                &addr,
+                &a.id,
+                "db",
+                &[zfs_volume("data")]
+            )
+            .await
+            .is_err()
+        );
+        let calls = c_zfs.calls();
+        assert!(
+            !calls.iter().any(|c| c.starts_with("zfs rename")),
+            "{calls:?}"
+        );
+        // The staged stream is dropped (once before receiving, once after).
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| *c == "zfs destroy -r tank/ek/db/data:incoming")
+                .count(),
+            2,
+            "{calls:?}"
+        );
+
+        // A destination without ZFS does not ask for zfs volumes.
+        let plain = node(&ca, "d").await;
+        let err = pull(
+            &plain.volumes,
+            &plain.identity,
+            &addr,
+            &a.id,
+            "db",
+            &[zfs_volume("data")],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, TransferError::Refused(_)), "{err}");
         stop.cancel();
     }
 }

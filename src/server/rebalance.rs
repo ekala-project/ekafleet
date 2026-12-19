@@ -89,11 +89,12 @@ pub fn evaluate(
         })
         .collect();
     let baseline = simulate(config, inputs, &stateful, &with_pending);
-    let ideal = scheduler::schedule(
+    let ideal = scheduler::schedule_with_storage(
         &inputs.services,
         &inputs.machines,
         &config.node_pools,
         &HashMap::new(),
+        &inputs.storage,
     );
 
     let mut chosen: Vec<Move> = Vec::new();
@@ -214,11 +215,12 @@ fn simulate(
             m.to_node.clone(),
         );
     }
-    scheduler::schedule(
+    scheduler::schedule_with_storage(
         &inputs.services,
         &inputs.machines,
         &config.node_pools,
         &current,
+        &inputs.storage,
     )
     .placements
     .into_iter()
@@ -379,6 +381,7 @@ mod tests {
             services: config.services.clone(),
             machines,
             current_placements,
+            storage: Default::default(),
         };
         (config, inputs)
     }

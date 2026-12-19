@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use super::events::{EventCategory, EventLevel, EventStore};
 use super::scheduler::Placement;
 use super::state::{FleetState, NodeReadiness};
+use crate::config::StorageKind;
 use crate::raft::state::{Command, FleetStateMachine};
 
 /// How long a reverted service stays on its source nodes before the
@@ -64,15 +65,52 @@ pub(super) fn destination_ready(
     Ok(())
 }
 
-/// Check `dest` can take `service`'s volumes now.
+/// Whether a node that reported `storage` can receive zfs volumes with
+/// quotas totalling `needed_mb`.
+pub(super) fn zfs_ready(
+    storage: Option<&crate::proto::StorageCapabilities>,
+    needed_mb: u64,
+) -> Result<(), String> {
+    let Some(storage) = storage else {
+        return Err("has not reported its storage".into());
+    };
+    let Some(zfs) = &storage.zfs else {
+        return Err("has no zfs parent dataset".into());
+    };
+    if !zfs.error.is_empty() {
+        return Err(format!("cannot use its zfs parent dataset: {}", zfs.error));
+    }
+    if zfs.free_mb < needed_mb {
+        return Err(format!(
+            "{} MB free under {}, the zfs volumes need {needed_mb} MB",
+            zfs.free_mb, zfs.parent_dataset
+        ));
+    }
+    Ok(())
+}
+
+/// Check `dest` can take `service`'s volumes now: room on disk for the
+/// `local` ones, a usable zfs parent dataset with room for the `zfs` ones.
+/// NFS volumes do not move.
 pub(super) async fn preflight(
     state: &FleetState,
     cfg: &crate::config::ServiceConfig,
     dest: &str,
 ) -> Result<(), String> {
-    let needed_mb = cfg.volumes.iter().map(|v| v.size_mb).sum();
-    destination_ready(state.node_readiness(dest).await.as_ref(), needed_mb)
-        .map_err(|reason| format!("{dest} cannot take the volumes: {reason}"))
+    let size = |kind| {
+        cfg.volumes
+            .iter()
+            .filter(|v| v.kind() == kind)
+            .map(|v| v.size_mb)
+            .sum::<u64>()
+    };
+    let (local_mb, zfs_mb) = (size(StorageKind::Local), size(StorageKind::Zfs));
+    let cannot = |reason| format!("{dest} cannot take the volumes: {reason}");
+    destination_ready(state.node_readiness(dest).await.as_ref(), local_mb).map_err(cannot)?;
+    if cfg.volumes.iter().any(|v| v.kind() == StorageKind::Zfs) {
+        zfs_ready(state.storage_reports().await.get(dest), zfs_mb).map_err(cannot)?;
+    }
+    Ok(())
 }
 
 /// A service moved back to the nodes it left.
@@ -388,6 +426,30 @@ mod tests {
             ..ready()
         };
         assert!(destination_ready(Some(&unknown), 20_000).is_ok());
+    }
+
+    #[test]
+    fn zfs_destinations_need_a_usable_parent_dataset_with_room() {
+        use crate::proto::{StorageCapabilities, ZfsCapability};
+        let zfs = |free_mb, error: &str| StorageCapabilities {
+            zfs: Some(ZfsCapability {
+                parent_dataset: "tank/ek".into(),
+                free_mb,
+                capacity_mb: 50_000,
+                error: error.into(),
+            }),
+            nfs: false,
+        };
+        assert!(zfs_ready(Some(&zfs(10_000, "")), 4_096).is_ok());
+        let refusal =
+            |storage: Option<&StorageCapabilities>| zfs_ready(storage, 4_096).unwrap_err();
+        assert!(refusal(None).contains("not reported"));
+        assert!(refusal(Some(&StorageCapabilities::default())).contains("no zfs parent dataset"));
+        assert!(refusal(Some(&zfs(10_000, "dataset is gone"))).contains("dataset is gone"));
+        assert_eq!(
+            refusal(Some(&zfs(1_000, ""))),
+            "1000 MB free under tank/ek, the zfs volumes need 4096 MB"
+        );
     }
 
     fn placement(instance: &str, node: &str) -> Placement {

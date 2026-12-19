@@ -79,6 +79,9 @@ pub(super) async fn process_agent_message(
             state
                 .update_heartbeat(node_id, hb.available_resources)
                 .await;
+            if let Some(storage) = hb.storage {
+                state.update_storage(node_id, storage).await;
+            }
         }
         Some(Payload::MeshAdvert(peer)) => {
             mesh.handle_advert(state, node_id, peer, stream_cert).await;

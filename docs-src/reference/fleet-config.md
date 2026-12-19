@@ -12,6 +12,7 @@ Complete reference for the `fleet.nix` configuration schema.
     services = { ... };        # Service definitions
     machines = { ... };        # Machine inventory
     nodePools = { ... };       # Node pool definitions (optional)
+    storageClasses = { ... };  # Named NFS storage classes for volumes (optional)
     externalServices = { ... };# Services outside the fleet, in DNS (optional)
     federation = { ... };      # Peer clusters (optional)
     ingress = { ... };         # HTTP routes of the ingress proxy (optional)
@@ -404,7 +405,7 @@ migrate = {
 };
 ```
 
-When `migrateOnReschedule` is `true` (default), volume data is automatically copied via rsync to the destination node before the service starts there. Set to `false` for NFS-backed or `ReadWriteMany` volumes where data is already accessible from any node.
+When `migrateOnReschedule` is `true` (default), the data of `local` and `zfs` ReadWriteOnce volumes is copied to the destination node over the mesh (a tar stream, or `zfs send`) before the service starts there. NFS volumes never move: every node mounts the same directory. See [Data Migration on Reschedule](../operations/scaling.md#data-migration-on-reschedule).
 
 ## PeriodicConfig
 
@@ -490,15 +491,41 @@ volumes = [
   {
     name         = "data";               # Volume name (unique within service)
     mountPath    = "/var/lib/postgresql"; # Mount path
-    sizeMb       = 10240;                # Requested size in MB (default: 1024)
-    storageClass = "local";              # "local", "nfs", "zfs" (default: "local")
+    sizeMb       = 10240;                # Requested size in MB (default: 1024); the quota of a zfs volume
+    storageClass = "local";              # "local", "zfs" or a storageClasses name (default: "local")
     accessMode   = "ReadWriteOnce";      # "ReadWriteOnce" or "ReadWriteMany" (default: "ReadWriteOnce")
     reclaimRetain = true;                # Keep data on service destroy (default: true)
   }
 ];
 ```
 
-The agent's `VolumeManager` provisions directories at `/var/lib/ekafleet/volumes/<service>/<volume>/` and recovers existing volumes on startup.
+| `storageClass` | Data | Notes |
+|----------------|------|-------|
+| `local` | `<dataDir>/volumes/<service>/<volume>` on the node | `sizeMb` counts against `capacity.disk` |
+| `zfs` | Dataset `<parent>/<service>/<volume>` under the agent's `zfs.parentDataset`, quota `sizeMb` | `sizeMb` must be > 0; placed only on nodes with a parent dataset that holds the quotas |
+| `<name>` | `<path>/<service>/<volume>` of the `storageClasses.<name>` NFS export | `reclaimRetain` must be `true`; `ReadWriteOnce` needs a single replica; no snapshots |
+
+An unknown class is a validation error naming the volume
+(`services.<svc>.volumes[<i>].storageClass`). See
+[Storage & Volumes](../operations/storage.md).
+
+## StorageClassConfig
+
+Named storage classes, usable as a volume's `storageClass`. The only type is
+`nfs`.
+
+```nix
+storageClasses.<name> = {
+  type    = "nfs";              # (required)
+  server  = "nfs.internal";     # Host name or IP address (required)
+  path    = "/export/fleet";    # Absolute export path (required)
+  options = [ "nfsvers=4.2" ];  # mount.nfs options, one per entry (default: [])
+};
+```
+
+Names are DNS labels; `local` and `zfs` are reserved. Volumes are mounted
+with `nosuid,nodev` always, so `suid` and `dev` are refused. Nodes mount
+NFS volumes only with `services.ekafleet.agent.nfs.enable`.
 
 ## SidecarConfig
 

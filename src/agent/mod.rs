@@ -207,10 +207,12 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         });
     }
     let netns_manager = Arc::new(netns::NamespaceNetworkManager::new());
-    let volumes = Arc::new(storage::VolumeManager::new(
+    let volumes = Arc::new(storage::VolumeManager::with_storage(
         &config.data_dir,
         config.ca_cert_pem.clone(),
-    ));
+        config.zfs_parent_dataset.as_deref(),
+        Arc::new(storage::runner::SystemRunner),
+    )?);
     let images = Arc::new(images::ImageManager::new(
         &config.data_dir,
         Path::new(crate::secrets::AGENT_SECRETS_DIR),
@@ -440,6 +442,7 @@ impl Components {
                 available_resources: Some(collect_resources()),
                 pool: String::new(),
                 version: version.to_string(),
+                storage: Some(volumes.capabilities().await),
             })),
         })
         .await?;
@@ -462,6 +465,7 @@ impl Components {
         let hb_node_id: Arc<str> = Arc::from(node_id.as_str());
         let hb_version = version.clone();
         let hb_shutdown = shutdown.child_token();
+        let hb_volumes = volumes.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             loop {
@@ -476,6 +480,7 @@ impl Components {
                         available_resources: Some(collect_resources()),
                         pool: String::new(),
                         version: hb_version.to_string(),
+                        storage: Some(hb_volumes.capabilities().await),
                     })),
                 };
                 if heartbeat_tx.send(msg).await.is_err() {

@@ -38,6 +38,7 @@ Status legend: **Done** = implemented, wired into the runtime, and tested ·
 | P2.8 CLI context file | Done | `context set/use/delete`; one global `--server`; trimmed nix stderr |
 | P2.9 REST TLS + pagination | Done | HTTPS by default (operator cert or SVID), module options; offset/limit + field filters and projection |
 | P2.10 Intermediate CA | Done | 90-day intermediate signs all leaves |
+| P2.11 Storage classes | Done | `zfs` datasets with quotas and send/recv moves; shared NFS classes |
 | P3 polish | Done | See list |
 
 ---
@@ -369,6 +370,36 @@ server (`spawn_intermediate_renewal`, `src/ca/persist.rs`). Its key is sealed at
 
 Follow-ups:
 - There is no revocation (CRL/OCSP).
+
+### ~~P2.11 Volumes are node-local directories only~~ (Done)
+
+Only `storageClass = "local"` (a directory under the agent's data dir) was
+accepted, though the docs listed `nfs` and `zfs`. Now (`src/agent/storage/`,
+behind a mockable `CommandRunner`):
+
+- **`zfs`**: one dataset per (service, volume) under the agent's
+  `--zfs-parent-dataset`, quota from `sizeMb`; snapshots are ZFS snapshots;
+  moves stream `zfs send` (incremental from the last move's snapshot) over the
+  node-SVID mTLS transfer listener (protocol v2 in `src/agent/migrate.rs`, v1
+  peers still served); reclaim is `zfs destroy -r`. Agents report their parent
+  dataset on the heartbeat (`StorageCapabilities`), and the scheduler
+  (`src/server/scheduler/storage.rs`) and move pre-flight place zfs volumes
+  only where the quotas fit.
+- **NFS**: `storageClasses.<name> = { type = "nfs"; ... }`; each volume is
+  `<path>/<service>/<volume>` of the export, mounted `nosuid,nodev` and bind-mounted
+  into its unit. It never moves, ReadWriteMany volumes allow several replicas,
+  snapshots are refused and reclaim only unmounts.
+- Unknown classes fail validation with the field path; unplaced instances
+  appear in plan warnings, apply messages and `placement.blocked` events.
+
+Tests: `agent::storage` unit tests (runner mocks), scheduler, reconciler
+(`zfs_volumes_move_to_nodes_with_zfs`, `nfs_volumes_do_not_move`), `moves.rs`
+and config tests; the `zfs-volumes` and `nfs-volumes` VM tests.
+
+Follow-ups:
+- Agents that predate storage reports never get zfs or NFS volumes.
+- Dataset name length is checked by the agent, not by config validation.
+- The embedded agent (`ekafleet server --embedded-agent`) takes no zfs volumes.
 
 ---
 
