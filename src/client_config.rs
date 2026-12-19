@@ -143,6 +143,44 @@ impl ClientConfig {
         Ok(())
     }
 
+    /// Save a token from `ekafleet login` to the context `selected`, else
+    /// the current one, else a new `default` context, which becomes
+    /// current. A context lacking a server or CA gets the ones the login
+    /// used, so later commands reach the same fleet. A namespace-bound token
+    /// sets the context's namespace, as it is refused anywhere else.
+    /// Returns the context's name.
+    pub fn store_login(
+        &mut self,
+        selected: Option<&str>,
+        token: String,
+        namespace: Option<String>,
+        server: &str,
+        ca_cert: Option<PathBuf>,
+    ) -> anyhow::Result<String> {
+        let name = selected
+            .map(str::to_string)
+            .or_else(|| self.current_context.clone())
+            .unwrap_or_else(|| "default".to_string());
+        if name.trim().is_empty() {
+            anyhow::bail!("a context needs a name");
+        }
+        let ctx = self.contexts.entry(name.clone()).or_default();
+        ctx.token = Some(token);
+        if ctx.server.is_none() {
+            ctx.server = Some(server.to_string());
+        }
+        if ctx.ca_cert.is_none() {
+            ctx.ca_cert = ca_cert;
+        }
+        if namespace.is_some() {
+            ctx.namespace = namespace;
+        }
+        if self.current_context.is_none() {
+            self.current_context = Some(name.clone());
+        }
+        Ok(name)
+    }
+
     /// Resolve the context to use given an optional explicit selection.
     /// Returns `None` when the config is empty and no context is selected.
     fn select<'a>(&'a self, selected: Option<&str>) -> Option<&'a Context> {
@@ -216,6 +254,25 @@ impl ClientContext {
             ca_cert,
             namespace,
         }
+    }
+}
+
+/// The context `--context` or `EKAFLEET_CONTEXT` selects, if any.
+pub fn selected_context(overrides: &Overrides) -> Option<String> {
+    overrides
+        .context
+        .clone()
+        .or_else(|| env_nonempty("EKAFLEET_CONTEXT"))
+}
+
+/// What overrides a context's token: `--token`, else `EKAFLEET_TOKEN`.
+pub fn token_override(overrides: &Overrides) -> Option<&'static str> {
+    if overrides.token.is_some() {
+        Some("--token")
+    } else if env_nonempty("EKAFLEET_TOKEN").is_some() {
+        Some("EKAFLEET_TOKEN")
+    } else {
+        None
     }
 }
 
@@ -422,5 +479,62 @@ mod tests {
         let prod = &config.contexts["prod"];
         assert_eq!(prod.server.as_deref(), Some("10.0.0.1:7400"));
         assert_eq!(prod.ca_cert, Some(PathBuf::from("/etc/ca.pem")));
+    }
+
+    #[test]
+    fn a_login_saves_its_token_to_the_selected_or_current_context() {
+        // Nothing configured: a new current `default` context, with the
+        // server and CA the login used.
+        let mut config = ClientConfig::default();
+        let name = config
+            .store_login(
+                None,
+                "t1".into(),
+                None,
+                "10.0.0.1:7400",
+                Some("/etc/ca.pem".into()),
+            )
+            .unwrap();
+        assert_eq!(name, "default");
+        assert_eq!(config.current_context.as_deref(), Some("default"));
+        let ctx = &config.contexts["default"];
+        assert_eq!(ctx.token.as_deref(), Some("t1"));
+        assert_eq!(ctx.server.as_deref(), Some("10.0.0.1:7400"));
+        assert_eq!(ctx.ca_cert, Some(PathBuf::from("/etc/ca.pem")));
+
+        // An existing context keeps its server and CA; a namespace-bound
+        // token sets the namespace.
+        let mut config = cfg_with(
+            "prod",
+            Context {
+                server: Some("prod:7400".into()),
+                token: Some("old".into()),
+                ca_cert: Some(PathBuf::from("/etc/prod-ca.pem")),
+                namespace: None,
+            },
+        );
+        let name = config
+            .store_login(
+                None,
+                "t2".into(),
+                Some("team-a".into()),
+                "other:7400",
+                Some("/tmp/ca.pem".into()),
+            )
+            .unwrap();
+        assert_eq!(name, "prod");
+        let prod = &config.contexts["prod"];
+        assert_eq!(prod.token.as_deref(), Some("t2"));
+        assert_eq!(prod.server.as_deref(), Some("prod:7400"));
+        assert_eq!(prod.ca_cert, Some(PathBuf::from("/etc/prod-ca.pem")));
+        assert_eq!(prod.namespace.as_deref(), Some("team-a"));
+
+        // An explicitly selected context, created if need be, does not
+        // become current.
+        config
+            .store_login(Some("staging"), "t3".into(), None, "stg:7400", None)
+            .unwrap();
+        assert_eq!(config.current_context.as_deref(), Some("prod"));
+        assert_eq!(config.contexts["staging"].token.as_deref(), Some("t3"));
     }
 }

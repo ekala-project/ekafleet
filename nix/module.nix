@@ -217,6 +217,125 @@ in
         '';
       };
 
+      oidc = {
+        issuer = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://idp.example.org/realms/fleet";
+          description = ''
+            OpenID Connect issuer URL (`https://`), exactly as its ID tokens
+            name it. Setting it enables single sign-on: `ekafleet login`
+            trades an ID token from this provider for a short-lived ACL
+            token whose role and namespace come from `roleMappings`. The
+            server fetches the provider's discovery document and signing
+            keys over HTTPS.
+          '';
+        };
+
+        clientId = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "ekafleet";
+          description = ''
+            OAuth client ID `ekafleet login` signs in as: a public client
+            (no secret) allowed the device authorization grant and/or the
+            authorization code flow with PKCE and a `http://127.0.0.1`
+            redirect.
+          '';
+        };
+
+        audiences = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          description = "Audiences an ID token may be for. Empty means the client ID.";
+        };
+
+        scopes = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [
+            "openid"
+            "email"
+            "groups"
+          ];
+          description = ''
+            Scopes `ekafleet login` asks for. Empty means `openid profile
+            email`; `openid` is always asked for.
+          '';
+        };
+
+        tokenTtl = lib.mkOption {
+          type = lib.types.str;
+          default = "8h";
+          example = "1h";
+          description = "Lifetime of the ACL token a login mints (1m to 7d).";
+        };
+
+        caCertFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            PEM file of CA certificates to trust for the identity provider,
+            besides the system roots. Passed with systemd `LoadCredential`.
+          '';
+        };
+
+        roleMappings = lib.mkOption {
+          type = lib.types.listOf (
+            lib.types.submodule {
+              options = {
+                claim = lib.mkOption {
+                  type = lib.types.str;
+                  example = "groups";
+                  description = ''
+                    The ID token claim, by name or as a dotted path into
+                    nested objects (`realm_access.roles`).
+                  '';
+                };
+                value = lib.mkOption {
+                  type = lib.types.str;
+                  example = "fleet-admins";
+                  description = "The value the claim must be, or a list holding it.";
+                };
+                role = lib.mkOption {
+                  type = lib.types.enum [
+                    "admin"
+                    "operator"
+                    "viewer"
+                  ];
+                  description = "The role of the minted token.";
+                };
+                namespace = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "The namespace the token is bound to; `null` is fleet-wide.";
+                };
+              };
+            }
+          );
+          default = [ ];
+          example = [
+            {
+              claim = "groups";
+              value = "fleet-admins";
+              role = "admin";
+            }
+            {
+              claim = "groups";
+              value = "team-a";
+              role = "operator";
+              namespace = "team-a";
+            }
+          ];
+          description = ''
+            Claim to role rules, tried in order: the first that matches an
+            ID token decides its role and namespace, and a login none
+            matches is refused. An `email` rule never matches an address
+            the provider marks unverified.
+          '';
+        };
+      };
+
       nixEvalTimeout = lib.mkOption {
         type = lib.types.ints.unsigned;
         default = 120;
@@ -494,6 +613,32 @@ in
         importKeys =
           scope: dir:
           "${cfg.server.package}/bin/ekafleet keys import --bundle %d/key-bundle --passphrase-file %d/key-bundle-passphrase --data-dir ${dir} --scope ${scope} --domain ${cfg.server.domain}";
+        oidc = cfg.server.oidc;
+        oidcEnabled = oidc.issuer != null;
+        # `CLAIM=VALUE:ROLE[@NAMESPACE]`, as `--oidc-role-mapping` takes it.
+        roleMapping =
+          m: "${m.claim}=${m.value}:${m.role}${lib.optionalString (m.namespace != null) "@${m.namespace}"}";
+        # systemd expands `%` specifiers in Environment=.
+        systemdEnv = lib.replaceStrings [ "%" ] [ "%%" ];
+        oidcEnv = lib.optionalAttrs oidcEnabled (
+          {
+            EKAFLEET_OIDC_ISSUER = systemdEnv oidc.issuer;
+            EKAFLEET_OIDC_CLIENT_ID = systemdEnv oidc.clientId;
+            EKAFLEET_OIDC_TOKEN_TTL = oidc.tokenTtl;
+            EKAFLEET_OIDC_ROLE_MAPPINGS = systemdEnv (
+              lib.concatMapStringsSep ";" roleMapping oidc.roleMappings
+            );
+          }
+          // lib.optionalAttrs (oidc.audiences != [ ]) {
+            EKAFLEET_OIDC_AUDIENCES = systemdEnv (lib.concatStringsSep "," oidc.audiences);
+          }
+          // lib.optionalAttrs (oidc.scopes != [ ]) {
+            EKAFLEET_OIDC_SCOPES = systemdEnv (lib.concatStringsSep "," oidc.scopes);
+          }
+          // lib.optionalAttrs (oidc.caCertFile != null) {
+            EKAFLEET_OIDC_CA_CERT = "%d/oidc-ca-cert";
+          }
+        );
       in
       {
         assertions = [
@@ -512,6 +657,21 @@ in
           {
             assertion = cfg.server.httpTls.enable || cfg.server.httpTls.certFile == null;
             message = "services.ekafleet.server.httpTls.certFile is set but httpTls.enable is false.";
+          }
+          {
+            assertion = oidcEnabled -> oidc.clientId != null && oidc.roleMappings != [ ];
+            message = "services.ekafleet.server.oidc.issuer needs oidc.clientId and at least one oidc.roleMappings entry.";
+          }
+          {
+            assertion = oidcEnabled || (oidc.clientId == null && oidc.roleMappings == [ ]);
+            message = "services.ekafleet.server.oidc settings are set but oidc.issuer is not.";
+          }
+          {
+            # The environment joins mappings with ';' and lists with ','.
+            assertion =
+              lib.all (m: !(lib.hasInfix ";" (roleMapping m)) && !(lib.hasInfix "=" m.claim)) oidc.roleMappings
+              && lib.all (a: !(lib.hasInfix "," a)) (oidc.audiences ++ oidc.scopes);
+            message = "services.ekafleet.server.oidc: role mappings cannot contain ';' (nor claims '='), audiences and scopes cannot contain ','.";
           }
         ];
 
@@ -634,6 +794,7 @@ in
               ++ lib.optional (
                 cfg.server.flakeWebhookSecretFile != null
               ) "flake-webhook-secret:${cfg.server.flakeWebhookSecretFile}"
+              ++ lib.optional (oidcEnabled && oidc.caCertFile != null) "oidc-ca-cert:${oidc.caCertFile}"
               ++ sealCredentials
               ++ keyBundleCredentials;
               ExecStartPre = lib.mkIf hasKeyBundle (importKeys "server" cfg.server.dataDir);
@@ -652,6 +813,7 @@ in
             XDG_CACHE_HOME = "${cfg.server.dataDir}/cache";
           }
           // sealEnv
+          // oidcEnv
           // lib.optionalAttrs (cfg.server.httpTls.certFile != null) {
             EKAFLEET_HTTP_TLS_CERT = toString cfg.server.httpTls.certFile;
             EKAFLEET_HTTP_TLS_KEY = toString cfg.server.httpTls.keyFile;

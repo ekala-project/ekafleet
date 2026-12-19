@@ -1,4 +1,5 @@
 pub mod client;
+pub mod crl;
 pub mod csr;
 pub mod issuer;
 pub mod jwt;
@@ -149,6 +150,15 @@ pub trait CaSigner: Send + Sync + 'static {
 
     /// The trust domain's JWT bundle (a JWKS document).
     async fn jwt_bundle(&self) -> Result<String, CaError>;
+
+    /// Sign a CRL of `revoked` with each of this CA's intermediates that
+    /// may still have valid leaves (see [`root::RootCa::sign_crls`]), each
+    /// valid for `validity`.
+    async fn sign_crls(
+        &self,
+        revoked: &[crl::RevokedSerial],
+        validity: std::time::Duration,
+    ) -> Result<Vec<crl::SignedCrl>, CaError>;
 }
 
 /// Validate a JWT-SVID audience list: 1–8 entries of 1–256 printable,

@@ -51,8 +51,39 @@ struct CaState {
     intermediate_cert_pem: Option<String>,
     /// Unix-epoch second at which the current intermediate certificate expires.
     intermediate_expires_at: u64,
+    /// The intermediate the last rotation replaced, kept only to sign the
+    /// CRL for the leaves it issued until it expires.
+    previous: Option<PreviousIntermediate>,
     /// Default leaf certificate lifetime
     default_ttl: Duration,
+}
+
+/// A rotated-out intermediate: it signs no more leaves, only its CRL.
+struct PreviousIntermediate {
+    keypair: KeyPair,
+    cert_pem: String,
+    expires_at: u64,
+}
+
+/// Prefix of the organizational unit that makes each intermediate's
+/// subject name unique. CRLs are matched to certificates by issuer name,
+/// so two intermediates (two servers, or before and after a rotation) must
+/// never share one.
+const INTERMEDIATE_OU_PREFIX: &str = "intermediate-";
+
+/// Whether the intermediate `cert_pem` has a unique subject name (minted
+/// by a version that signs CRLs).
+fn has_unique_subject(cert_pem: &str) -> bool {
+    let Ok(der) = pem_to_der(cert_pem) else {
+        return false;
+    };
+    let Ok((_, cert)) = x509_parser::parse_x509_certificate(&der) else {
+        return false;
+    };
+    cert.subject()
+        .iter_organizational_unit()
+        .filter_map(|ou| ou.as_str().ok())
+        .any(|ou| ou.starts_with(INTERMEDIATE_OU_PREFIX))
 }
 
 impl RootCa {
@@ -66,6 +97,7 @@ impl RootCa {
                 intermediate_keypair: None,
                 intermediate_cert_pem: None,
                 intermediate_expires_at: 0,
+                previous: None,
                 default_ttl: Duration::from_secs(3600), // 1 hour default
             })),
         }
@@ -157,6 +189,15 @@ impl RootCa {
         let loaded = match (stored_int_key_pem, stored_int_cert_pem) {
             (Some(int_key_pem), Some(int_cert_pem)) => match KeyPair::from_pem(int_key_pem) {
                 Ok(kp) => match intermediate_not_after(int_cert_pem) {
+                    Ok(_) if !has_unique_subject(int_cert_pem) => {
+                        // Its CRL could not be told apart from another
+                        // intermediate's: replace it.
+                        tracing::info!(
+                            "Persisted intermediate CA predates CRLs (shared subject name); \
+                             minting a fresh intermediate"
+                        );
+                        false
+                    }
                     Ok(expires_at)
                         if expires_at > now.saturating_add(INTERMEDIATE_RENEW_BEFORE.as_secs()) =>
                     {
@@ -245,6 +286,14 @@ impl RootCa {
         params
             .distinguished_name
             .push(DnType::OrganizationName, "ekafleet");
+        let mut unique = [0u8; 8];
+        SystemRandom::new()
+            .fill(&mut unique)
+            .map_err(|_| CaError::KeyGeneration("RNG failure for intermediate name".into()))?;
+        params.distinguished_name.push(
+            DnType::OrganizationalUnitName,
+            format!("{INTERMEDIATE_OU_PREFIX}{}", crate::ca::crl::hex(&unique)),
+        );
         params.key_usages.push(KeyUsagePurpose::KeyCertSign);
         params.key_usages.push(KeyUsagePurpose::CrlSign);
         params.not_before = validity_start();
@@ -266,6 +315,21 @@ impl RootCa {
         let expires_at = unix_now().saturating_add(DEFAULT_INTERMEDIATE_TTL.as_secs());
 
         tracing::info!(domain = %state.domain, expires_at, "Intermediate CA issued");
+
+        // Keep the replaced intermediate for its CRL while leaves it issued
+        // may still be valid.
+        if let (Some(keypair), Some(cert_pem)) = (
+            state.intermediate_keypair.take(),
+            state.intermediate_cert_pem.take(),
+        ) && has_unique_subject(&cert_pem)
+            && state.intermediate_expires_at > unix_now()
+        {
+            state.previous = Some(PreviousIntermediate {
+                keypair,
+                cert_pem,
+                expires_at: state.intermediate_expires_at,
+            });
+        }
 
         state.intermediate_keypair = Some(int_keypair);
         state.intermediate_cert_pem = Some(int_cert.pem());
@@ -578,6 +642,118 @@ impl RootCa {
         let mut state = self.inner.write().await;
         state.default_ttl = ttl;
     }
+
+    /// Restore the intermediate a rotation replaced (persisted alongside
+    /// the current one), if it is still valid and can sign a CRL.
+    pub async fn load_previous_intermediate(&self, key_pem: &str, cert_pem: &str) {
+        let expires_at = match intermediate_not_after(cert_pem) {
+            Ok(expires_at) if expires_at > unix_now() && has_unique_subject(cert_pem) => expires_at,
+            _ => return,
+        };
+        match KeyPair::from_pem(key_pem) {
+            Ok(keypair) => {
+                let mut state = self.inner.write().await;
+                if state.intermediate_cert_pem.as_deref() != Some(cert_pem) {
+                    state.previous = Some(PreviousIntermediate {
+                        keypair,
+                        cert_pem: cert_pem.to_string(),
+                        expires_at,
+                    });
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "Cannot load the previous intermediate CA key"),
+        }
+    }
+
+    /// The previous intermediate's certificate and key PEM, while valid.
+    pub async fn previous_intermediate_pem(&self) -> Option<(String, String)> {
+        let state = self.inner.read().await;
+        state
+            .previous
+            .as_ref()
+            .filter(|p| p.expires_at > unix_now())
+            .map(|p| (p.cert_pem.clone(), p.keypair.serialize_pem()))
+    }
+
+    /// Sign a CRL listing every serial in `revoked` with each intermediate
+    /// that can: the current one and, until it expires, the one it
+    /// replaced. Serials the intermediate never issued are listed too
+    /// (random 160-bit serials cannot collide), so the CRLs need no record
+    /// of which intermediate issued what. Intermediates minted before CRL
+    /// support (shared subject name) sign none.
+    pub async fn sign_crls(
+        &self,
+        revoked: &[crate::ca::crl::RevokedSerial],
+        validity: Duration,
+    ) -> Result<Vec<crate::ca::crl::SignedCrl>, CaError> {
+        let state = self.inner.read().await;
+        let now = time::OffsetDateTime::now_utc();
+        let this_update = now - CLOCK_SKEW;
+        let next_update = now + time::Duration::seconds(validity.as_secs() as i64);
+        let crl_number = (now.unix_timestamp_nanos() / 1_000_000).max(0) as u64;
+        let mut serials = Vec::with_capacity(revoked.len());
+        for entry in revoked {
+            let serial = crate::ca::crl::unhex(&entry.serial)
+                .ok_or_else(|| CaError::Signing(format!("invalid serial '{}'", entry.serial)))?;
+            let revoked_at = i64::try_from(entry.revoked_at).unwrap_or(i64::MAX);
+            let revocation_time = time::OffsetDateTime::from_unix_timestamp(revoked_at)
+                .map_err(|e| CaError::Signing(format!("revocation time: {e}")))?;
+            serials.push((serial, revocation_time));
+        }
+        let revoked_certs = || {
+            serials
+                .iter()
+                .map(|(serial, revocation_time)| rcgen::RevokedCertParams {
+                    serial_number: SerialNumber::from_slice(serial),
+                    revocation_time: *revocation_time,
+                    reason_code: None,
+                    invalidity_date: None,
+                })
+                .collect()
+        };
+        let mut issuers: Vec<(&KeyPair, &str, u64)> = Vec::new();
+        if let (Some(keypair), Some(cert_pem)) = (
+            state.intermediate_keypair.as_ref(),
+            state.intermediate_cert_pem.as_deref(),
+        ) {
+            issuers.push((keypair, cert_pem, state.intermediate_expires_at));
+        }
+        if let Some(previous) = &state.previous
+            && previous.expires_at > unix_now()
+        {
+            issuers.push((&previous.keypair, &previous.cert_pem, previous.expires_at));
+        }
+        let mut signed = Vec::new();
+        for (keypair, cert_pem, expires_at) in issuers {
+            if !has_unique_subject(cert_pem) {
+                continue;
+            }
+            let params = CertificateParams::from_ca_cert_pem(cert_pem)
+                .map_err(|e| CaError::Signing(format!("parse intermediate cert: {e}")))?;
+            let issuer = params
+                .self_signed(keypair)
+                .map_err(|e| CaError::Signing(format!("reconstruct intermediate cert: {e}")))?;
+            let crl = rcgen::CertificateRevocationListParams {
+                this_update,
+                next_update,
+                crl_number: SerialNumber::from(crl_number),
+                issuing_distribution_point: None,
+                revoked_certs: revoked_certs(),
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            }
+            .signed_by(&issuer, keypair)
+            .map_err(|e| CaError::Signing(format!("sign CRL: {e}")))?;
+            signed.push(crate::ca::crl::SignedCrl {
+                issuer_cert_der: pem_to_der(cert_pem)?,
+                issuer_not_after: expires_at,
+                crl_der: crl.der().to_vec(),
+                crl_number,
+                this_update: this_update.unix_timestamp().max(0) as u64,
+                next_update: next_update.unix_timestamp().max(0) as u64,
+            });
+        }
+        Ok(signed)
+    }
 }
 
 /// A reconstructed intermediate CA issuer usable for signing leaves: the
@@ -680,6 +856,10 @@ pub enum CaError {
     InvalidCsr(String),
     #[error("too many requests: {0}")]
     RateLimited(String),
+    #[error("revoked: {0}")]
+    Revoked(String),
+    #[error("the issued SVID could not be recorded: {0}")]
+    Unrecorded(String),
 }
 
 #[cfg(test)]

@@ -413,6 +413,183 @@ fn drain_fails_without_server() {
     ekafleet().args(["drain", "node-1"]).assert().failure();
 }
 
+// ─── Node revoke ────────────────────────────────────────────────────
+
+#[test]
+fn node_revoke_requires_a_node() {
+    ekafleet()
+        .args(["node", "revoke"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("<NODE>"));
+}
+
+#[test]
+fn node_revoke_help() {
+    ekafleet()
+        .args(["node", "revoke", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("<NODE>").and(predicate::str::contains("--reason")));
+}
+
+#[test]
+fn node_revoke_fails_without_server() {
+    ekafleet()
+        .args(["node", "revoke", "node-1", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure();
+}
+
+// ─── Single sign-on and ACL tokens ──────────────────────────────────
+
+#[test]
+fn login_help() {
+    ekafleet()
+        .args(["login", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("--browser")
+                .and(predicate::str::contains("--no-open"))
+                .and(predicate::str::contains("--oidc-ca-cert")),
+        );
+}
+
+#[test]
+fn login_needs_tls_to_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    with_config(&dir.path().join("config.json"))
+        .args(["login", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("needs TLS"));
+    // Nothing was saved.
+    assert!(!dir.path().join("config.json").exists());
+}
+
+#[test]
+fn login_no_open_needs_browser() {
+    ekafleet()
+        .args(["login", "--no-open"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--browser"));
+}
+
+#[test]
+fn server_help_shows_oidc_settings() {
+    ekafleet()
+        .args(["server", "--help"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("Single sign-on (OIDC)")
+                .and(predicate::str::contains("--oidc-issuer"))
+                .and(predicate::str::contains("--oidc-role-mapping")),
+        );
+}
+
+#[test]
+fn server_oidc_issuer_needs_a_client_id() {
+    ekafleet()
+        .args([
+            "server",
+            "--token",
+            "t",
+            "--oidc-issuer",
+            "https://idp.example",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--oidc-client-id"));
+}
+
+#[test]
+fn server_refuses_bad_oidc_settings_before_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = |extra: &[&str]| {
+        let mut cmd = ekafleet();
+        cmd.args(["server", "--token", "t", "--data-dir"])
+            .arg(dir.path().join("data"))
+            .args(["--listen", "127.0.0.1:0", "--http-listen", "127.0.0.1:0"])
+            .args(["--oidc-client-id", "ekafleet"])
+            .args(extra)
+            .env_remove("EKAFLEET_OIDC_ROLE_MAPPINGS")
+            .timeout(std::time::Duration::from_secs(30));
+        cmd
+    };
+    server(&[
+        "--oidc-issuer",
+        "http://idp.example",
+        "--oidc-role-mapping",
+        "groups=ops:admin",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("https"));
+    server(&[
+        "--oidc-issuer",
+        "https://idp.example",
+        "--oidc-role-mapping",
+        "groups=ops:root",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("admin, operator or viewer"));
+    server(&[
+        "--oidc-issuer",
+        "https://idp.example",
+        "--oidc-role-mapping",
+        "groups=ops:admin",
+        "--oidc-token-ttl",
+        "30d",
+    ])
+    .assert()
+    .failure()
+    .stderr(predicate::str::contains("ttl").or(predicate::str::contains("TTL")));
+    // Nothing was started.
+    assert!(!dir.path().join("data/ca-cert.pem").exists());
+}
+
+#[test]
+fn acl_token_revoke_takes_a_token_or_an_id() {
+    ekafleet()
+        .args(["acl", "token", "revoke"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("<TOKEN>"));
+    ekafleet()
+        .args(["acl", "token", "revoke", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--id"));
+    ekafleet()
+        .args([
+            "acl",
+            "token",
+            "revoke",
+            "secret",
+            "--id",
+            "token:000000000000",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
+fn acl_token_revoke_keeps_the_global_token_flag() {
+    // The token being revoked must not shadow the caller's `--token`.
+    let dir = tempfile::tempdir().unwrap();
+    with_config(&dir.path().join("config.json"))
+        .args(["acl", "token", "revoke", "--id", "token:000000000000"])
+        .args(["--token", "admin", "--server", "127.0.0.1:1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unexpected argument").not());
+}
+
 // ─── Scale subcommand ───────────────────────────────────────────────
 
 #[test]

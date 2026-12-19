@@ -620,6 +620,7 @@ async fn acl_token_create_list_revoke_roundtrip() {
     // Revoke the token
     let revoke_resp = client
         .revoke_acl_token(ekafleet::proto::RevokeAclTokenRequest {
+            id: String::new(),
             token: create_resp.token.clone(),
         })
         .await

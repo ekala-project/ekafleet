@@ -567,6 +567,13 @@ machines.<name> = {
 };
 ```
 
+Removing a machine from `machines` and applying the configuration revokes
+the node's SVIDs (see
+[Revoking a node](../operations/spiffe.md#revoking-a-node)); it can only
+re-join with a new join token. Nodes a cloud pool manages are left alone,
+and so is every node when the new configuration declares no machines at
+all.
+
 ## NodePoolConfig
 
 ```nix

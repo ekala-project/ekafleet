@@ -240,6 +240,7 @@ async fn join_agent(server: &Server, dir: &Path, agent_dir: &Path) -> Identity {
     ekafleet::agent::bootstrap::join(
         &server.grpc.to_string(),
         &ca_pem(dir),
+        &ekafleet::ca::crl::CrlSet::new(),
         NODE,
         &token,
         None,

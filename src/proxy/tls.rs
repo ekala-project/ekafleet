@@ -188,6 +188,8 @@ impl CertDir {
 pub struct IngressTls {
     dir: PathBuf,
     acceptor: Arc<std::sync::RwLock<TlsAcceptor>>,
+    /// The fleet's CRLs from the routes file.
+    crls: crate::ca::crl::CrlSet,
 }
 
 #[derive(Debug, Default)]
@@ -209,27 +211,36 @@ impl ResolvesServerCert for Certificates {
 
 impl IngressTls {
     pub fn new(dir: &Path) -> Self {
+        let crls = crate::ca::crl::CrlSet::new();
         Self {
             dir: dir.to_path_buf(),
             acceptor: Arc::new(std::sync::RwLock::new(Self::build(
                 Certificates::default(),
                 "",
+                &crls,
             ))),
+            crls,
         }
     }
 
-    fn build(certificates: Certificates, client_ca: &str) -> TlsAcceptor {
-        // Clients may present a fleet SVID; routes with allowed callers
-        // refuse those that do not.
-        let verifier = match crate::server::federation::roots_from_pem(client_ca) {
-            Ok(roots) => WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
-                .allow_unauthenticated()
-                .build()
-                .map_err(|e| tracing::warn!(error = %e, "Ingress client CA unusable"))
-                .ok(),
-            Err(_) => None,
-        }
-        .unwrap_or_else(WebPkiClientVerifier::no_client_auth);
+    fn build(
+        certificates: Certificates,
+        client_ca: &str,
+        crls: &crate::ca::crl::CrlSet,
+    ) -> TlsAcceptor {
+        // Clients may present a fleet SVID, which must not be revoked;
+        // routes with allowed callers refuse those that do not.
+        let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
+            match crate::server::federation::roots_from_pem(client_ca) {
+                Ok(roots) => {
+                    crate::ca::crl::CrlClientVerifier::new(Arc::new(roots), crls.clone(), false)
+                        .map(|v| v as Arc<dyn rustls::server::danger::ClientCertVerifier>)
+                        .map_err(|e| tracing::warn!(error = %e, "Ingress client CA unusable"))
+                        .ok()
+                }
+                Err(_) => None,
+            }
+            .unwrap_or_else(WebPkiClientVerifier::no_client_auth);
         let mut config = rustls::ServerConfig::builder_with_provider(provider())
             .with_safe_default_protocol_versions()
             .expect("ring supports the default protocol versions")
@@ -276,7 +287,10 @@ impl IngressTls {
             // A client without SNI still gets a certificate, if any.
             certificates.fallback = certificates.by_host.values().next().cloned();
         }
-        let acceptor = Self::build(certificates, &routes.client_ca);
+        let roots = crate::ca::crl::root_ders(&routes.client_ca);
+        self.crls
+            .replace(&crate::ca::crl::StoredCrl::to_lists(&routes.crls), &roots);
+        let acceptor = Self::build(certificates, &routes.client_ca, &self.crls);
         *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = acceptor;
     }
 

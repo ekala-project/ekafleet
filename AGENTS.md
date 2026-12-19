@@ -49,6 +49,8 @@ validation checks.
 | Certificate Authority | `src/ca/` | Root + intermediate CA keys, leaf issuance, SPIFFE SVIDs |
 | Secret Storage | `src/secrets/`, `src/server/dynamic.rs` | AES-256-GCM encryption, per-agent HKDF key derivation, AAD binding, dynamic DB admin URLs (never logged) |
 | Auth & RBAC | `src/server/api.rs`, `src/server/rbac.rs` | mTLS SPIFFE ID extraction, bearer tokens, namespace-scoped RBAC |
+| Single sign-on | `src/oidc/`, `src/server/oidc.rs` | ID tokens verified against the provider's JWKS (asymmetric algorithms only, never `none`/HMAC), exact issuer, audience, expiry, browser-flow nonce, each ID token accepted once; HTTPS-only provider fetches; mappings mint only admin/operator/viewer; refusals audited |
+| SVID revocation | `src/ca/crl.rs`, `src/raft/revocation.rs`, `src/server/revocation.rs`, `src/agent/crls.rs` | Every SVID recorded in Raft before it is handed out; CRLs checked by every verifier of fleet SVIDs; a revoked node stays blocked until it uses a join token created after the revocation |
 | Transit Encryption | `src/secrets/transit.rs`, `src/server/transit.rs` | Keys sealed under the fleet key, name+version AAD, workload access limited to declared `transitKeys` |
 | Seal Module | `src/server/seal.rs` | PBKDF2+AES-256-GCM envelope encryption for key material at rest |
 | Workload Attestation | `src/spiffe/workload_attestor.rs` | Cgroup-only attestation (no env var fallback), PID→service mapping |
@@ -122,6 +124,8 @@ src/
 │   ├── raft_rpc.rs      # Raft RPCs between servers over the gRPC mTLS listener
 │   ├── keybundle.rs     # Shared cluster keys, sealed for new servers
 │   ├── fleetkey.rs      # Keeps every server's fleet key current (staged rotation)
+│   ├── revocation.rs    # CRL publishing (every server), CRL push + revoked-node cutoff (leader), RevokeNode
+│   ├── oidc.rs          # OIDC login RPCs/REST: ID token → short-lived role/namespace-mapped ACL token
 │   └── cloud/
 │       ├── mod.rs       # Cloud provider registry
 │       ├── actuator.rs  # Scaling actuator (provision/destroy VMs)
@@ -146,6 +150,7 @@ src/
 │   ├── templates.rs     # Renders config templates visible only to their service
 │   ├── latest.rs        # One job at a time, latest submission wins
 │   ├── helpers.rs       # SVID installation helpers
+│   ├── crls.rs          # Persisted fleet CRLs, revocation detection + re-join
 │   ├── netns.rs         # Per-namespace networks (netns, bridge, veth, VXLAN, host uplink + NAT)
 │   ├── template.rs      # Config file template rendering
 │   ├── exec.rs          # Remote command execution in service cgroups
@@ -177,7 +182,15 @@ src/
 │   ├── client.rs        # CA client for remote signer
 │   ├── jwt.rs           # ES256 JWT-SVIDs
 │   ├── persist.rs       # Loading + persisting CA key material
+│   ├── crl.rs           # CRL signing per intermediate, CrlSet, CRL-checking rustls verifiers
 │   └── pki.rs           # PKI utilities
+├── oidc/
+│   ├── mod.rs           # OIDC single sign-on (client login + server verification)
+│   ├── http.rs          # HTTPS-only client for discovery, JWKS and the OAuth endpoints
+│   ├── jws.rs           # JWS/JWK parsing and signature checks (asymmetric algorithms only)
+│   ├── verify.rs        # ID token verification: cached discovery + JWKS, signature, issuer, audience, azp, times
+│   ├── mapping.rs       # Claim → role/namespace mappings
+│   └── login.rs         # `ekafleet login`: device code or browser (PKCE) flow
 ├── secrets/
 │   ├── mod.rs           # Secrets module
 │   ├── store.rs         # AES-256-GCM encrypted secret store with AAD binding
@@ -225,6 +238,7 @@ src/
 │   ├── mod.rs           # Raft module
 │   ├── consensus.rs     # openraft consensus over the encrypted storage
 │   ├── state.rs         # FleetStateMachine (deployments, secrets, DNS, KV, cloud instances, namespace IPs)
+│   ├── revocation.rs    # Issued/revoked SVIDs by serial, revoked nodes, per-intermediate CRLs
 │   └── storage.rs       # Encrypted log + snapshot persistence (AES-256-GCM)
 └── spiffe/
     ├── mod.rs           # SPIFFE module
@@ -257,6 +271,7 @@ tests/
 ├── workflow_apply.rs    # Apply/rollback/closures through the production server
 ├── workflow_join.rs     # Join-token bootstrap, node identity
 ├── workflow_state.rs    # Durable state across restarts
+├── workflow_oidc.rs     # OIDC login against a mock identity provider
 └── workflow_ha.rs       # 3-server failover
 ```
 
@@ -269,7 +284,7 @@ tests/
 - Auth: `Bearer <token>` in `authorization` header, or mTLS with SPIFFE SVID (SPIFFE ID extracted from peer cert SAN, mapped to role: `/server/*`→Admin, `/agent/*`→Agent, `/service/*`→Workload (transit only))
 - RBAC: every handler calls `require_permission()` — see `Permission` enum in `rbac.rs`
 - Proto module carries `#![allow(clippy::result_large_err)]` in `lib.rs`
-- `ServerMessage` has 26 variants: 13 fire-and-forget + 13 correlated commands
+- `ServerMessage` has 27 variants: 14 fire-and-forget + 13 correlated commands
 - `AgentMessage` has 10 variants: 9 reports/requests + `AgentCommandResponse` (with nested result oneof)
 - Request-response pattern: server sends command with `correlation_id`, agent returns
   `AgentCommandResponse` with the same ID. Correlation managed by `FleetState::send_command()`
@@ -278,13 +293,13 @@ tests/
 
 - Unit tests: inline `#[cfg(test)]` modules (660+ tests across state, reconciler, scheduler,
   policy, config, rbac, secrets, CA, seal, supervisor, attestor, OCI, etc.)
-- Integration tests: `tests/cli.rs` (assert_cmd, 40 tests), `tests/server_agent.rs`
+- Integration tests: `tests/cli.rs` (assert_cmd, 58 tests), `tests/server_agent.rs`
   (gRPC workflows with TLS + RBAC, 26 tests) and `tests/workflow_*.rs` (apply, join, state,
-  HA — these boot the production server path)
+  HA, OIDC — these boot the production server path)
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, node-revoke)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths
@@ -318,7 +333,7 @@ Do not commit with attribution lines (no `Co-Authored-By`).
   Do not remove these unless you've verified all items in the module are used.
 - **CLI commands**: `server`, `agent`, `dev`, `plan`, `apply`, `status`, `drift`,
   `rollback`, `flake-watch show/stop/check`, `capacity`, `services`, `drain`, `scale`, `rebalance`, `logs`, `ssh`, `snapshot`,
-  `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`,
+  `restore`, `upgrade`, `dispatch`, `exec`, `inspect`, `events`, `top`, `node`, `node revoke`, `login`,
   `acl token create/list/revoke`, `secret set/list/delete/versions/rollback/leases/revoke`,
   `transit key create/rotate/list/delete`, `transit encrypt/decrypt`, `generation list/switch/diff`,
   `system gc/reboot/rebuild`, `context show/list/set/use/delete`, `token create`, `completions` — all functional.

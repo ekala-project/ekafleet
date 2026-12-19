@@ -6,8 +6,53 @@ package fleet;
 // token in the request is the credential. A new agent calls Attest once,
 // over TLS without a client certificate, to exchange its one-time join
 // token and a CSR for a node SVID; every later call uses mTLS.
+//
+// OidcConfig and OidcLogin are the single sign-on exchange: `ekafleet
+// login` asks how to reach the identity provider (and for a nonce), signs
+// in there, and trades the ID token for a short-lived ACL token. The ID
+// token is the credential. Both fail with FAILED_PRECONDITION when the
+// server has no identity provider configured.
 service FleetBootstrap {
   rpc Attest(NodeAttestationRequest) returns (NodeAttestationResult);
+  rpc OidcConfig(OidcConfigRequest) returns (OidcConfigResponse);
+  rpc OidcLogin(OidcLoginRequest) returns (OidcLoginResponse);
+}
+
+message OidcConfigRequest {
+  // Issue a single-use nonce for an authorization code login.
+  bool nonce = 1;
+}
+
+message OidcConfigResponse {
+  string issuer = 1;
+  // The public OAuth client `ekafleet login` signs in as.
+  string client_id = 2;
+  repeated string scopes = 3;
+  // Set when asked for: bind it into the ID token (valid 10 minutes).
+  string nonce = 4;
+}
+
+message OidcLoginRequest {
+  string id_token = 1;
+  // The nonce from OidcConfig the ID token carries; empty for a device
+  // login, whose token must then carry none.
+  string nonce = 2;
+}
+
+message OidcLoginResponse {
+  // The ACL token; shown once.
+  string token = 1;
+  string role = 2;
+  // Empty for a fleet-wide token.
+  string namespace = 3;
+  // Unix seconds.
+  uint64 expires_at = 4;
+  string subject = 5;
+  string issuer = 6;
+  // The token's ID, for `acl token revoke --id`.
+  string token_id = 7;
+  // Who the identity provider says signed in (email, username or subject).
+  string name = 8;
 }
 
 // Raft consensus between control-plane servers. Only callers presenting a
@@ -25,6 +70,43 @@ service RaftInternal {
   // Hold a fleet key the leader is about to rotate to; the leader commits
   // the rotation only once a majority of the servers hold it.
   rpc StageFleetKey(StageFleetKeyRequest) returns (StageFleetKeyResponse);
+  // CRLs a follower's intermediates signed, for the leader to replicate.
+  rpc PublishCrls(PublishCrlsRequest) returns (PublishCrlsResponse);
+  // Record the node SVID a follower issued its embedded agent, before the
+  // agent uses it.
+  rpc RecordSvid(RecordSvidRequest) returns (RecordSvidResponse);
+}
+
+// A CRL and the intermediate CA certificate that signed it (both DER).
+message RevocationList {
+  bytes crl_der = 1;
+  bytes issuer_cert_der = 2;
+}
+
+message PublishCrlsRequest {
+  repeated RevocationList crls = 1;
+}
+
+message PublishCrlsResponse {}
+
+message RecordSvidRequest {
+  // PEM of the issued node SVID (leaf first).
+  bytes certificate = 1;
+  string node = 2;
+}
+
+message RecordSvidResponse {
+  // False when it was recorded as revoked: the node is revoked.
+  bool valid = 1;
+}
+
+// The fleet's CRLs, one per intermediate CA that may have valid leaves.
+// Each update replaces the previous set.
+message CrlUpdate {
+  repeated RevocationList crls = 1;
+  // This node is revoked: the server ends the stream after this message,
+  // and the agent sets its node SVID aside.
+  bool revoked = 2;
 }
 
 message StageFleetKeyRequest {
@@ -208,6 +290,21 @@ service FleetControl {
   rpc RaftAddMember(RaftAddMemberRequest) returns (RaftStatusResponse);
   // Remove a server from the cluster. Admin only.
   rpc RaftRemoveMember(RaftRemoveMemberRequest) returns (RaftStatusResponse);
+  // Revoke every unexpired SVID of a node (and of workloads issued through
+  // it) and refuse it more until it re-joins with a join token. Admin only.
+  rpc RevokeNode(RevokeNodeRequest) returns (RevokeNodeResponse);
+}
+
+message RevokeNodeRequest {
+  string node = 1;
+  string reason = 2;
+}
+
+message RevokeNodeResponse {
+  // Certificates revoked (the node's own and its workloads').
+  uint32 revoked_certificates = 1;
+  // Whether the node was revoked already.
+  bool already_revoked = 2;
 }
 
 message RaftAddMemberRequest {
@@ -457,6 +554,7 @@ message ServerMessage {
     VolumeSnapshotCommand volume_snapshot_command = 24;
     IngressUpdate ingress = 25;
     DiscardVolumesCommand discard_volumes_command = 26;
+    CrlUpdate crl_update = 150;
   }
 }
 
@@ -1476,6 +1574,8 @@ message CreateACLTokenResponse {
 
 message RevokeACLTokenRequest {
   string token = 1;
+  // Revoke by ID (as `acl token list` shows it) instead of the token.
+  string id = 150;
 }
 
 message RevokeACLTokenResponse {
@@ -1492,6 +1592,14 @@ message ACLTokenInfo {
   string description = 1;
   string role = 2;
   string namespace = 3;
+  // `token:` and the first 12 hex digits of the token's SHA-256.
+  string id = 150;
+  // Unix seconds; `expires_at` is 0 for a token that never expires.
+  uint64 created_at = 151;
+  uint64 expires_at = 152;
+  // For a token minted by an OIDC login: who signed in.
+  string oidc_issuer = 153;
+  string oidc_subject = 154;
 }
 
 // --- NixOS Generation Management ---

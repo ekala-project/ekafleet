@@ -528,3 +528,104 @@ async fn certificates_are_valid_from_now_not_1975() {
     let not_before = leaf.validity().not_before.timestamp() as u64;
     assert!(not_before + (expires_at - not_before) / 2 > now + 11 * 3600);
 }
+
+/// An intermediate minted before CRLs existed: the shared subject name.
+fn legacy_intermediate(state: &CaState) -> (String, String) {
+    let root_keypair = state.root_keypair.as_ref().unwrap();
+    let root_cert = CertificateParams::from_ca_cert_pem(state.root_cert_pem.as_ref().unwrap())
+        .unwrap()
+        .self_signed(root_keypair)
+        .unwrap();
+    let keypair = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec![]).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.distinguished_name.push(
+        DnType::CommonName,
+        format!("ekafleet Intermediate CA ({})", state.domain),
+    );
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "ekafleet");
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.not_before = validity_start();
+    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(60);
+    let cert = params
+        .signed_by(&keypair, &root_cert, root_keypair)
+        .unwrap();
+    (cert.pem(), keypair.serialize_pem())
+}
+
+#[tokio::test]
+async fn intermediates_have_unique_subjects() {
+    let a = initialized_ca().await;
+    let b = RootCa::new("test.internal");
+    b.initialize(
+        Some(&a.root_key_pem().await.unwrap()),
+        Some(&a.root_certificate_pem().await.unwrap()),
+    )
+    .await
+    .unwrap();
+    let subject = |pem: String| {
+        let der = pem_to_der(&pem).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        cert.subject().as_raw().to_vec()
+    };
+    let a_int = a.intermediate_certificate_pem().await.unwrap();
+    assert!(has_unique_subject(&a_int));
+    assert_ne!(
+        subject(a_int),
+        subject(b.intermediate_certificate_pem().await.unwrap())
+    );
+}
+
+#[tokio::test]
+async fn legacy_intermediates_are_replaced_and_sign_no_crl() {
+    let ca = initialized_ca().await;
+    let (legacy_cert, legacy_key) = legacy_intermediate(&*ca.inner.read().await);
+    assert!(!has_unique_subject(&legacy_cert));
+
+    // Loading one mints a fresh intermediate instead.
+    let reloaded = RootCa::new("test.internal");
+    reloaded
+        .initialize_with_intermediate(
+            Some(&ca.root_key_pem().await.unwrap()),
+            Some(&ca.root_certificate_pem().await.unwrap()),
+            Some(&legacy_key),
+            Some(&legacy_cert),
+        )
+        .await
+        .unwrap();
+    let current = reloaded.intermediate_certificate_pem().await.unwrap();
+    assert_ne!(current, legacy_cert);
+    assert!(has_unique_subject(&current));
+    // ...and the legacy one is not kept to sign a CRL: its subject is
+    // shared with every other legacy intermediate.
+    assert_eq!(
+        reloaded
+            .sign_crls(&[], crate::ca::crl::CRL_VALIDITY)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    reloaded
+        .load_previous_intermediate(&legacy_key, &legacy_cert)
+        .await;
+    assert!(reloaded.previous_intermediate_pem().await.is_none());
+
+    // A CA still running on one signs no CRL at all.
+    {
+        let mut state = ca.inner.write().await;
+        state.intermediate_keypair = Some(KeyPair::from_pem(&legacy_key).unwrap());
+        state.intermediate_cert_pem = Some(legacy_cert.clone());
+    }
+    assert!(
+        ca.sign_crls(&[], crate::ca::crl::CRL_VALIDITY)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Rotating away from it does not keep it either.
+    ca.rotate_intermediate().await.unwrap();
+    assert!(ca.previous_intermediate_pem().await.is_none());
+}

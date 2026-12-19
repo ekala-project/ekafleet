@@ -31,12 +31,14 @@ pub mod mesh;
 pub mod moves;
 pub mod netpolicy;
 pub mod nix;
+pub mod oidc;
 pub mod policy;
 pub mod raft_rpc;
 pub mod rbac;
 pub mod rebalance;
 pub mod reconciler;
 pub mod rest;
+pub mod revocation;
 pub mod scaling;
 pub mod scheduler;
 pub mod seal;
@@ -98,6 +100,9 @@ pub struct ServerConfig {
     /// Shared secret GitHub and GitLab push webhooks prove themselves with
     /// to `POST /v1/flake-watch/check`; `None` accepts only bearer tokens.
     pub flake_webhook_secret_file: Option<PathBuf>,
+    /// Single sign-on: `ekafleet login` trades an ID token from this
+    /// identity provider for a short-lived ACL token. `None` disables it.
+    pub oidc: Option<crate::oidc::OidcSettings>,
 }
 
 /// The in-process agent of `ekafleet server --embedded-agent` and
@@ -295,6 +300,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     let tls = api::TlsConfig {
         identity: server_identity.clone(),
         ca_cert_pem: String::from_utf8(ca_chain_pem)?,
+        crls: crate::ca::crl::CrlSet::new(),
     };
     let client_ca = tls.ca_cert_pem.clone();
 
@@ -371,8 +377,12 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     // one-member cluster.
     let raft_state = FleetStateMachine::new();
     let (members, advertise) = initial_members(&config)?;
-    let network =
-        raft_rpc::GrpcNetwork::new(server_identity.clone(), &tls.ca_cert_pem, &config.domain)?;
+    let network = raft_rpc::GrpcNetwork::new(
+        server_identity.clone(),
+        &tls.ca_cert_pem,
+        &config.domain,
+        tls.crls.clone(),
+    )?;
     let raft = crate::raft::consensus::boot(
         &raft_state,
         raft_storage.clone(),
@@ -468,8 +478,20 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         files.spawn_reload(http_tls::RELOAD_CHECK, shutdown.clone());
     }
     server_identity.spawn_renewal(ca.clone(), server_id.clone(), shutdown.child_token());
+    revocation::spawn_crl_sync(
+        raft_state.clone(),
+        tls.crls.clone(),
+        revocation::root_ders(&trust_bundle_pem),
+        shutdown.child_token(),
+    );
 
     let agent_ca_pem = trust_bundle_pem.clone();
+    let revocation_writer = revocation::RevocationWriter::new(
+        raft_state.clone(),
+        leadership.clone(),
+        network.clone(),
+        &server_id,
+    );
 
     // Start gRPC and HTTP servers concurrently
     let federation_view = federation::FederationView::new();
@@ -482,6 +504,18 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
             )
         })?,
         None => flake_watch::WebhookSecret::default(),
+    };
+    let oidc = match config.oidc {
+        Some(settings) => {
+            let oidc = Arc::new(
+                oidc::OidcAuthenticator::new(settings, token_store.clone(), audit_log.clone())
+                    .map_err(|e| anyhow::anyhow!("OIDC: {e}"))?,
+            );
+            let warm = oidc.clone();
+            tokio::spawn(async move { warm.prefetch().await });
+            Some(oidc)
+        }
+        None => None,
     };
     let mut grpc_config = api::GrpcServerConfig {
         addr: grpc_addr,
@@ -506,6 +540,8 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         leadership: leadership.clone(),
         leader_tasks: Box::new(|_| {}),
         flake_watcher: flake_watcher.clone(),
+        revocation_writer: revocation_writer.clone(),
+        oidc: oidc.clone(),
     };
 
     let grpc_shutdown = shutdown.clone();
@@ -598,6 +634,10 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
             grpc_addr,
             agent_ca_pem,
             grpc_config.ca.clone(),
+            EmbeddedLedger {
+                raft_state: grpc_config.raft_state.clone(),
+                writer: revocation_writer,
+            },
             shutdown.child_token(),
         )
         .await?;
@@ -629,6 +669,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
                 tokens: rbac::TokenStore::new(),
                 audit: audit::AuditLog::new(),
             },
+            oidc,
             http_shutdown,
         ) => {
             result?;
@@ -645,12 +686,67 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the embedded agent's self-issued node SVID is checked and
+/// recorded.
+struct EmbeddedLedger {
+    raft_state: FleetStateMachine,
+    writer: revocation::RevocationWriter,
+}
+
+impl EmbeddedLedger {
+    /// Sign the embedded agent's node SVID and record it through Raft, and
+    /// install it once it is recorded valid. Refused (`Ok(false)`) while
+    /// the node is revoked. Recording is retried until there is a leader.
+    async fn issue(
+        &self,
+        ca: &dyn CaSigner,
+        identity: &mut crate::agent::NodeIdentity,
+        node: &str,
+        stop: &CancellationToken,
+    ) -> anyhow::Result<bool> {
+        if self.raft_state.revocations().node_revoked(node) {
+            return Ok(false);
+        }
+        let csr = crate::ca::csr::generate_node_csr(None, node)
+            .map_err(|e| anyhow::anyhow!("embedded agent CSR: {e}"))?;
+        let subject = crate::ca::SvidSubject::Agent(node.to_string());
+        let (cert, chain, _) = ca
+            .sign_csr(&csr.csr_der, &subject, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("embedded agent node SVID: {e}"))?;
+        let cert = String::from_utf8(cert)?;
+        let chain = String::from_utf8(chain)?;
+        let pem = format!("{}\n{chain}", cert.trim_end());
+        let valid = loop {
+            match self.writer.record_node_svid(pem.as_bytes(), node).await {
+                Ok(valid) => break valid,
+                Err(e) => {
+                    tracing::info!(node, error = %e, "Cannot record the embedded agent's SVID yet");
+                }
+            }
+            tokio::select! {
+                _ = stop.cancelled() => anyhow::bail!("stopped"),
+                _ = tokio::time::sleep(revocation::RETRY) => {}
+            }
+        };
+        if !valid {
+            return Ok(false);
+        }
+        identity
+            .install(pem, Zeroizing::new(csr.keypair.serialize_pem()))
+            .await?;
+        tracing::info!(node, "Issued the embedded agent's node SVID");
+        Ok(true)
+    }
+}
+
 /// Start the in-process agent once the gRPC listener accepts connections.
 async fn spawn_embedded_agent(
     agent: EmbeddedAgentConfig,
     grpc_addr: std::net::SocketAddr,
     ca_cert_pem: String,
     ca: Arc<dyn CaSigner>,
+    ledger: EmbeddedLedger,
     stop: CancellationToken,
 ) -> anyhow::Result<()> {
     // Dial the listener on loopback when it is bound to every address.
@@ -660,31 +756,15 @@ async fn spawn_embedded_agent(
         ip => ip,
     };
     let server_addr = std::net::SocketAddr::new(ip, grpc_addr.port());
+    crate::ca::validate_identity_name(&agent.node_name)
+        .map_err(|e| anyhow::anyhow!("invalid embedded agent node name: {e}"))?;
 
     let mut identity = crate::agent::NodeIdentity::new(&agent.data_dir);
+    let crls = crate::agent::crls::AgentCrls::load(&agent.data_dir, Some(&ca_cert_pem)).await;
     let joined = identity.load().await
         && identity.certifies_node(&agent.node_name)
-        && identity.has_valid_svid();
-    // The server signs its own agent's node SVID: no join token, which a
-    // follower could not record.
-    if !joined {
-        let csr = crate::ca::csr::generate_node_csr(None, &agent.node_name)
-            .map_err(|e| anyhow::anyhow!("embedded agent CSR: {e}"))?;
-        let subject = crate::ca::SvidSubject::Agent(agent.node_name.clone());
-        let (cert, chain, _) = ca
-            .sign_csr(&csr.csr_der, &subject, None)
-            .await
-            .map_err(|e| anyhow::anyhow!("embedded agent node SVID: {e}"))?;
-        let cert = String::from_utf8(cert)?;
-        let chain = String::from_utf8(chain)?;
-        identity
-            .install(
-                format!("{}\n{chain}", cert.trim_end()),
-                Zeroizing::new(csr.keypair.serialize_pem()),
-            )
-            .await?;
-        tracing::info!(node = %agent.node_name, "Issued the embedded agent's node SVID");
-    }
+        && identity.has_valid_svid()
+        && !identity.revoked_by(crls.set());
 
     let config = crate::agent::AgentConfig {
         server_addr: server_addr.to_string(),
@@ -693,7 +773,7 @@ async fn spawn_embedded_agent(
         node_name: agent.node_name.clone(),
         data_dir: agent.data_dir,
         ca_cert_pem: Some(ca_cert_pem),
-        // Issued its SVID directly above; it never joins with a token.
+        // The server issues its SVID itself; it never joins with a token.
         host_key_file: crate::attestation::host_key::DEFAULT_HOST_KEY.into(),
         mesh: agent.mesh,
         dns: agent.dns,
@@ -706,6 +786,27 @@ async fn spawn_embedded_agent(
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // The server signs its own agent's node SVID (no join token) and
+        // records it like any other, through the leader.
+        if !joined {
+            match ledger
+                .issue(ca.as_ref(), &mut identity, &config.node_name, &stop)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::error!(
+                        node = %config.node_name,
+                        "The embedded agent's node is revoked; not starting it"
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "Cannot issue the embedded agent's node SVID");
+                    return;
+                }
+            }
         }
         if let Err(e) = crate::agent::run_until(config, stop).await {
             tracing::error!(error = %e, "Embedded agent stopped");

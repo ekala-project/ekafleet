@@ -43,6 +43,8 @@ pub enum MeshError {
     CertMismatch,
     #[error(transparent)]
     Advert(#[from] crate::mesh::advert::AdvertError),
+    #[error("node {0} or its certificate is revoked")]
+    Revoked(String),
 }
 
 /// Verified peer advertisements, by node.
@@ -137,6 +139,10 @@ impl MeshRegistry {
         if pem_certificate_der(&peer.signing_cert_pem).as_deref() != Some(stream_cert) {
             return Err(MeshError::CertMismatch);
         }
+        let revocations = self.raft.revocations();
+        if revocations.node_revoked(node_id) || revocations.revokes_cert(stream_cert) {
+            return Err(MeshError::Revoked(node_id.to_string()));
+        }
 
         // Routes come from placement, never from the node itself.
         let peer = WireguardPeer {
@@ -229,6 +235,29 @@ impl MeshRegistry {
         forgotten
     }
 
+    /// Forget the adverts of revoked nodes and those signed with revoked
+    /// certificates (their mesh addresses are kept, for a re-join).
+    /// Returns those nodes; the caller distributes the new peer sets.
+    pub async fn forget_revoked(
+        &self,
+        revocations: &crate::raft::revocation::Revocations,
+    ) -> Vec<String> {
+        let mut peers = self.peers.write().await;
+        let revoked: Vec<String> = peers
+            .iter()
+            .filter(|(node, peer)| {
+                revocations.node_revoked(node)
+                    || pem_certificate_der(&peer.signing_cert_pem)
+                        .is_some_and(|der| revocations.revokes_cert(&der))
+            })
+            .map(|(node, _)| node.clone())
+            .collect();
+        for node in &revoked {
+            peers.remove(node);
+        }
+        revoked
+    }
+
     /// Handle an advertisement from `node_id`'s stream: record it and, if
     /// it changed, update the node's VXLAN underlay address and send every
     /// agent its new peer set.
@@ -271,10 +300,48 @@ fn pem_certificate_der(pem: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const DOMAIN: &str = "fleet.test";
+    pub(in crate::server) const DOMAIN: &str = "fleet.test";
+
+    /// Give `node` a mesh address and accept its signed advert.
+    pub(in crate::server) async fn join_mesh(mesh: &MeshRegistry, node: &str) {
+        let ip = mesh.assignment(node).await.unwrap().mesh_ip;
+        let (pem, der, key) = node_cert(node);
+        mesh.accept(
+            node,
+            advert(node, &format!("{ip}/32"), &pem, &key),
+            Some(&der),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoked_nodes_leave_the_mesh_and_cannot_come_back() {
+        let raft = FleetStateMachine::new();
+        let mesh = MeshRegistry::new(raft.clone(), DOMAIN);
+        for node in ["a", "b"] {
+            join_mesh(&mesh, node).await;
+        }
+        assert!(mesh.forget_revoked(&raft.revocations()).await.is_empty());
+        raft.revoke_node("b", "test", "admin").await.unwrap();
+        assert_eq!(mesh.forget_revoked(&raft.revocations()).await, vec!["b"]);
+        assert!(mesh.peers_for("a").await.peers.is_empty());
+        // Its mesh address is kept for a re-join, but adverts are refused.
+        let ip = mesh.assignment("b").await.unwrap().mesh_ip;
+        let (pem, der, key) = node_cert("b");
+        assert!(matches!(
+            mesh.accept(
+                "b",
+                advert("b", &format!("{ip}/32"), &pem, &key),
+                Some(&der)
+            )
+            .await,
+            Err(MeshError::Revoked(_))
+        ));
+    }
 
     /// A node certificate for `node_id` and its PKCS#8 key, self-signed:
     /// `accept` trusts the stream's certificate, not a chain.

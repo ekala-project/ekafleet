@@ -59,6 +59,7 @@ pub(super) async fn fetch_service_closures(
 async fn apply_ingress(
     update: &crate::proto::IngressUpdate,
     secret_injector: &Arc<RwLock<SecretInjector>>,
+    crls: &crate::ca::crl::CrlSet,
 ) {
     use crate::proxy::tls::{CertDir, PROXY_GROUP, TLS_DIR, group_id};
     let scope = crate::secrets::FLEET_SCOPE;
@@ -101,7 +102,10 @@ async fn apply_ingress(
     if let Err(e) = certs.retain(&tls.keys().cloned().collect()).await {
         tracing::warn!(error = %e, "Cannot remove unused route certificates");
     }
-    let routes = crate::proxy::routes::RoutesFile::from_update(update, &tls);
+    // The proxy verifies mTLS callers' fleet SVIDs; it enforces the CRLs
+    // that come with the routes.
+    let routes = crate::proxy::routes::RoutesFile::from_update(update, &tls)
+        .with_crls(&crls.snapshot().lists());
     let path = std::path::Path::new(crate::proxy::routes::ROUTES_FILE);
     match routes.write(path).await {
         Ok(true) => tracing::info!(routes = routes.routes.len(), "Ingress routes updated"),
@@ -239,10 +243,44 @@ pub(super) async fn handle_server_message(
     netns_manager: &Arc<NamespaceNetworkManager>,
     volumes: &Arc<VolumeManager>,
     images: &Arc<ImageManager>,
+    crls: &super::crls::AgentCrls,
     tx: &mpsc::Sender<AgentMessage>,
     node_id: &str,
 ) {
     match payload {
+        ServerPayload::CrlUpdate(update) => {
+            let lists: Vec<(Vec<u8>, Vec<u8>)> = update
+                .crls
+                .into_iter()
+                .map(|l| (l.crl_der, l.issuer_cert_der))
+                .collect();
+            let changed = match crls.update(&lists).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    // Enforced in memory all the same.
+                    tracing::error!(error = %e, "Cannot persist the fleet's CRLs");
+                    true
+                }
+            };
+            if changed {
+                tracing::info!(
+                    crls = crls.set().snapshot().lists().len(),
+                    "Updated the fleet's CRLs"
+                );
+                // Peers and ingress callers presenting revoked certificates
+                // are dropped.
+                if let Err(e) = peer_manager.write().await.recheck().await {
+                    tracing::error!(error = %e, "Cannot re-apply mesh peers after a CRL update");
+                }
+                let ingress = local_state.read().await.ingress.clone();
+                if let Some(ingress) = ingress {
+                    apply_ingress(&ingress, secret_injector, crls.set()).await;
+                }
+            }
+            if update.revoked {
+                tracing::error!("The server revoked this node");
+            }
+        }
         ServerPayload::DesiredState(ds) => {
             if let Err(e) = images.set_signature_policy(&ds.signature_policy_json) {
                 tracing::error!(error = %e, "Refusing to pull images until the signature policy is fixed");
@@ -534,7 +572,7 @@ pub(super) async fn handle_server_message(
                 Ok(true) => {
                     let ingress = local_state.read().await.ingress.clone();
                     if let Some(ingress) = ingress {
-                        apply_ingress(&ingress, secret_injector).await;
+                        apply_ingress(&ingress, secret_injector, crls.set()).await;
                     }
                 }
                 Ok(false) => {}
@@ -1110,7 +1148,7 @@ pub(super) async fn handle_server_message(
         }
         ServerPayload::Ingress(update) => {
             local_state.write().await.ingress = Some(update.clone());
-            apply_ingress(&update, secret_injector).await;
+            apply_ingress(&update, secret_injector, crls.set()).await;
         }
         ServerPayload::VolumeSnapshotCommand(cmd) => {
             let tx = tx.clone();

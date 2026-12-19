@@ -142,6 +142,22 @@ fn token_key(token: &str) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Hex digits of the digest a token ID carries (see [`token_id`]).
+const TOKEN_ID_HEX: usize = 12;
+
+/// The ID of the token stored under `key`: [`token_id`] of the raw token.
+fn key_token_id(key: &str) -> String {
+    format!("token:{}", &key[..TOKEN_ID_HEX.min(key.len())])
+}
+
+/// The key prefix a token ID (`token:` and 12 lowercase hex digits, as
+/// [`token_id`] prints it) stands for; `None` for anything else.
+fn token_id_prefix(id: &str) -> Option<&str> {
+    let hex = id.strip_prefix("token:")?;
+    (hex.len() == TOKEN_ID_HEX && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(hex)
+}
+
 /// The namespace a request is scoped to, carried by the CLI in the
 /// `x-ekafleet-namespace` metadata and stashed in request extensions by the
 /// gRPC interceptor. Handlers read this to scope operations; when the marker
@@ -184,9 +200,16 @@ pub enum Permission {
     Transit,
     /// Change the servers of the Raft cluster (Admin only)
     ManageCluster,
+    /// Revoke a node's SVIDs (Admin only)
+    RevokeNodes,
 }
 
 impl Role {
+    /// The role as the CLI and API spell it (`admin`, `operator`, ...).
+    pub fn name(self) -> String {
+        format!("{self:?}").to_lowercase()
+    }
+
     /// Check if this role grants the given permission.
     pub fn has_permission(&self, permission: Permission) -> bool {
         match self {
@@ -302,6 +325,38 @@ pub struct TokenEntry {
     /// resources within this namespace. `None` means unrestricted (fleet-wide).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     namespace: Option<String>,
+    /// For a token minted by an OIDC login: who signed in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oidc: Option<OidcIdentity>,
+}
+
+/// The identity-provider account an OIDC-minted token was issued to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OidcIdentity {
+    pub issuer: String,
+    pub subject: String,
+}
+
+/// A token as `acl token list` shows it; never the token itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenInfo {
+    /// `token:` and the first 12 hex digits of the token's digest.
+    pub id: String,
+    pub description: String,
+    pub role: Role,
+    pub namespace: Option<String>,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub oidc: Option<OidcIdentity>,
+}
+
+/// What revoking a token by its ID did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeById {
+    Revoked,
+    NotFound,
+    /// More than one token has this ID; nothing was revoked.
+    Ambiguous,
 }
 
 impl TokenEntry {
@@ -314,6 +369,9 @@ impl TokenEntry {
         self.expires_at.is_some_and(|exp| now >= exp)
     }
 }
+
+/// How often the leader drops expired ACL tokens.
+pub const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Description of the token from a server's `--token`.
 pub const INITIAL_ADMIN_TOKEN: &str = "initial admin token";
@@ -508,7 +566,47 @@ impl TokenStore {
             created_at: now,
             expires_at: ttl_secs.map(|ttl| now + ttl),
             namespace,
+            oidc: None,
         }
+    }
+
+    /// Store `entry` under `token`: in Raft when the store is replicated.
+    async fn put(&self, token: &str, entry: TokenEntry) -> Result<(), crate::raft::RaftError> {
+        match &self.replicated {
+            Some(state) => {
+                state
+                    .apply_next(crate::raft::state::Command::AclTokenPut {
+                        key: token_key(token),
+                        entry,
+                    })
+                    .await?;
+            }
+            None => {
+                self.write_tokens().insert(token_key(token), entry);
+                self.persist().await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Register a token minted by an OIDC login for `identity`: it expires
+    /// after `ttl_secs` and is replicated when the store is.
+    pub async fn register_oidc(
+        &self,
+        token: &str,
+        role: Role,
+        description: &str,
+        ttl_secs: u64,
+        namespace: Option<String>,
+        identity: OidcIdentity,
+    ) -> Result<(), crate::raft::RaftError> {
+        let entry = TokenEntry {
+            oidc: Some(identity),
+            ..Self::entry(role, description, Some(ttl_secs), namespace)
+        };
+        self.put(token, entry).await?;
+        tracing::info!(role = ?role, description = %description, "OIDC token registered");
+        Ok(())
     }
 
     /// Create a token with a role, optional TTL, and optional namespace
@@ -524,20 +622,7 @@ impl TokenStore {
         namespace: Option<String>,
     ) -> Result<(), crate::raft::RaftError> {
         let entry = Self::entry(role, description, ttl_secs, namespace);
-        match &self.replicated {
-            Some(state) => {
-                state
-                    .apply_next(crate::raft::state::Command::AclTokenPut {
-                        key: token_key(token),
-                        entry,
-                    })
-                    .await?;
-            }
-            None => {
-                self.write_tokens().insert(token_key(token), entry);
-                self.persist().await;
-            }
-        }
+        self.put(token, entry).await?;
         tracing::info!(role = ?role, description = %description, "Token registered");
         Ok(())
     }
@@ -573,7 +658,42 @@ impl TokenStore {
     /// Revoke a token. A configured token is revoked on this server until
     /// it restarts.
     pub async fn revoke(&self, token: &str) -> Result<bool, crate::raft::RaftError> {
-        let key = token_key(token);
+        self.revoke_key(token_key(token)).await
+    }
+
+    /// Revoke the token with ID `id` (as [`token_id`] and `acl token list`
+    /// show it). An ID that is not one, or that more than one token has,
+    /// revokes nothing.
+    pub async fn revoke_id(&self, id: &str) -> Result<RevokeById, crate::raft::RaftError> {
+        let Some(prefix) = token_id_prefix(id) else {
+            return Ok(RevokeById::NotFound);
+        };
+        let replicated = self
+            .replicated
+            .as_ref()
+            .map(|state| state.acl_tokens())
+            .unwrap_or_default();
+        let mut keys: Vec<String> = self
+            .read_tokens()
+            .keys()
+            .chain(replicated.keys())
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        match keys.as_slice() {
+            [] => Ok(RevokeById::NotFound),
+            [key] => Ok(if self.revoke_key(key.clone()).await? {
+                RevokeById::Revoked
+            } else {
+                RevokeById::NotFound
+            }),
+            _ => Ok(RevokeById::Ambiguous),
+        }
+    }
+
+    async fn revoke_key(&self, key: String) -> Result<bool, crate::raft::RaftError> {
         let mut removed = self.write_tokens().remove(&key).is_some();
         if removed {
             self.persist().await;
@@ -589,19 +709,85 @@ impl TokenStore {
         Ok(removed)
     }
 
-    /// List all tokens (returns description, role, and optional namespace).
-    pub async fn list(&self) -> Vec<(String, Role, Option<String>)> {
+    /// Drop the tokens that have expired, so the token every login mints
+    /// does not stay in the store, and in Raft, for ever. Replicated tokens
+    /// are dropped through Raft, so only the leader should call this.
+    /// Returns how many were dropped.
+    pub async fn prune_expired(&self) -> Result<usize, crate::raft::RaftError> {
+        let now = now_epoch();
+        let mut dropped = 0;
+        let removed_local = {
+            let mut tokens = self.write_tokens();
+            let before = tokens.len();
+            tokens.retain(|_, e| !e.expired_at(now));
+            before - tokens.len()
+        };
+        if removed_local > 0 {
+            self.persist().await;
+            dropped += removed_local;
+        }
+        if let Some(state) = &self.replicated {
+            let expired: Vec<String> = state
+                .acl_tokens()
+                .iter()
+                .filter(|(_, e)| e.expired_at(now))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in expired {
+                state
+                    .apply_next(crate::raft::state::Command::AclTokenRevoke { key })
+                    .await?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Drop expired tokens every [`PRUNE_INTERVAL`] until `stop` (a
+    /// leader's term).
+    pub fn spawn_pruning(&self, stop: tokio_util::sync::CancellationToken) {
+        let store = self.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(PRUNE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
+                match store.prune_expired().await {
+                    Ok(0) => {}
+                    Ok(count) => tracing::info!(count, "Dropped expired ACL tokens"),
+                    Err(e) => tracing::warn!(error = %e, "Cannot drop expired ACL tokens"),
+                }
+            }
+        });
+    }
+
+    /// The tokens that have not expired, oldest first.
+    pub async fn list(&self) -> Vec<TokenInfo> {
         let replicated = self
             .replicated
             .as_ref()
             .map(|state| state.acl_tokens())
             .unwrap_or_default();
-        self.read_tokens()
-            .values()
-            .chain(replicated.values())
-            .filter(|e| !e.is_expired())
-            .map(|e| (e.description.clone(), e.role, e.namespace.clone()))
-            .collect()
+        let mut tokens: Vec<TokenInfo> = self
+            .read_tokens()
+            .iter()
+            .chain(replicated.iter())
+            .filter(|(_, e)| !e.is_expired())
+            .map(|(key, e)| TokenInfo {
+                id: key_token_id(key),
+                description: e.description.clone(),
+                role: e.role,
+                namespace: e.namespace.clone(),
+                created_at: e.created_at,
+                expires_at: e.expires_at,
+                oidc: e.oidc.clone(),
+            })
+            .collect();
+        tokens.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        tokens
     }
 }
 
@@ -767,10 +953,53 @@ mod tests {
             created_at: now.saturating_sub(100),
             expires_at: Some(now.saturating_sub(1)),
             namespace: None,
+            oidc: None,
         };
         store.write_tokens().insert(token_key("expired-tok"), entry);
 
         assert!(store.authenticate("expired-tok").is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_tokens_are_pruned_locally_and_from_raft() {
+        let state = crate::raft::state::FleetStateMachine::new();
+        let store = TokenStore::new().with_replication(state.clone());
+        let now = now_epoch();
+        let entry = |expires_at: Option<u64>| TokenEntry {
+            role: Role::Operator,
+            description: "t".to_string(),
+            created_at: now.saturating_sub(100),
+            expires_at,
+            namespace: None,
+            oidc: None,
+        };
+        // An expired configured (local) token, an expired and a live
+        // replicated one, and one that never expires.
+        store
+            .write_tokens()
+            .insert(token_key("local-old"), entry(Some(now - 1)));
+        for (token, expires_at) in [
+            ("raft-old", Some(now - 1)),
+            ("raft-live", Some(now + 3600)),
+            ("raft-forever", None),
+        ] {
+            state
+                .apply_next(crate::raft::state::Command::AclTokenPut {
+                    key: token_key(token),
+                    entry: entry(expires_at),
+                })
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(store.prune_expired().await.unwrap(), 2);
+        assert!(!store.write_tokens().contains_key(&token_key("local-old")));
+        let replicated = state.acl_tokens();
+        assert!(!replicated.contains_key(&token_key("raft-old")));
+        assert!(store.authenticate("raft-live").is_some());
+        assert!(store.authenticate("raft-forever").is_some());
+        // Nothing left to drop.
+        assert_eq!(store.prune_expired().await.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -993,5 +1222,96 @@ mod tests {
 
         assert_eq!(effective_namespace(""), DEFAULT_NAMESPACE);
         assert_eq!(effective_namespace("team-a"), "team-a");
+    }
+
+    #[tokio::test]
+    async fn oidc_tokens_are_listed_with_their_identity_and_revoked_by_id() {
+        let store = TokenStore::new();
+        let identity = OidcIdentity {
+            issuer: "https://idp.example.com".into(),
+            subject: "alice-0001".into(),
+        };
+        store
+            .register_oidc(
+                "oidc-tok",
+                Role::Operator,
+                "oidc: alice@example.com",
+                3600,
+                Some("team-a".into()),
+                identity.clone(),
+            )
+            .await
+            .unwrap();
+        store.register("plain-tok", Role::Admin, "plain").await;
+
+        let (role, who) = store.authenticate_identity("oidc-tok").unwrap();
+        assert_eq!(role, Role::Operator);
+        assert_eq!(who.namespace.as_deref(), Some("team-a"));
+        assert_eq!(who.id, token_id("oidc-tok"));
+
+        let listed = store.list().await;
+        assert_eq!(listed.len(), 2);
+        let oidc = listed.iter().find(|t| t.oidc.is_some()).unwrap();
+        // The listed ID is the one audit entries and `token_id` use.
+        assert_eq!(oidc.id, token_id("oidc-tok"));
+        assert_eq!(oidc.oidc.as_ref(), Some(&identity));
+        assert_eq!(oidc.expires_at, Some(oidc.created_at + 3600));
+        assert_eq!(oidc.namespace.as_deref(), Some("team-a"));
+
+        // Not an ID, or no such token: nothing is revoked.
+        for bad in [
+            "",
+            "token:",
+            "oidc-tok",
+            &token_id("oidc-tok")[..10],
+            &token_id("oidc-tok").to_uppercase(),
+            &format!("{}0", token_id("oidc-tok")),
+            &token_id("someone-else"),
+        ] {
+            assert_eq!(store.revoke_id(bad).await.unwrap(), RevokeById::NotFound);
+        }
+        assert!(store.authenticate("oidc-tok").is_some());
+
+        assert_eq!(
+            store.revoke_id(&token_id("oidc-tok")).await.unwrap(),
+            RevokeById::Revoked
+        );
+        assert!(store.authenticate("oidc-tok").is_none());
+        assert!(store.authenticate("plain-tok").is_some());
+        assert_eq!(
+            store.revoke_id(&token_id("oidc-tok")).await.unwrap(),
+            RevokeById::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_id_two_tokens_share_revokes_neither() {
+        let store = TokenStore::new();
+        let entry = || TokenStore::entry(Role::Viewer, "v", None, None);
+        let shared = "abcdef012345";
+        store
+            .write_tokens()
+            .insert(format!("{shared}{}", "0".repeat(52)), entry());
+        store
+            .write_tokens()
+            .insert(format!("{shared}{}", "1".repeat(52)), entry());
+        assert_eq!(
+            store.revoke_id(&format!("token:{shared}")).await.unwrap(),
+            RevokeById::Ambiguous
+        );
+        assert_eq!(store.list().await.len(), 2);
+    }
+
+    #[test]
+    fn entries_without_an_oidc_identity_keep_their_format() {
+        let entry = TokenStore::entry(Role::Viewer, "v", None, None);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("oidc").is_none());
+        // Entries written before OIDC logins existed still load.
+        let old: TokenEntry = serde_json::from_value(serde_json::json!({
+            "role": "viewer", "description": "v", "created_at": 1, "expires_at": null
+        }))
+        .unwrap();
+        assert_eq!(old.oidc, None);
     }
 }

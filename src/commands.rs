@@ -105,6 +105,42 @@ async fn connect_one(
     server: &str,
     identity: Option<(&std::path::Path, &std::path::Path)>,
 ) -> anyhow::Result<FleetClient> {
+    let channel = connect_channel(ctx, server, identity).await?;
+
+    let token = match &ctx.token {
+        Some(t) => Some(
+            format!("Bearer {t}")
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid auth token: {e}"))?,
+        ),
+        None => None,
+    };
+
+    // Only send the namespace marker when it differs from the default, so
+    // default-namespace traffic is byte-for-byte unchanged.
+    let namespace = if ctx.namespace == client_config::DEFAULT_NAMESPACE {
+        None
+    } else {
+        Some(
+            ctx.namespace
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid namespace: {e}"))?,
+        )
+    };
+
+    Ok(FleetControlClient::with_interceptor(
+        channel,
+        AuthInterceptor { token, namespace },
+    ))
+}
+
+/// A channel to the single `server`: TLS against the context's CA when it
+/// names one.
+async fn connect_channel(
+    ctx: &client_config::ClientContext,
+    server: &str,
+    identity: Option<(&std::path::Path, &std::path::Path)>,
+) -> anyhow::Result<tonic::transport::Channel> {
     let channel = if let Some(ca_path) = &ctx.ca_cert {
         let ca_pem = std::fs::read(ca_path)
             .map_err(|e| anyhow::anyhow!("failed to read CA cert {}: {e}", ca_path.display()))?;
@@ -137,32 +173,7 @@ async fn connect_one(
             .connect()
             .await?
     };
-
-    let token = match &ctx.token {
-        Some(t) => Some(
-            format!("Bearer {t}")
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid auth token: {e}"))?,
-        ),
-        None => None,
-    };
-
-    // Only send the namespace marker when it differs from the default, so
-    // default-namespace traffic is byte-for-byte unchanged.
-    let namespace = if ctx.namespace == client_config::DEFAULT_NAMESPACE {
-        None
-    } else {
-        Some(
-            ctx.namespace
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid namespace: {e}"))?,
-        )
-    };
-
-    Ok(FleetControlClient::with_interceptor(
-        channel,
-        AuthInterceptor { token, namespace },
-    ))
+    Ok(channel)
 }
 
 /// Execute ssh, replacing the current process.
@@ -224,6 +235,7 @@ pub async fn cmd_dev(
         // A local playground: plain HTTP on the dev token.
         http_tls: server::http_tls::HttpTls::Off,
         flake_webhook_secret_file: None,
+        oidc: None,
     };
 
     server::run(config).await?;
@@ -1514,6 +1526,27 @@ pub async fn cmd_node_uncordon(node: String, server: String) -> anyhow::Result<(
     Ok(())
 }
 
+pub async fn cmd_node_revoke(node: String, reason: String, server: String) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let result = client
+        .revoke_node(ekafleet::proto::RevokeNodeRequest {
+            node: node.clone(),
+            reason,
+        })
+        .await?
+        .into_inner();
+    if result.already_revoked {
+        println!("Node {node} was already revoked");
+    } else {
+        println!(
+            "Node {node} revoked ({} certificate(s)); it can re-join only with a new join token \
+             (`ekafleet token create --type agent --node {node}`)",
+            result.revoked_certificates
+        );
+    }
+    Ok(())
+}
+
 pub async fn cmd_top_nodes(server: String) -> anyhow::Result<()> {
     let mut client = connect_server(&server).await?;
     let resp = client
@@ -2252,36 +2285,309 @@ pub async fn cmd_secret_revoke(
     Ok(())
 }
 
-pub async fn cmd_acl_token_revoke(token: String, server: String) -> anyhow::Result<()> {
+/// `ekafleet acl token revoke`: by the token itself, or by its ID.
+pub async fn cmd_acl_token_revoke(
+    token: Option<String>,
+    id: Option<String>,
+    server: String,
+) -> anyhow::Result<()> {
     let mut client = connect_server(&server).await?;
-    let resp = client
-        .revoke_acl_token(ekafleet::proto::RevokeAclTokenRequest {
-            token: token.clone(),
-        })
-        .await?;
-    let result = resp.into_inner();
+    let request = match (token, id) {
+        (Some(token), None) => ekafleet::proto::RevokeAclTokenRequest {
+            token,
+            id: String::new(),
+        },
+        (None, Some(id)) => ekafleet::proto::RevokeAclTokenRequest {
+            token: String::new(),
+            id,
+        },
+        _ => anyhow::bail!("give either a token or --id"),
+    };
+    let result = client.revoke_acl_token(request).await?.into_inner();
     if result.success {
         println!("Token revoked.");
     } else {
-        anyhow::bail!("Failed to revoke token");
+        anyhow::bail!("no such token");
     }
     Ok(())
 }
 
-pub async fn cmd_acl_token_list(server: String) -> anyhow::Result<()> {
-    let mut client = connect_server(&server).await?;
-    let resp = client
-        .list_acl_tokens(ekafleet::proto::ListAclTokensRequest {})
-        .await?;
-    let result = resp.into_inner();
+/// When a token expires, for listings.
+fn token_expiry(expires_at: u64) -> String {
+    if expires_at == 0 {
+        "never".to_string()
+    } else {
+        format_unix_time(expires_at)
+    }
+}
 
+pub async fn cmd_acl_token_list(server: String, output: &OutputFormat) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let result = client
+        .list_acl_tokens(ekafleet::proto::ListAclTokensRequest {})
+        .await?
+        .into_inner();
+
+    if let OutputFormat::Json = output {
+        let tokens: Vec<_> = result
+            .tokens
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "role": t.role,
+                    "namespace": (!t.namespace.is_empty()).then_some(&t.namespace),
+                    "description": t.description,
+                    "createdAt": t.created_at,
+                    "expiresAt": (t.expires_at != 0).then_some(t.expires_at),
+                    "oidc": (!t.oidc_subject.is_empty()).then(|| serde_json::json!({
+                        "issuer": t.oidc_issuer,
+                        "subject": t.oidc_subject,
+                    })),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&tokens)?);
+        return Ok(());
+    }
     if result.tokens.is_empty() {
         println!("No tokens registered.");
-    } else {
-        println!("{:<12}  DESCRIPTION", "ROLE");
-        for token in &result.tokens {
-            println!("{:<12}  {}", token.role, token.description);
+        return Ok(());
+    }
+    println!(
+        "{:<18}  {:<9}  {:<16}  {:<20}  DESCRIPTION",
+        "ID", "ROLE", "NAMESPACE", "EXPIRES"
+    );
+    for token in &result.tokens {
+        let namespace = if token.namespace.is_empty() {
+            "*"
+        } else {
+            &token.namespace
+        };
+        let mut description = token.description.clone();
+        if !token.oidc_subject.is_empty() {
+            description.push_str(&format!(" (subject {})", token.oidc_subject));
         }
+        println!(
+            "{:<18}  {:<9}  {:<16}  {:<20}  {}",
+            token.id,
+            token.role,
+            namespace,
+            token_expiry(token.expires_at),
+            description
+        );
+    }
+    Ok(())
+}
+
+/// How `ekafleet login` signs in.
+pub struct LoginOptions {
+    /// The context to save the token to (`--context`, `EKAFLEET_CONTEXT`).
+    pub context: Option<String>,
+    /// The authorization code flow in a browser, rather than the device
+    /// flow.
+    pub browser: bool,
+    /// Start a browser for the authorization code flow.
+    pub open_browser: bool,
+    /// More CA certificates to trust for the identity provider.
+    pub oidc_ca_cert: Option<PathBuf>,
+    /// What overrides a saved token (`--token`, `EKAFLEET_TOKEN`), if set.
+    pub token_override: Option<&'static str>,
+}
+
+type BootstrapClient =
+    ekafleet::proto::fleet_bootstrap_client::FleetBootstrapClient<tonic::transport::Channel>;
+
+/// Ask the servers in `servers` how to sign in, following a follower to the
+/// leader (which issues the nonce and must verify the login). Returns a
+/// client of the server that answered, and its answer.
+async fn sso_config(
+    ctx: &client_config::ClientContext,
+    servers: &str,
+    nonce: bool,
+) -> anyhow::Result<(BootstrapClient, ekafleet::proto::OidcConfigResponse)> {
+    let mut last = None;
+    for server in servers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut addr = server.to_string();
+        // The server given, then perhaps the leader it names.
+        for _ in 0..2 {
+            let channel = match connect_channel(ctx, &addr, None).await {
+                Ok(channel) => channel,
+                Err(e) => {
+                    last = Some(e.context(format!("connect to {addr}")));
+                    break;
+                }
+            };
+            let mut client = BootstrapClient::new(channel);
+            match client
+                .oidc_config(ekafleet::proto::OidcConfigRequest { nonce })
+                .await
+            {
+                Ok(response) => return Ok((client, response.into_inner())),
+                Err(status) => {
+                    if let Some(leader) = server::leadership::leader_hint(&status)
+                        && leader != addr
+                    {
+                        addr = leader;
+                        continue;
+                    }
+                    if status.code() == tonic::Code::FailedPrecondition {
+                        anyhow::bail!("{addr}: {}", status.message());
+                    }
+                    last = Some(anyhow::anyhow!("{addr}: {}", status.message()));
+                    break;
+                }
+            }
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no server address given")))
+}
+
+/// Open `url` in the user's browser, without waiting for it.
+fn open_in_browser(url: &str) {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let url = url.to_string();
+    std::thread::spawn(move || {
+        let started = std::process::Command::new(opener)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Err(e) = started {
+            tracing::debug!(error = %e, opener, "Cannot start a browser");
+        }
+    });
+}
+
+/// `ekafleet login`: sign in at the fleet's identity provider and save the
+/// ACL token the server mints to the context.
+pub async fn cmd_login(
+    opts: LoginOptions,
+    server: String,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
+    use ekafleet::oidc::{http::OidcHttp, login, verify};
+
+    let ctx = client_config::context();
+    // The ID token and the minted token must not cross the network in clear.
+    let Some(ca_cert) = &ctx.ca_cert else {
+        anyhow::bail!(
+            "ekafleet login needs TLS to the server: pass --ca-cert or set caCert in the context"
+        );
+    };
+    let oidc_ca = match &opts.oidc_ca_cert {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?,
+        ),
+        None => None,
+    };
+    let http = OidcHttp::new(oidc_ca.as_deref())?;
+
+    let (mut client, config) = sso_config(ctx, &server, opts.browser).await?;
+    let discovery = verify::discover(&http, &config.issuer).await?;
+    let id_token = zeroize::Zeroizing::new(if opts.browser {
+        let open = opts.open_browser;
+        login::browser_flow(
+            &http,
+            &discovery,
+            &config.client_id,
+            &config.scopes,
+            &config.nonce,
+            |url| {
+                eprintln!(
+                    "Sign in at the identity provider; if no browser opens, visit:\n\n  {url}\n"
+                );
+                if open {
+                    open_in_browser(url);
+                }
+            },
+            login::BROWSER_TIMEOUT,
+        )
+        .await?
+    } else {
+        login::device_flow(
+            &http,
+            &discovery,
+            &config.client_id,
+            &config.scopes,
+            |prompt| {
+                match &prompt.verification_uri_complete {
+                    Some(uri) => eprintln!(
+                        "To sign in, visit:\n\n  {uri}\n\nand check that it shows the code {}.",
+                        prompt.user_code
+                    ),
+                    None => eprintln!(
+                        "To sign in, visit {} and enter the code:\n\n  {}\n",
+                        prompt.verification_uri, prompt.user_code
+                    ),
+                }
+                eprintln!("Waiting for the login to be approved...");
+            },
+        )
+        .await?
+    });
+
+    let grant = client
+        .oidc_login(ekafleet::proto::OidcLoginRequest {
+            id_token: id_token.to_string(),
+            nonce: config.nonce.clone(),
+        })
+        .await
+        .map_err(|status| anyhow::anyhow!("the server refused the login: {}", status.message()))?
+        .into_inner();
+    let token = zeroize::Zeroizing::new(grant.token.clone());
+
+    let namespace = (!grant.namespace.is_empty()).then(|| grant.namespace.clone());
+    let mut file = client_config::ClientConfig::load()?;
+    let saved_to = file.store_login(
+        opts.context.as_deref(),
+        token.to_string(),
+        namespace.clone(),
+        &server,
+        Some(std::path::absolute(ca_cert)?),
+    )?;
+    let path = file.save().await?;
+
+    match output {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": grant.name,
+                "subject": grant.subject,
+                "issuer": grant.issuer,
+                "role": grant.role,
+                "namespace": namespace,
+                "expiresAt": grant.expires_at,
+                "tokenId": grant.token_id,
+                "context": saved_to,
+                "config": path,
+            }))?
+        ),
+        OutputFormat::Text => {
+            let scope = match &namespace {
+                Some(ns) => format!("{} in namespace {ns}", grant.role),
+                None => grant.role.clone(),
+            };
+            println!(
+                "Logged in as {} ({scope}) until {}.",
+                grant.name,
+                format_unix_time(grant.expires_at)
+            );
+            println!(
+                "Saved token {} to context {saved_to} in {}.",
+                grant.token_id,
+                path.display()
+            );
+        }
+    }
+    if let Some(source) = opts.token_override {
+        eprintln!("warning: {source} is set and is used instead of the saved token");
     }
     Ok(())
 }

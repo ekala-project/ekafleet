@@ -4,6 +4,90 @@ mod commands;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+/// `ekafleet server`'s single sign-on settings.
+#[derive(clap::Args)]
+#[command(next_help_heading = "Single sign-on (OIDC)")]
+struct OidcArgs {
+    /// OpenID Connect issuer URL, exactly as its ID tokens name it. Enables
+    /// `ekafleet login`.
+    #[arg(long, env = "EKAFLEET_OIDC_ISSUER", requires = "oidc_client_id")]
+    oidc_issuer: Option<String>,
+
+    /// OAuth client ID `ekafleet login` signs in as: a public client
+    /// allowed the device flow and/or the authorization code flow with PKCE
+    /// and a `http://127.0.0.1` redirect
+    #[arg(long, env = "EKAFLEET_OIDC_CLIENT_ID", requires = "oidc_issuer")]
+    oidc_client_id: Option<String>,
+
+    /// An audience ID tokens may be for (repeatable, or comma-separated in
+    /// the environment) [default: the client ID]
+    #[arg(
+        long,
+        env = "EKAFLEET_OIDC_AUDIENCES",
+        value_delimiter = ',',
+        requires = "oidc_issuer"
+    )]
+    oidc_audience: Vec<String>,
+
+    /// A scope `ekafleet login` asks for (repeatable, or comma-separated in
+    /// the environment); `openid` is always asked for [default: openid,
+    /// profile, email]
+    #[arg(
+        long,
+        env = "EKAFLEET_OIDC_SCOPES",
+        value_delimiter = ',',
+        requires = "oidc_issuer"
+    )]
+    oidc_scope: Vec<String>,
+
+    /// Lifetime of the ACL token a login mints (e.g. 30m, 8h, 1d; at most 7d)
+    #[arg(long, env = "EKAFLEET_OIDC_TOKEN_TTL", default_value = "8h")]
+    oidc_token_ttl: String,
+
+    /// Map a claim to a role, `CLAIM=VALUE:ROLE[@NAMESPACE]` (repeatable,
+    /// or `;`-separated in the environment). The first that matches decides;
+    /// a login none matches is refused. ROLE is admin, operator or viewer.
+    #[arg(
+        long,
+        env = "EKAFLEET_OIDC_ROLE_MAPPINGS",
+        value_delimiter = ';',
+        requires = "oidc_issuer"
+    )]
+    oidc_role_mapping: Vec<ekafleet::oidc::RoleMapping>,
+
+    /// PEM file of CA certificates to trust for the identity provider,
+    /// besides the system roots
+    #[arg(long, env = "EKAFLEET_OIDC_CA_CERT", requires = "oidc_issuer")]
+    oidc_ca_cert: Option<PathBuf>,
+}
+
+impl OidcArgs {
+    /// The settings, if an issuer is configured.
+    fn settings(self) -> anyhow::Result<Option<ekafleet::oidc::OidcSettings>> {
+        let Some(issuer) = self.oidc_issuer else {
+            return Ok(None);
+        };
+        let ca_pem = match &self.oidc_ca_cert {
+            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("cannot read --oidc-ca-cert {}: {e}", path.display())
+            })?),
+            None => None,
+        };
+        let settings = ekafleet::oidc::OidcSettings {
+            issuer,
+            client_id: self.oidc_client_id.unwrap_or_default(),
+            audiences: self.oidc_audience,
+            scopes: self.oidc_scope,
+            token_ttl: commands::parse_duration(&self.oidc_token_ttl)
+                .map_err(|e| anyhow::anyhow!("--oidc-token-ttl: {e}"))?,
+            role_mappings: self.oidc_role_mapping,
+            ca_pem,
+        }
+        .validated()?;
+        Ok(Some(settings))
+    }
+}
+
 #[derive(Parser)]
 #[command(
     name = "ekafleet",
@@ -248,6 +332,9 @@ enum Command {
         /// Run no DNS listeners
         #[arg(long, env = "EKAFLEET_NO_DNS")]
         no_dns: bool,
+
+        #[command(flatten)]
+        oidc: Box<OidcArgs>,
     },
 
     /// Start in agent mode (data plane)
@@ -550,6 +637,24 @@ enum Command {
         action: AclAction,
     },
 
+    /// Sign in at the fleet's identity provider (OIDC) and save the
+    /// short-lived ACL token the server mints to the context
+    Login {
+        /// Sign in in a browser (authorization code flow with PKCE) rather
+        /// than with a device code
+        #[arg(long)]
+        browser: bool,
+
+        /// Print the sign-in URL without starting a browser
+        #[arg(long, requires = "browser")]
+        no_open: bool,
+
+        /// PEM file of CA certificates to trust for the identity provider,
+        /// besides the system roots
+        #[arg(long, env = "EKAFLEET_OIDC_CA_CERT")]
+        oidc_ca_cert: Option<PathBuf>,
+    },
+
     /// Secrets of services (delivered at /run/secrets/<name>)
     Secret {
         #[command(subcommand)]
@@ -746,6 +851,15 @@ enum NodeAction {
     Uncordon {
         /// Node ID
         node: String,
+    },
+    /// Revoke every SVID of a node and refuse it new ones until it
+    /// re-joins with a new join token (admin)
+    Revoke {
+        /// Node ID
+        node: String,
+        /// Why, recorded with the revocation and in the audit log
+        #[arg(long, default_value = "")]
+        reason: String,
     },
 }
 
@@ -1034,12 +1148,24 @@ enum AclTokenAction {
         #[arg(long, default_value = "")]
         namespace: String,
     },
-    /// Revoke an ACL token
+    /// Revoke an ACL token, by the token itself or by its ID
     Revoke {
         /// Token to revoke
-        token: String,
+        // Its own ID: the global `--token` (the caller's credential) is
+        // also named `token`, and must not be shadowed here.
+        #[arg(
+            id = "revoked_token",
+            value_name = "TOKEN",
+            required_unless_present = "id",
+            conflicts_with = "id"
+        )]
+        token: Option<String>,
+        /// Revoke by ID (`token:` and 12 hex digits, as `acl token list`
+        /// shows it), e.g. a token an OIDC login minted
+        #[arg(long)]
+        id: Option<String>,
     },
-    /// List all ACL tokens
+    /// List the ACL tokens that have not expired
     List {},
 }
 
@@ -1283,6 +1409,7 @@ async fn main() -> anyhow::Result<()> {
             dns_listen,
             dns_upstream,
             no_dns,
+            oidc,
         } => {
             let agent = if embedded_agent {
                 Some(ekafleet::server::EmbeddedAgentConfig {
@@ -1320,6 +1447,7 @@ async fn main() -> anyhow::Result<()> {
                     http_tls_key,
                 )?,
                 flake_webhook_secret_file,
+                oidc: oidc.settings()?,
             })
             .await?
         }
@@ -1484,6 +1612,9 @@ async fn main() -> anyhow::Result<()> {
             NodeAction::Status { node } => commands::cmd_node_status(node, server).await?,
             NodeAction::Cordon { node } => commands::cmd_node_cordon(node, server).await?,
             NodeAction::Uncordon { node } => commands::cmd_node_uncordon(node, server).await?,
+            NodeAction::Revoke { node, reason } => {
+                commands::cmd_node_revoke(node, reason, server).await?
+            }
         },
 
         Command::Top { mode } => match mode {
@@ -1668,6 +1799,25 @@ async fn main() -> anyhow::Result<()> {
             commands::cmd_volume_snapshot(action, request, server).await?
         }
 
+        Command::Login {
+            browser,
+            no_open,
+            oidc_ca_cert,
+        } => {
+            commands::cmd_login(
+                commands::LoginOptions {
+                    context: client_config::selected_context(&overrides),
+                    browser,
+                    open_browser: !no_open,
+                    oidc_ca_cert,
+                    token_override: client_config::token_override(&overrides),
+                },
+                server,
+                &cli.output,
+            )
+            .await?
+        }
+
         Command::Acl { action } => match action {
             AclAction::Token { action } => match action {
                 AclTokenAction::Create {
@@ -1675,10 +1825,12 @@ async fn main() -> anyhow::Result<()> {
                     description,
                     namespace,
                 } => commands::cmd_acl_token_create(role, description, namespace, server).await?,
-                AclTokenAction::Revoke { token } => {
-                    commands::cmd_acl_token_revoke(token, server).await?
+                AclTokenAction::Revoke { token, id } => {
+                    commands::cmd_acl_token_revoke(token, id, server).await?
                 }
-                AclTokenAction::List {} => commands::cmd_acl_token_list(server).await?,
+                AclTokenAction::List {} => {
+                    commands::cmd_acl_token_list(server, &cli.output).await?
+                }
             },
         },
 

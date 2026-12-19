@@ -14,6 +14,7 @@ pub mod templates;
 
 pub mod bootstrap;
 pub mod closures;
+pub mod crls;
 mod handlers;
 mod helpers;
 mod latest;
@@ -74,6 +75,9 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
     let node_id = config.node_name.clone();
     tracing::info!(node_id = %node_id, "Agent identity established");
 
+    // The fleet's CRLs as last received, enforced from the start.
+    let crls = crls::AgentCrls::load(&config.data_dir, config.ca_cert_pem.as_deref()).await;
+
     // Establish the node identity: a persisted node SVID for this name, or
     // a fresh one obtained with the join token.
     let mut identity = NodeIdentity::new(&config.data_dir);
@@ -90,7 +94,12 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         }
         tracing::warn!(%certified, "Persisted node SVID is for another name; re-joining");
     }
-    if loaded && identity.certifies_node(&node_id) && identity.has_valid_svid() {
+    // A node SVID a CRL we hold revokes is as good as none.
+    let revoked = loaded && identity.revoked_by(crls.set());
+    if revoked {
+        tracing::warn!("The persisted node SVID is revoked");
+    }
+    if loaded && identity.certifies_node(&node_id) && identity.has_valid_svid() && !revoked {
         if config.join_token.is_some() {
             tracing::info!("Node SVID present; the join token is not needed and was not used");
         }
@@ -105,6 +114,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
                 bootstrap::join_any(
                     &servers,
                     ca_pem,
+                    crls.set(),
                     &node_id,
                     join_token,
                     host_key.as_ref(),
@@ -117,6 +127,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
                 "No valid node SVID; authenticating with a bearer token \
                  (accepted only by `ekafleet dev`)"
             ),
+            (None, _) if revoked => anyhow::bail!("node SVID is revoked; {join_hint}"),
             (None, _) if loaded => anyhow::bail!(
                 "node SVID expired at {} (Unix time); {join_hint}",
                 identity.expires_at
@@ -186,11 +197,10 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         dns.resolver().set_domain(domain).await;
     }
     let wg_manager = WireguardManager::new("wg-fleet", config.mesh.listen_port);
-    let peer_manager = Arc::new(RwLock::new(PeerManager::new(
-        wg_manager,
-        config.mesh.clone(),
-        &servers[0],
-    )));
+    let peer_manager = Arc::new(RwLock::new(
+        PeerManager::new(wg_manager, config.mesh.clone(), &servers[0])
+            .with_crls(crls.set().clone()),
+    ));
     let policy_enforcer = Arc::new(PolicyEnforcer::new());
     {
         // Egress rules name unit cgroups, which a restart replaces.
@@ -207,10 +217,10 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         });
     }
     let netns_manager = Arc::new(netns::NamespaceNetworkManager::new());
-    let volumes = Arc::new(storage::VolumeManager::new(
-        &config.data_dir,
-        config.ca_cert_pem.clone(),
-    ));
+    let volumes = Arc::new(
+        storage::VolumeManager::new(&config.data_dir, config.ca_cert_pem.clone())
+            .with_crls(crls.set().clone()),
+    );
     let images = Arc::new(images::ImageManager::new(
         &config.data_dir,
         Path::new(crate::secrets::AGENT_SECRETS_DIR),
@@ -259,6 +269,7 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         images,
         node_identity,
         version,
+        crls,
     };
 
     let mut attempt: u32 = 0;
@@ -286,6 +297,50 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         let previous = std::mem::replace(&mut target, next);
         index = next_index;
         match result {
+            // The server revoked this node: its SVID is no use any more.
+            Err(e) if crls::is_revocation(&e) => {
+                tracing::error!(server = %previous, error = %e, "This node was revoked");
+                if let Err(io) = agent.node_identity.write().await.discard_revoked().await {
+                    tracing::error!(error = %io, "Cannot set the revoked node SVID aside");
+                }
+                match agent.rejoin(&config, &servers).await {
+                    Ok(true) => {
+                        attempt = 0;
+                        continue;
+                    }
+                    Ok(false) => {
+                        return Err(e.context(format!(
+                            "this node was revoked; create a join token with \
+                             `ekafleet token create --type agent --node {}` \
+                             and start the agent with --join-token-file",
+                            agent.node_id
+                        )));
+                    }
+                    Err(join) => {
+                        return Err(join.context("this node was revoked and could not re-join"));
+                    }
+                }
+            }
+            // The server's TLS refused this node's certificate as revoked.
+            // Unauthenticated: re-join if given a join token, else retry.
+            Err(e) if crls::is_revoked_alert(&e) => match agent.rejoin(&config, &servers).await {
+                Ok(true) => {
+                    attempt = 0;
+                    continue;
+                }
+                Ok(false) => tracing::error!(
+                    server = %previous,
+                    retry_in = ?delay,
+                    "The server refused this node's certificate as revoked; restart the \
+                     agent with a new join token (--join-token-file) to re-join"
+                ),
+                Err(join) => tracing::error!(
+                    server = %previous,
+                    error = %join,
+                    retry_in = ?delay,
+                    "The server refused this node's certificate as revoked, and re-joining failed"
+                ),
+            },
             Err(e) if redirected => {
                 tracing::info!(server = %previous, leader = %target, error = %e, "Following the leader");
             }
@@ -337,6 +392,30 @@ fn reconnect_delay(attempt: u32) -> Duration {
     full - jitter
 }
 
+impl Components {
+    /// Join again with the configured join token, replacing the node SVID.
+    /// `Ok(false)` when the agent was given no join token (or CA).
+    async fn rejoin(&self, config: &AgentConfig, servers: &[String]) -> anyhow::Result<bool> {
+        let (Some(join_token), Some(ca_pem)) = (&config.join_token, &config.ca_cert_pem) else {
+            return Ok(false);
+        };
+        let host_key = bootstrap::load_host_key(&config.host_key_file);
+        let mut identity = self.node_identity.write().await;
+        bootstrap::join_any(
+            servers,
+            ca_pem,
+            self.crls.set(),
+            &self.node_id,
+            join_token,
+            host_key.as_ref(),
+            &mut identity,
+        )
+        .await?;
+        tracing::info!(node_id = %self.node_id, "Re-joined the fleet with the join token");
+        Ok(true)
+    }
+}
+
 /// Agent state that outlives any one control stream.
 struct Components {
     node_id: String,
@@ -355,6 +434,7 @@ struct Components {
     images: Arc<images::ImageManager>,
     node_identity: Arc<RwLock<NodeIdentity>>,
     version: Arc<str>,
+    crls: crls::AgentCrls,
 }
 
 impl Components {
@@ -384,30 +464,31 @@ impl Components {
             images,
             node_identity,
             version,
+            crls,
         } = self;
         let use_mtls = node_identity.read().await.has_valid_svid();
 
         let channel = if let Some(ca_pem) = &config.ca_cert_pem {
-            let endpoint = format!("https://{server}");
-            let mut tls_config = bootstrap::tls_config(server, ca_pem);
-            if use_mtls {
-                let ni = node_identity.read().await;
-                if let (Some(cert), Some(key)) = (&ni.cert_pem, &ni.key_pem) {
+            let svid = match &*node_identity.read().await {
+                NodeIdentity {
+                    cert_pem: Some(cert),
+                    key_pem: Some(key),
+                    ..
+                } if use_mtls => {
                     tracing::info!("Using node SVID for mTLS authentication");
-                    tls_config = tls_config.identity(tonic::transport::Identity::from_pem(
-                        cert.as_bytes(),
-                        key.as_bytes(),
-                    ));
+                    Some((cert.clone(), key.clone()))
                 }
-            }
-
-            tonic::transport::Endpoint::from_shared(endpoint)?
-                .tls_config(tls_config)?
-                .http2_keep_alive_interval(Duration::from_secs(20))
-                .keep_alive_timeout(Duration::from_secs(10))
-                .tcp_keepalive(Some(Duration::from_secs(60)))
-                .connect()
-                .await?
+                _ => None,
+            };
+            let svid = svid
+                .as_ref()
+                .map(|(cert, key)| (cert.as_str(), key.as_str()));
+            bootstrap::connect_control(server, ca_pem, crls.set(), svid, |e| {
+                e.http2_keep_alive_interval(Duration::from_secs(20))
+                    .keep_alive_timeout(Duration::from_secs(10))
+                    .tcp_keepalive(Some(Duration::from_secs(60)))
+            })
+            .await?
         } else {
             // Plaintext fallback (development only)
             tracing::warn!("Connecting without TLS — use --ca-cert in production");
@@ -669,6 +750,7 @@ impl Components {
                         netns_manager,
                         volumes,
                         images,
+                        crls,
                         &tx,
                         node_id,
                     )
@@ -677,6 +759,11 @@ impl Components {
                 result = inbound.message() => {
                     match result? {
                         Some(msg) => {
+                            let told_revoked = matches!(
+                                &msg.payload,
+                                Some(crate::proto::server_message::Payload::CrlUpdate(u)) if u.revoked
+                            );
+                            let generation = crls.set().generation();
                             if let Some(crate::proto::server_message::Payload::DesiredState(ds)) =
                                 msg.payload
                             {
@@ -698,10 +785,17 @@ impl Components {
                                     netns_manager,
                                     volumes,
                                     images,
+                                    crls,
                                     &tx,
                                     node_id,
                                 )
                                 .await;
+                            }
+                            if told_revoked
+                                || (crls.set().generation() != generation
+                                    && node_identity.read().await.revoked_by(crls.set()))
+                            {
+                                return Err(crls::NodeRevoked.into());
                             }
                         }
                         None => {

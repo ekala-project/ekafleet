@@ -48,6 +48,37 @@ Enable `services.ekafleet.server` to deploy the control plane. This creates two 
 | `flakeWebhookSecretFile` | null or path | `null` | Shared secret for GitHub/GitLab push webhooks to `POST /v1/flake-watch/check` (via `LoadCredential`) |
 | `domain` | string | `fleet.internal` | SPIFFE trust domain |
 | `caSocketPath` | string | `/run/ekafleet-ca/ca.sock` | Unix socket for CA signer (group `ekafleet-ca`, mode 0660) |
+| `oidc.issuer` | null or string | `null` | OpenID Connect issuer URL (`https://`); enables single sign-on with `ekafleet login` |
+| `oidc.clientId` | null or string | `null` | Public OAuth client `ekafleet login` signs in as (device grant and/or code flow with PKCE); required with `oidc.issuer` |
+| `oidc.audiences` | list of string | `[]` | Audiences an ID token may be for; empty means the client ID |
+| `oidc.scopes` | list of string | `[]` | Scopes `ekafleet login` asks for; empty means `openid profile email` |
+| `oidc.tokenTtl` | string | `"8h"` | Lifetime of the ACL token a login mints (1m to 7d) |
+| `oidc.caCertFile` | null or path | `null` | Extra CA certificates (PEM) to trust for the identity provider, via `LoadCredential` |
+| `oidc.roleMappings` | list of `{ claim, value, role, namespace }` | `[]` | Claim to role rules, first match wins; `role` is `admin`, `operator` or `viewer`, `namespace = null` is fleet-wide. At least one is required with `oidc.issuer` |
+
+### Single Sign-On
+
+With `oidc.issuer` set, operators sign in with `ekafleet login` instead of
+sharing bearer tokens. The server verifies each ID token against the
+provider's published keys and mints a short-lived ACL token from the first
+matching rule:
+
+```nix
+services.ekafleet.server.oidc = {
+  issuer = "https://idp.example.org/realms/fleet";
+  clientId = "ekafleet";
+  scopes = [ "openid" "email" "groups" ];
+  tokenTtl = "8h";
+  roleMappings = [
+    { claim = "groups"; value = "fleet-admins"; role = "admin"; }
+    { claim = "groups"; value = "team-a"; role = "operator"; namespace = "team-a"; }
+  ];
+};
+```
+
+A login no rule matches is refused. See
+[Single sign-on](cli.md#single-sign-on-oidc) for the flows and the checks
+the server makes.
 
 The two server units run as separate static users with disjoint state:
 

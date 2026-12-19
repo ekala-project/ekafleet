@@ -212,6 +212,7 @@ pub async fn serve_http(
     audit_log: super::audit::AuditLog,
     leadership: Option<super::leadership::Leadership>,
     flake_hook: FlakeHook,
+    oidc: Option<Arc<super::oidc::OidcAuthenticator>>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> anyhow::Result<()> {
     let api_state = HttpApiState {
@@ -235,6 +236,16 @@ pub async fn serve_http(
     let hook_routes = Router::new()
         .route("/v1/flake-watch/check", post(rest_flake_watch_check))
         .with_state(flake_hook)
+        .layer(axum::middleware::from_fn_with_state(
+            leadership.clone(),
+            require_leader,
+        ));
+
+    // Authenticated by the handler: the ID token is the credential.
+    let sso_routes = Router::new()
+        .route("/v1/auth/oidc/config", get(rest_oidc_config))
+        .route("/v1/auth/oidc", post(rest_oidc_login))
+        .with_state(oidc)
         .layer(axum::middleware::from_fn_with_state(
             leadership.clone(),
             require_leader,
@@ -297,6 +308,7 @@ pub async fn serve_http(
             }),
         )
         .merge(hook_routes)
+        .merge(sso_routes)
         .merge(authenticated_routes);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -752,6 +764,105 @@ async fn rest_query(
                 "value": null,
                 "labels": {},
             })),
+        }
+    }
+}
+
+/// Single sign-on, when configured.
+type OidcState = Option<Arc<super::oidc::OidcAuthenticator>>;
+
+#[derive(serde::Deserialize)]
+struct OidcConfigQuery {
+    #[serde(default)]
+    nonce: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct OidcLoginBody {
+    id_token: String,
+    #[serde(default)]
+    nonce: String,
+}
+
+fn json_error(status: StatusCode, error: &str) -> axum::response::Response {
+    (status, axum::Json(serde_json::json!({ "error": error }))).into_response()
+}
+
+fn sso_not_configured() -> axum::response::Response {
+    json_error(
+        StatusCode::NOT_FOUND,
+        "single sign-on is not configured on this server",
+    )
+}
+
+/// `GET /v1/auth/oidc/config[?nonce=true]`: how to sign in at the
+/// identity provider, with a fresh nonce when asked.
+async fn rest_oidc_config(
+    axum::extract::State(oidc): axum::extract::State<OidcState>,
+    query: Result<axum::extract::Query<OidcConfigQuery>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    let Some(oidc) = oidc else {
+        return sso_not_configured();
+    };
+    let Ok(axum::extract::Query(query)) = query else {
+        return json_error(StatusCode::BAD_REQUEST, "nonce must be true or false");
+    };
+    match oidc.config(query.nonce) {
+        Ok(config) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({
+                "issuer": config.issuer,
+                "client_id": config.client_id,
+                "scopes": config.scopes,
+                "nonce": config.nonce,
+            })),
+        )
+            .into_response(),
+        Err(e) => json_error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}
+
+/// `POST /v1/auth/oidc` with `{"id_token": ..., "nonce": ...}`: trade an
+/// ID token for an ACL token. Refusals are audited by the authenticator.
+async fn rest_oidc_login(
+    axum::extract::State(oidc): axum::extract::State<OidcState>,
+    axum::extract::ConnectInfo(remote): axum::extract::ConnectInfo<SocketAddr>,
+    body: Result<axum::Json<OidcLoginBody>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    let Some(oidc) = oidc else {
+        return sso_not_configured();
+    };
+    let Ok(axum::Json(body)) = body else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "expected a JSON body with an id_token",
+        );
+    };
+    match oidc
+        .login(&body.id_token, &body.nonce, Some(remote.ip()))
+        .await
+    {
+        Ok(grant) => (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({
+                "token": grant.token,
+                "token_id": grant.token_id,
+                "role": grant.role.name(),
+                "namespace": grant.namespace,
+                "expires_at": grant.expires_at,
+                "issuer": grant.issuer,
+                "subject": grant.subject,
+                "name": grant.name,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            let status = if e.is_unavailable() {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            json_error(status, &e.to_string())
         }
     }
 }

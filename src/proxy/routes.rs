@@ -43,6 +43,10 @@ pub struct RoutesFile {
     /// PEM of the fleet root CA, for routes with allowed callers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_ca: String,
+    /// The fleet's CRLs, which client certificates are checked against
+    /// (with `client_ca`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crls: Vec<crate::ca::crl::StoredCrl>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -162,7 +166,22 @@ impl RoutesFile {
         } else {
             String::new()
         };
-        Self { routes, client_ca }
+        Self {
+            routes,
+            client_ca,
+            crls: Vec::new(),
+        }
+    }
+
+    /// With the fleet's CRLs (CRL DER, issuer certificate DER), when
+    /// client certificates are verified at all.
+    pub fn with_crls(mut self, lists: &[(Vec<u8>, Vec<u8>)]) -> Self {
+        self.crls = if self.client_ca.is_empty() {
+            Vec::new()
+        } else {
+            crate::ca::crl::StoredCrl::from_lists(lists)
+        };
+        self
     }
 
     /// Write to `path` unless it already holds exactly these routes.
@@ -414,6 +433,7 @@ mod tests {
                 split,
             ],
             client_ca: String::new(),
+            crls: Vec::new(),
         }
         .write(&path)
         .await
@@ -505,6 +525,7 @@ mod tests {
         RoutesFile {
             routes: vec![route],
             client_ca: String::new(),
+            crls: Vec::new(),
         }
         .write(&path)
         .await
@@ -601,11 +622,12 @@ mod tests {
                 let mut pem = leaf;
                 pem.push(b'\n');
                 pem.extend_from_slice(&chain);
-                reqwest::Identity::from_pem(&pem).unwrap()
+                pem
             }
         };
-        let web = svid("web").await;
-        let api = svid("api").await;
+        let identity = |pem: &[u8]| reqwest::Identity::from_pem(pem).unwrap();
+        let web_pem = svid("web").await;
+        let (web, api) = (identity(&web_pem), identity(&svid("api").await));
 
         let open = Route {
             tls: Some(digest.clone()),
@@ -616,13 +638,12 @@ mod tests {
             allowed_callers: vec!["spiffe://fleet.test/service/web".into()],
             ..http_route("guarded", "secure.test", "/internal", vec![site])
         };
-        RoutesFile {
+        let routes = RoutesFile {
             routes: vec![open, guarded],
             client_ca: fleet_ca.root_certificate_pem().await.unwrap(),
-        }
-        .write(&path)
-        .await
-        .unwrap();
+            crls: Vec::new(),
+        };
+        routes.write(&path).await.unwrap();
 
         let tls = IngressTls::new(&tls_dir);
         let ingress = Ingress {
@@ -674,6 +695,45 @@ mod tests {
         assert_eq!(
             status(client(Some(web)), url("/internal")).await.unwrap(),
             200
+        );
+
+        // Once the fleet's CRLs revoke web's SVID, the handshake fails.
+        let web_leaf = crate::ca::pki::pem_certs(&mut web_pem.as_slice())
+            .next()
+            .unwrap()
+            .unwrap();
+        let crls = fleet_ca
+            .sign_crls(
+                &[crate::ca::crl::RevokedSerial {
+                    serial: crate::ca::crl::serial_hex(&web_leaf).unwrap(),
+                    revoked_at: 1,
+                }],
+                crate::ca::crl::CRL_VALIDITY,
+            )
+            .await
+            .unwrap();
+        let lists: Vec<_> = crls
+            .into_iter()
+            .map(|c| (c.crl_der, c.issuer_cert_der))
+            .collect();
+        routes.clone().with_crls(&lists).write(&path).await.unwrap();
+        eventually(|| async {
+            status(client(Some(identity(&web_pem))), url("/internal"))
+                .await
+                .is_err()
+        })
+        .await;
+        // Anonymous callers still reach the open route.
+        assert_eq!(status(anonymous.clone(), url("/")).await.unwrap(), 200);
+        // Without a client CA no CRLs are written.
+        assert!(
+            RoutesFile {
+                client_ca: String::new(),
+                ..routes
+            }
+            .with_crls(&lists)
+            .crls
+            .is_empty()
         );
 
         // Plain HTTP is redirected to HTTPS.

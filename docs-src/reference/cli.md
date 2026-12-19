@@ -83,6 +83,13 @@ ekafleet server [OPTIONS]
 | `--token-file` | | File holding the admin token (`EKAFLEET_TOKEN_FILE`); one of `--token`/`--token-file` is required |
 | `--domain` | `fleet.internal` | SPIFFE trust domain for fleet identities |
 | `--ca-socket` | | Path to CA signer Unix socket (uses external ca-signer daemon) |
+| `--oidc-issuer` | | OpenID Connect issuer URL (`https://`), exactly as its ID tokens name it (`EKAFLEET_OIDC_ISSUER`). Enables [single sign-on](#single-sign-on-oidc); needs `--oidc-client-id` and a role mapping |
+| `--oidc-client-id` | | Public OAuth client `ekafleet login` signs in as (`EKAFLEET_OIDC_CLIENT_ID`) |
+| `--oidc-audience` | the client ID | An audience ID tokens may be for; repeatable (`EKAFLEET_OIDC_AUDIENCES`, comma-separated) |
+| `--oidc-scope` | `openid profile email` | A scope `ekafleet login` asks for; repeatable, `openid` is always added (`EKAFLEET_OIDC_SCOPES`, comma-separated) |
+| `--oidc-token-ttl` | `8h` | Lifetime of the ACL token a login mints, 1m to 7d (`EKAFLEET_OIDC_TOKEN_TTL`) |
+| `--oidc-role-mapping` | | `CLAIM=VALUE:ROLE[@NAMESPACE]`; repeatable, the first that matches decides (`EKAFLEET_OIDC_ROLE_MAPPINGS`, `;`-separated) |
+| `--oidc-ca-cert` | | Extra CA certificates (PEM) to trust for the identity provider (`EKAFLEET_OIDC_CA_CERT`) |
 
 ### `ekafleet agent`
 
@@ -402,6 +409,7 @@ Node management subcommands.
 | `node status <NODE>` | Detailed node info (resources, services, heartbeat) |
 | `node cordon <NODE>` | Mark node as unschedulable |
 | `node uncordon <NODE>` | Mark node as schedulable |
+| `node revoke <NODE> [--reason X]` | Revoke every SVID of a node and refuse it new ones until it re-joins with a new join token (admin). See [Revoking a Node](../operations/spiffe.md#revoking-a-node) |
 
 ### `ekafleet top`
 
@@ -431,7 +439,13 @@ ACL token management.
 |------------|-------------|
 | `acl token create --role <ROLE>` | Create a token (admin, operator, viewer) |
 | `acl token revoke <TOKEN>` | Revoke a token |
-| `acl token list` | List registered tokens |
+| `acl token revoke --id <ID>` | Revoke a token by its ID, as `acl token list` shows it (e.g. a token a login minted) |
+| `acl token list` | List the tokens that have not expired: ID, role, namespace (`*` for fleet-wide), expiry and description, plus the OIDC subject of tokens minted by `ekafleet login` |
+
+A token's ID is `token:` and the first 12 hex digits of its SHA-256, the
+same ID the audit log names it by. If two tokens share an ID, `--id`
+revokes neither; revoke by the token itself. The leader drops expired
+tokens every ten minutes.
 
 ### `ekafleet secret`
 
@@ -555,6 +569,81 @@ ekafleet token create [OPTIONS]
 Join tokens need the `admin` role, can be used once, and only by an agent
 joining under the bound name. The server stores only their SHA-256 hashes.
 
+### Single sign-on (OIDC)
+
+With `--oidc-issuer`, `--oidc-client-id` and at least one
+`--oidc-role-mapping`, people sign in at the fleet's OpenID Connect
+identity provider instead of sharing tokens.
+`ekafleet login` gets an ID token from the provider and trades it with the
+leader for a short-lived ACL token.
+
+The server verifies the ID token against the provider's published keys,
+fetched over HTTPS and refetched when the provider rotates them. It checks
+the issuer and audience, the expiry with a minute of clock skew, and the
+signature algorithm (RSA, RSA-PSS, ECDSA or EdDSA; never `none` or HMAC).
+Each ID token works once. The role mappings, tried in order, then pick
+the role and namespace; a login none matches is refused. Every login and
+refusal is audited (`oidc_login`), and the minted token records the
+provider's issuer and subject, which `acl token list` shows.
+
+```bash
+ekafleet server ... \
+  --oidc-issuer https://idp.example.org/realms/fleet \
+  --oidc-client-id ekafleet \
+  --oidc-role-mapping 'groups=fleet-admins:admin' \
+  --oidc-role-mapping 'groups=team-a:operator@team-a' \
+  --oidc-role-mapping 'email=auditor@example.org:viewer'
+```
+
+A mapping `CLAIM=VALUE:ROLE[@NAMESPACE]` matches an ID token whose claim
+is `VALUE`, or a list holding it. The claim is looked up by name, then as
+a dotted path (`realm_access.roles`). `ROLE` is `admin`, `operator` or
+`viewer`; with `@NAMESPACE` the token is bound to that namespace. An
+`email` mapping never matches an address the provider marks unverified.
+
+Register `ekafleet` with the provider as a public client (no secret) that
+may use the device authorization grant, and, for `--browser`, the
+authorization code flow with PKCE and a `http://127.0.0.1` redirect
+(any port, path `/callback`). Ask for a `groups` scope or claim if your
+mappings use one.
+
+### `ekafleet login`
+
+Sign in and save the token to the client context.
+
+```
+ekafleet login [--browser [--no-open]] [--oidc-ca-cert FILE]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--browser` | Sign in in a browser (authorization code flow with PKCE, redirect to a loopback listener) rather than with a device code |
+| `--no-open` | With `--browser`, print the sign-in URL without starting a browser |
+| `--oidc-ca-cert` | Extra CA certificates (PEM) to trust for the identity provider (`EKAFLEET_OIDC_CA_CERT`) |
+
+By default it prints a URL and a code to enter there, from any device, and
+waits until the login is approved. Login needs TLS to the server
+(`--ca-cert` or the context's `caCert`): the ID token and the minted token
+are credentials. The token is saved, never printed, to the selected or
+current context (`default` if there is none), along with the server and CA
+if the context lacks them; a namespace-bound token also sets the context's
+namespace. A `--token` or `EKAFLEET_TOKEN` still takes precedence, and
+`login` warns when one is set.
+
+```bash
+ekafleet --server fleet.example.org:7400 --ca-cert ./fleet-ca.pem login
+# To sign in, visit:
+#   https://idp.example.org/device?user_code=WDJB-MJHT
+# ...
+# Logged in as alice@example.org (operator in namespace team-a) until ...
+ekafleet status
+```
+
+Revoke a minted token with `ekafleet acl token revoke --id <ID>`. The
+same exchange is served over REST (`POST /v1/auth/oidc` with
+`{"id_token": "..."}`), but a namespace-bound token cannot use the
+fleet-wide REST API or the dashboard.
+
 ### REST API Authentication
 
 All `/v1/` REST endpoints require a bearer token:
@@ -572,6 +661,8 @@ All endpoints are served on the HTTP listen address (default `0.0.0.0:7402`). Al
 | Endpoint | Description |
 |----------|-------------|
 | `GET /health` | Health check (no auth required) |
+| `GET /v1/auth/oidc/config` | The identity provider, client ID and scopes `ekafleet login` uses (no auth; `404` without single sign-on) |
+| `POST /v1/auth/oidc` | Trade an ID token (`{"id_token": "..."}`) for an ACL token (no auth: the ID token is the credential). `401` when refused, `503` when the provider cannot be reached |
 | `GET /v1/status` | Fleet status |
 | `GET /v1/services` | Service listing |
 | `GET /v1/capacity` | Resource utilization |

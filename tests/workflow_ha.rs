@@ -57,6 +57,7 @@ impl Server {
             node_eviction_timeout: ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT,
             http_tls: ekafleet::server::http_tls::HttpTls::Svid,
             flake_webhook_secret_file: None,
+            oidc: None,
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -176,6 +177,7 @@ async fn join(server: &Server, node: &str, token: &str) -> anyhow::Result<()> {
     ekafleet::agent::bootstrap::join(
         &server.grpc.to_string(),
         &server.ca_pem(),
+        &ekafleet::ca::crl::CrlSet::new(),
         node,
         token,
         None,

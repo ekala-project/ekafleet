@@ -295,7 +295,7 @@ impl FleetControlService {
     }
 
     /// The principal that issued `request`, as recorded in the audit log.
-    fn actor<T>(request: &Request<T>) -> String {
+    pub(super) fn actor<T>(request: &Request<T>) -> String {
         request
             .extensions()
             .get::<super::rbac::TokenIdentity>()
@@ -522,6 +522,15 @@ impl FleetControl for FleetControlService {
             );
             let _ = self.state.send_to_agent(&node_id, bundle_msg).await;
         }
+
+        // The fleet's CRLs, which the agent's verifiers enforce.
+        let _ = self
+            .state
+            .send_to_agent(
+                &node_id,
+                super::revocation::crl_update(&self.raft_state.revocations(), false),
+            )
+            .await;
 
         // Push per-agent derived encryption key (for secret decryption).
         // The fleet master key stays on the server; each agent receives a unique
@@ -2076,18 +2085,43 @@ impl FleetControl for FleetControlService {
         request: Request<RevokeAclTokenRequest>,
     ) -> Result<Response<RevokeAclTokenResponse>, Status> {
         require_fleet_permission(&request, Permission::ManageTokens)?;
-        let token = request.get_ref().token.clone();
-        tracing::info!(token_prefix = %&token[..8.min(token.len())], "ACL token revoke requested");
-
-        let revoked = self
-            .token_store
-            .revoke(&token)
-            .await
-            .map_err(super::membership::write_failed)?;
+        let req = request.get_ref();
+        let (id, revoked) = match (req.token.is_empty(), req.id.is_empty()) {
+            (false, true) => {
+                let id = super::rbac::token_id(&req.token);
+                tracing::info!(token_id = %id, "ACL token revoke requested");
+                let revoked = self
+                    .token_store
+                    .revoke(&req.token)
+                    .await
+                    .map_err(super::membership::write_failed)?;
+                (id, revoked)
+            }
+            (true, false) => {
+                let id = req.id.clone();
+                tracing::info!(token_id = %id, "ACL token revoke by ID requested");
+                let outcome = self
+                    .token_store
+                    .revoke_id(&id)
+                    .await
+                    .map_err(super::membership::write_failed)?;
+                if outcome == super::rbac::RevokeById::Ambiguous {
+                    return Err(Status::failed_precondition(format!(
+                        "more than one token has ID {id}; revoke it by the token itself"
+                    )));
+                }
+                (id, outcome == super::rbac::RevokeById::Revoked)
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "give either the token or its ID, not both",
+                ));
+            }
+        };
         self.audit(
             &request,
             super::audit::AuditAction::TokenRevoke,
-            &super::rbac::token_id(&token),
+            &id,
             "revoke ACL token",
             if revoked {
                 super::audit::AuditOutcome::Success
@@ -2107,13 +2141,20 @@ impl FleetControl for FleetControlService {
         let tokens = self.token_store.list().await;
         let infos = tokens
             .into_iter()
-            .map(
-                |(description, role, namespace)| crate::proto::AclTokenInfo {
-                    description,
-                    role: format!("{role:?}").to_lowercase(),
-                    namespace: namespace.unwrap_or_default(),
-                },
-            )
+            .map(|t| {
+                let (oidc_issuer, oidc_subject) =
+                    t.oidc.map(|o| (o.issuer, o.subject)).unwrap_or_default();
+                crate::proto::AclTokenInfo {
+                    description: t.description,
+                    role: t.role.name(),
+                    namespace: t.namespace.unwrap_or_default(),
+                    id: t.id,
+                    created_at: t.created_at,
+                    expires_at: t.expires_at.unwrap_or(0),
+                    oidc_issuer,
+                    oidc_subject,
+                }
+            })
             .collect();
         Ok(Response::new(ListAclTokensResponse { tokens: infos }))
     }
@@ -2298,6 +2339,13 @@ impl FleetControl for FleetControlService {
             .map(Response::new)
     }
 
+    async fn revoke_node(
+        &self,
+        request: Request<crate::proto::RevokeNodeRequest>,
+    ) -> Result<Response<crate::proto::RevokeNodeResponse>, Status> {
+        self.handle_revoke_node(request).await.map(Response::new)
+    }
+
     async fn delete_transit_key(
         &self,
         request: Request<crate::proto::DeleteTransitKeyRequest>,
@@ -2419,12 +2467,16 @@ pub struct TlsConfig {
     pub identity: super::identity::ServerIdentity,
     /// CA certificate PEM (for client verification in mTLS)
     pub ca_cert_pem: String,
+    /// CRLs client certificates are checked against, kept current from
+    /// the replicated state.
+    pub crls: crate::ca::crl::CrlSet,
 }
 
 /// rustls configuration of the gRPC listener: the server SVID is resolved
 /// on every handshake (so renewals apply to new connections), and client
-/// certificates are optional but must chain to the fleet CA when presented.
-pub(super) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
+/// certificates are optional but must chain to the fleet CA, and not be
+/// revoked by its CRLs, when presented.
+pub(crate) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerConfig> {
     let provider = crate::tls::provider();
     let mut roots = rustls::RootCertStore::empty();
     for cert in crate::ca::pki::pem_certs(&mut tls.ca_cert_pem.as_bytes()) {
@@ -2433,12 +2485,8 @@ pub(super) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerC
     if roots.is_empty() {
         anyhow::bail!("the fleet CA PEM holds no certificate");
     }
-    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
-        Arc::new(roots),
-        provider.clone(),
-    )
-    .allow_unauthenticated()
-    .build()?;
+    let verifier =
+        crate::ca::crl::CrlClientVerifier::new(Arc::new(roots), tls.crls.clone(), false)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_client_cert_verifier(verifier)
@@ -2450,11 +2498,15 @@ pub(super) fn grpc_tls_config(tls: &TlsConfig) -> anyhow::Result<rustls::ServerC
 /// Longest a client may take to complete the TLS handshake.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Set on the refusal of a request authenticated with a revoked
+/// certificate, so an agent can tell revocation from other refusals.
+pub const REVOKED_METADATA: &str = "x-ekafleet-revoked";
+
 type GrpcTlsStream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
 
 /// Accept connections on `listener` and complete their TLS handshakes
 /// concurrently, yielding established streams until `shutdown`.
-pub(super) fn grpc_incoming(
+pub(crate) fn grpc_incoming(
     listener: tokio::net::TcpListener,
     config: rustls::ServerConfig,
     shutdown: tokio_util::sync::CancellationToken,
@@ -2524,6 +2576,10 @@ pub struct GrpcServerConfig {
     pub leader_tasks: Box<dyn Fn(tokio_util::sync::CancellationToken) + Send>,
     /// Watches the applied flake while this server leads.
     pub flake_watcher: super::flake_watch::FlakeWatcher,
+    /// Records this server's CRLs (and its own agent's SVID) through Raft.
+    pub revocation_writer: super::revocation::RevocationWriter,
+    /// Single sign-on through an identity provider, when configured.
+    pub oidc: Option<Arc<super::oidc::OidcAuthenticator>>,
 }
 
 /// Start the gRPC server with TLS and RBAC-based authentication.
@@ -2556,6 +2612,8 @@ pub async fn serve_grpc(
         leadership,
         leader_tasks,
         flake_watcher,
+        revocation_writer,
+        oidc,
     } = config;
 
     tracing::info!(%addr, domain = %domain, "gRPC server listening (TLS + RBAC + SPIFFE)");
@@ -2563,6 +2621,7 @@ pub async fn serve_grpc(
     let service_token_store = token_store.clone();
     let service_token_store_for_audit = token_store.clone();
     let interceptor_domain = domain.clone();
+    let interceptor_revocations = raft_state.clone();
     #[allow(clippy::result_large_err)]
     let interceptor = move |mut req: Request<()>| -> Result<Request<()>, Status> {
         // Strip any client-supplied authentication markers. These are internal
@@ -2606,6 +2665,26 @@ pub async fn serve_grpc(
                         "SPIFFE ID {spiffe_id} is not authorized for the control plane"
                     ))
                 })?;
+            // The replicated revocation records take effect before every
+            // server has re-signed its CRL, and also cover SVIDs issued
+            // before serials were recorded (refused by node name).
+            let revocations = interceptor_revocations.revocations();
+            if revocations.revokes_cert(leaf)
+                || peer
+                    .agent_name(&interceptor_domain)
+                    .is_some_and(|node| revocations.node_revoked(node))
+            {
+                let mut metadata = tonic::metadata::MetadataMap::new();
+                metadata.insert(
+                    REVOKED_METADATA,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+                return Err(Status::with_metadata(
+                    tonic::Code::PermissionDenied,
+                    format!("the certificate of {spiffe_id} is revoked"),
+                    metadata,
+                ));
+            }
             let role = peer.role;
             req.extensions_mut().insert(role);
             req.extensions_mut().insert(peer);
@@ -2641,6 +2720,17 @@ pub async fn serve_grpc(
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
     let addr_str = addr.to_string();
+    // Every SVID the server issues is recorded (and refused for revoked
+    // nodes) before it is handed out.
+    let ledger: Arc<dyn crate::ca::issuer::SvidLedger> = Arc::new(raft_state.clone());
+    let cert_issuer = cert_issuer.with_ledger(ledger.clone());
+    let fleet_roots = super::revocation::root_ders(&trust_bundle_pem);
+    super::revocation::CrlPublisher {
+        ca: ca.clone(),
+        raft_state: raft_state.clone(),
+        writer: revocation_writer,
+    }
+    .spawn(shutdown.clone());
     let service = FleetControlService::new(
         state,
         &domain,
@@ -2664,6 +2754,7 @@ pub async fn serve_grpc(
         tls.identity.clone(),
         &tls.ca_cert_pem,
         &domain,
+        tls.crls.clone(),
     )?);
     let service = match binary_cache {
         Some(cache) => service.with_binary_cache(cache),
@@ -2686,6 +2777,7 @@ pub async fn serve_grpc(
     let identity = tls.identity.clone();
     let stop_state = service.state.clone();
     let term_pipeline = service.apply_pipeline();
+    let term_tokens = service.token_store.clone();
     let term_gcroots = service
         .binary_cache
         .is_some()
@@ -2715,6 +2807,8 @@ pub async fn serve_grpc(
                     }
                 });
             }
+            // Logins mint a token each; drop them once they expire.
+            term_tokens.spawn_pruning(term.clone());
             term_pipeline
                 .flake_watcher
                 .spawn(term_pipeline.clone(), term.clone());
@@ -2788,6 +2882,12 @@ pub async fn serve_grpc(
                     }
                 });
             }
+            super::revocation::RevocationEnforcer {
+                raft_state: raft_state.clone(),
+                state: state.clone(),
+                mesh: mesh.clone(),
+            }
+            .spawn(term.clone());
             leader_tasks(term);
         },
         move || {
@@ -2805,10 +2905,13 @@ pub async fn serve_grpc(
         &domain,
         trust_bundle_pem,
         service.audit_log.clone(),
-    );
+    )
+    .with_ledger(ledger)
+    .with_oidc(oidc);
 
     let raft_service = super::raft_rpc::RaftService::new(service.raft_state.clone(), &domain)
-        .with_fleet_key(service.fleet_key.clone(), &service.data_dir);
+        .with_fleet_key(service.fleet_key.clone(), &service.data_dir)
+        .with_roots(fleet_roots);
     super::fleetkey::FleetKeySync {
         raft_state: service.raft_state.clone(),
         fleet_key: service.fleet_key.clone(),
