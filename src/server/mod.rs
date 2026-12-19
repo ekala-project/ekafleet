@@ -13,6 +13,7 @@ pub mod cache;
 pub mod cloud;
 pub mod controller;
 pub mod deployer;
+pub mod devices;
 pub mod dns;
 pub mod dynamic;
 pub mod events;

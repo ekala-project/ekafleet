@@ -259,6 +259,7 @@ impl ImageManager {
             format!("unix://{}", crate::spiffe::socket::DEFAULT_SOCKET_PATH),
         ));
         env.push(("EKAFLEET_SERVICE".into(), spec.name.clone()));
+        env.extend(super::supervisor::device_env(spec));
         let overrides = ProcessOverrides {
             entrypoint: options.entrypoint.map(|l| l.items),
             args: options.args.map(|l| l.items),
@@ -396,6 +397,11 @@ mod tests {
 
         let mut spec = container("web", &format!("registry.invalid/web:v1@sha256:{hex}"));
         spec.environment.insert("MODE".into(), "prod".into());
+        spec.devices = vec![crate::proto::DeviceAssignment {
+            resource: "gpu".into(),
+            instances: vec!["/dev/nvidia1".into()],
+            shared: vec!["/dev/nvidiactl".into()],
+        }];
         spec.container = Some(crate::proto::ContainerOptions {
             args: Some(crate::proto::StringList {
                 items: vec!["--serve".into()],
@@ -421,6 +427,7 @@ mod tests {
             .collect();
         assert!(env.contains(&"MODE=prod") && !env.contains(&"MODE=dev"));
         assert!(env.contains(&"EKAFLEET_SERVICE=web"));
+        assert!(env.contains(&"EKAFLEET_DEVICES_GPU=/dev/nvidia1"));
         // The image sets no PATH: the conventional one is used.
         assert!(env.contains(&format!("PATH={}", bundle::DEFAULT_PATH).as_str()));
     }

@@ -1,4 +1,6 @@
-//! Per-service resource use, read from each service unit's cgroup.
+//! Per-service resource use, read from each service's cgroup: its unit's,
+//! or the slice it shares with its sidecars (see
+//! [`crate::agent::supervisor::service_cgroup_path`]).
 //!
 //! `service_cpu_millicores` is the CPU the unit used since the previous
 //! sample (so it appears from the second sample on), and
@@ -10,10 +12,6 @@ use std::time::Instant;
 
 pub const CPU_METRIC: &str = "service_cpu_millicores";
 pub const MEMORY_METRIC: &str = "service_memory_bytes";
-
-/// Where a unit's cgroup may be: units with cgroup controls run in
-/// `system-ekafleet.slice`, others directly in `system.slice`.
-const SLICES: [&str; 2] = ["system.slice", "system.slice/system-ekafleet.slice"];
 
 pub struct CgroupSampler {
     root: PathBuf,
@@ -35,15 +33,10 @@ impl CgroupSampler {
         }
     }
 
+    /// The cgroup of every process of `service`, sidecars included.
     fn unit_dir(&self, service: &str) -> Option<PathBuf> {
-        SLICES
-            .iter()
-            .map(|slice| {
-                self.root
-                    .join(slice)
-                    .join(format!("ekafleet-{service}.service"))
-            })
-            .find(|dir| dir.is_dir())
+        crate::agent::supervisor::service_cgroup_path(&self.root, service)
+            .map(|path| self.root.join(path))
     }
 
     /// `(service, metric, value)` for each running service.
@@ -131,6 +124,24 @@ mod tests {
                 .sample(&services)
                 .iter()
                 .all(|(_, m, _)| *m != CPU_METRIC)
+        );
+    }
+
+    #[test]
+    fn services_with_sidecars_are_sampled_from_their_slice() {
+        let root = tempfile::tempdir().unwrap();
+        let slice = root
+            .path()
+            .join("system.slice/system-ekafleet.slice/system-ekafleet-web.slice");
+        std::fs::create_dir_all(slice.join("ekafleet-web.service")).unwrap();
+        std::fs::create_dir_all(slice.join("ekafleet-web@proxy.service")).unwrap();
+        // The slice counts the main unit and its sidecars together.
+        std::fs::write(slice.join("memory.current"), "3000\n").unwrap();
+        std::fs::write(slice.join("ekafleet-web.service/memory.current"), "1000\n").unwrap();
+        let mut sampler = CgroupSampler::new(root.path().to_path_buf());
+        assert_eq!(
+            sampler.sample(&["web".to_string()]),
+            vec![("web".to_string(), MEMORY_METRIC, 3000.0)]
         );
     }
 }

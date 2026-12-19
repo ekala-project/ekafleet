@@ -20,6 +20,7 @@
 
 - [Deployments](./operations/deployments.md)
 - [OCI Containers](./operations/oci-containers.md)
+- [Sidecars & Devices](./operations/sidecars-and-devices.md)
 - [System Activation](./operations/system-activation.md)
 - [Scheduling](./operations/scheduling.md)
 - [Scaling](./operations/scaling.md)

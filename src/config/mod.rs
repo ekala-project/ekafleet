@@ -1217,6 +1217,46 @@ pub struct MachineConfig {
     /// Extended/device resources available on this machine (e.g., `{"gpu": 4, "fpga": 2}`).
     #[serde(default)]
     pub extended_resources: HashMap<String, u64>,
+    /// Device instances per extended resource (e.g. `gpu`). Each replica
+    /// that requests `resources.extended.<name> = N` is given N of these
+    /// instances for itself; the count is the resource's capacity.
+    #[serde(default)]
+    pub devices: HashMap<String, DeviceConfig>,
+}
+
+impl MachineConfig {
+    /// Extended resource capacity: `extendedResources`, with every declared
+    /// device class counted as its number of instances.
+    pub fn extended_capacity(&self) -> HashMap<String, u64> {
+        let mut capacity = self.extended_resources.clone();
+        for (name, device) in &self.devices {
+            capacity.insert(name.clone(), device.instances.len() as u64);
+        }
+        capacity
+    }
+}
+
+/// The device nodes behind one extended resource on a machine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct DeviceConfig {
+    /// One device node per instance, e.g. `/dev/nvidia0`. An instance is
+    /// given to at most one service on the machine at a time.
+    pub instances: Vec<String>,
+    /// Device nodes every holder of an instance also needs, e.g.
+    /// `/dev/nvidiactl`. Services without an instance never get them.
+    #[serde(default)]
+    pub shared: Vec<String>,
+}
+
+/// The environment variable that lists a service's instances of device
+/// class `resource`: `EKAFLEET_DEVICES_<RESOURCE>`, upper-cased with '-'
+/// as '_'.
+pub fn device_env_var(resource: &str) -> String {
+    format!(
+        "EKAFLEET_DEVICES_{}",
+        resource.to_ascii_uppercase().replace('-', "_")
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1452,12 +1492,14 @@ fn default_grace_period() -> u64 {
     30
 }
 
-/// A sidecar process that runs alongside the main service.
-/// Sidecars share the same lifecycle and are started after the main process.
+/// A sidecar process that runs alongside the main service, as its own
+/// systemd unit bound to the main one: started after it, restarted and
+/// stopped with it, in the same network namespace, resource slice and
+/// identity, with the same secrets, templates, volumes and devices.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SidecarConfig {
-    /// Sidecar name (unique within the service).
+    /// Sidecar name: a DNS label, unique within the service.
     pub name: String,
     /// Command to execute for this sidecar.
     pub command: String,
@@ -1958,6 +2000,131 @@ pub fn is_dns_label(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Whether `path` names a device node the agent may grant: a plain path
+/// under `/dev/`.
+pub fn is_device_path(path: &str) -> bool {
+    path.strip_prefix("/dev/")
+        .is_some_and(|rest| !rest.is_empty() && rest.split('/').all(|c| !c.is_empty() && c != "."))
+        && is_plain_bind_path(path)
+}
+
+/// Device classes: names, paths, exclusivity of instances, agreement with
+/// `extendedResources`, and requests no machine can satisfy.
+fn validate_devices(config: &FleetConfig, errors: &mut Vec<String>) {
+    let mut largest: HashMap<&str, usize> = HashMap::new();
+    let mut machines: Vec<_> = config.machines.iter().collect();
+    machines.sort_by_key(|(name, _)| name.as_str());
+    for (machine, cfg) in machines {
+        let mut classes: Vec<_> = cfg.devices.iter().collect();
+        classes.sort_by_key(|(name, _)| name.as_str());
+        let mut instances: HashMap<&str, &str> = HashMap::new();
+        for (class, device) in &classes {
+            let at = format!("machine '{machine}' devices.{class}");
+            if !is_dns_label(class) {
+                errors.push(format!("{at}: device class names must be DNS labels"));
+            }
+            if device.instances.is_empty() {
+                errors.push(format!("{at}: instances must not be empty"));
+            }
+            if let Some(count) = cfg.extended_resources.get(class.as_str())
+                && *count != device.instances.len() as u64
+            {
+                errors.push(format!(
+                    "{at}: extendedResources.{class} is {count}, but {} instances are declared",
+                    device.instances.len()
+                ));
+            }
+            for path in device.instances.iter().chain(&device.shared) {
+                if !is_device_path(path) {
+                    errors.push(format!("{at}: '{path}' is not a plain path under /dev/"));
+                }
+            }
+            for path in &device.instances {
+                if let Some(other) = instances.insert(path, class) {
+                    errors.push(format!(
+                        "{at}: instance '{path}' is already an instance of devices.{other}"
+                    ));
+                }
+            }
+            let entry = largest.entry(class.as_str()).or_default();
+            *entry = (*entry).max(device.instances.len());
+        }
+        for (class, device) in &classes {
+            for path in &device.shared {
+                if let Some(owner) = instances.get(path.as_str()) {
+                    errors.push(format!(
+                        "machine '{machine}' devices.{class}: shared '{path}' is an instance of devices.{owner}"
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut services: Vec<_> = config.services.iter().collect();
+    services.sort_by_key(|(name, _)| name.as_str());
+    for (name, service) in services {
+        let mut requests: Vec<_> = service.resources.extended.iter().collect();
+        requests.sort();
+        for (class, count) in requests {
+            if let Some(most) = largest.get(class.as_str())
+                && *count > *most as u64
+            {
+                errors.push(format!(
+                    "service '{name}' requests {count} '{class}' devices, but no machine declares more than {most}"
+                ));
+            }
+        }
+    }
+}
+
+/// Sidecars run as `ekafleet-<service>@<sidecar>.service` units sharing
+/// the service's slice, network and mounts.
+fn validate_sidecars(name: &str, service: &ServiceConfig, errors: &mut Vec<String>) {
+    if service.sidecars.is_empty() {
+        return;
+    }
+    if service.container.is_some() {
+        errors.push(format!(
+            "service '{name}': sidecars need a 'command' service; a container runs its own processes"
+        ));
+    }
+    let mut names = std::collections::HashSet::new();
+    for sidecar in &service.sidecars {
+        let at = format!("service '{name}' sidecar '{}'", sidecar.name);
+        if !is_dns_label(&sidecar.name) {
+            errors.push(format!("{at}: names must be DNS labels"));
+        }
+        if !names.insert(sidecar.name.as_str()) {
+            errors.push(format!("{at}: declared twice"));
+        }
+        if sidecar.command.trim().is_empty() {
+            errors.push(format!("{at}: command must not be empty"));
+        }
+        if sidecar.command.chars().any(char::is_control) {
+            errors.push(format!("{at}: command must be a single line"));
+        }
+        let mut env: Vec<_> = sidecar.environment.iter().collect();
+        env.sort();
+        for (key, value) in env {
+            if !is_env_name(key) {
+                errors.push(format!("{at}: '{key}' is not an environment variable name"));
+            }
+            if value.chars().any(|c| c.is_control() && c != '\t') {
+                errors.push(format!("{at}: environment '{key}' must be a single line"));
+            }
+        }
+    }
+}
+
+/// Whether `name` is a portable environment variable name.
+fn is_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     validate_secret_engines(config, &mut errors);
@@ -1967,6 +2134,7 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
 
     validate_alerts(config, &mut errors);
     validate_namespaces_and_admission(config, &mut errors);
+    validate_devices(config, &mut errors);
 
     if let Some(policy) = &config.signature_policy
         && let Err(e) = policy.to_runtime_policy()
@@ -1996,6 +2164,12 @@ pub fn validate(config: &FleetConfig) -> Result<(), Vec<String>> {
     }
 
     for (name, service) in &config.services {
+        // '@' separates a service from its sidecars in unit names, which
+        // the workload attestor maps back to the service.
+        if name.contains('@') {
+            errors.push(format!("service '{name}': names must not contain '@'"));
+        }
+        validate_sidecars(name, service, &mut errors);
         // Green starts on other nodes and blue is retired: there is no
         // place for volumes or a replica per node to carry over.
         if service.scheduling.update.strategy == scheduling::UpdateStrategy::BlueGreen {
@@ -2284,7 +2458,8 @@ mod nix_module_tests {
                     "pool": "default",
                     "reserved": {"cpu": 500, "memory": 512, "disk": 0},
                     "taints": [],
-                    "extendedResources": {}
+                    "extendedResources": {"gpu": 1},
+                    "devices": {"gpu": {"instances": ["/dev/nvidia0"], "shared": ["/dev/nvidiactl"]}}
                 }
             },
             "services": {
@@ -2349,7 +2524,7 @@ mod nix_module_tests {
                         }
                     },
                     "secrets": {},
-                    "sidecars": [],
+                    "sidecars": [{"name": "log", "command": "ship", "environment": {}}],
                     "templates": {},
                     "volumes": []
                 }
@@ -2364,6 +2539,11 @@ mod nix_module_tests {
         assert_eq!(svc.scheduling.job_type, JobType::Service);
         assert_eq!(svc.scheduling.update.strategy, UpdateStrategy::Rolling);
         assert_eq!(svc.ports["http"].port, 8080);
+        assert_eq!(svc.sidecars[0].name, "log");
+        assert_eq!(
+            config.machines["node-1"].devices["gpu"].instances,
+            vec!["/dev/nvidia0".to_string()]
+        );
     }
 
     #[test]
@@ -2894,6 +3074,123 @@ mod nix_module_tests {
             cfg.to_runtime_policy().is_err(),
             "an empty Fulcio bundle must be rejected"
         );
+    }
+
+    fn devices_fleet(machines: serde_json::Value, services: serde_json::Value) -> FleetConfig {
+        serde_json::from_value(serde_json::json!({
+            "name": "t",
+            "domain": "fleet.test",
+            "machines": machines,
+            "services": services,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn device_classes_set_extended_capacity() {
+        let config = devices_fleet(
+            serde_json::json!({
+                "gpu-node": {
+                    "targetHost": "10.0.0.1",
+                    "extendedResources": {"fpga": 2},
+                    "devices": {"gpu": {
+                        "instances": ["/dev/nvidia0", "/dev/nvidia1"],
+                        "shared": ["/dev/nvidiactl"],
+                    }},
+                },
+            }),
+            serde_json::json!({
+                "train": {"command": "/bin/train", "resources": {"extended": {"gpu": 2}}},
+            }),
+        );
+        assert!(validate(&config).is_ok(), "{:?}", validate(&config));
+        let capacity = config.machines["gpu-node"].extended_capacity();
+        assert_eq!(capacity["gpu"], 2);
+        assert_eq!(capacity["fpga"], 2);
+        assert_eq!(device_env_var("gpu"), "EKAFLEET_DEVICES_GPU");
+        assert_eq!(device_env_var("tpu-v4"), "EKAFLEET_DEVICES_TPU_V4");
+    }
+
+    #[test]
+    fn invalid_device_classes_are_rejected() {
+        let config = devices_fleet(
+            serde_json::json!({
+                "a": {
+                    "targetHost": "10.0.0.1",
+                    "extendedResources": {"gpu": 4},
+                    "devices": {
+                        "gpu": {
+                            "instances": ["/dev/nvidia0", "/dev/nvidia1"],
+                            "shared": ["/dev/accel0"],
+                        },
+                        "Bad_Name": {"instances": ["/dev/x"]},
+                        "empty": {"instances": []},
+                        "accel": {"instances": ["/dev/accel0", "/dev/nvidia1", "/etc/shadow", "/dev/../etc", "/dev/a:b"]},
+                    },
+                },
+            }),
+            serde_json::json!({
+                "big": {"command": "/bin/big", "resources": {"extended": {"accel": 9}}},
+            }),
+        );
+        let errors = validate(&config).unwrap_err().join("\n");
+        for expected in [
+            "devices.Bad_Name: device class names must be DNS labels",
+            "devices.empty: instances must not be empty",
+            "extendedResources.gpu is 4, but 2 instances are declared",
+            "'/etc/shadow' is not a plain path under /dev/",
+            "'/dev/../etc' is not a plain path under /dev/",
+            "'/dev/a:b' is not a plain path under /dev/",
+            "instance '/dev/nvidia1' is already an instance of devices.",
+            "shared '/dev/accel0' is an instance of devices.accel",
+            "service 'big' requests 9 'accel' devices, but no machine declares more than 5",
+        ] {
+            assert!(errors.contains(expected), "{expected}: {errors}");
+        }
+    }
+
+    #[test]
+    fn sidecars_are_validated() {
+        let ok = devices_fleet(
+            serde_json::json!({}),
+            serde_json::json!({
+                "web": {"command": "/bin/web", "sidecars": [
+                    {"name": "log-shipper", "command": "/bin/ship --to x", "environment": {"TARGET": "a b"}},
+                ]},
+            }),
+        );
+        assert!(validate(&ok).is_ok(), "{:?}", validate(&ok));
+
+        let bad = devices_fleet(
+            serde_json::json!({}),
+            serde_json::json!({
+                "web": {"command": "/bin/web", "sidecars": [
+                    {"name": "Proxy", "command": "/bin/p"},
+                    {"name": "dup", "command": "/bin/d"},
+                    {"name": "dup", "command": "/bin/d"},
+                    {"name": "blank", "command": " "},
+                    {"name": "inject", "command": "/bin/x\nExecStartPre=/bin/evil"},
+                    {"name": "env", "command": "/bin/e", "environment": {"1BAD": "x", "OK": "a\nb"}},
+                ]},
+                "oci": {"container": {"image": "ghcr.io/org/oci:1"}, "sidecars": [
+                    {"name": "log", "command": "/bin/log"},
+                ]},
+                "a@b": {"command": "/bin/ab"},
+            }),
+        );
+        let errors = validate(&bad).unwrap_err().join("\n");
+        for expected in [
+            "sidecar 'Proxy': names must be DNS labels",
+            "sidecar 'dup': declared twice",
+            "sidecar 'blank': command must not be empty",
+            "sidecar 'inject': command must be a single line",
+            "sidecar 'env': '1BAD' is not an environment variable name",
+            "sidecar 'env': environment 'OK' must be a single line",
+            "service 'oci': sidecars need a 'command' service",
+            "service 'a@b': names must not contain '@'",
+        ] {
+            assert!(errors.contains(expected), "{expected}: {errors}");
+        }
     }
 }
 

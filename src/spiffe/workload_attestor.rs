@@ -30,6 +30,13 @@ pub async fn attest_pid(pid: u32) -> Option<String> {
 /// `0::/system.slice/ekafleet-web.service`. Matching on a path segment (rather
 /// than a loose substring) avoids being fooled by an unrelated path component
 /// that merely contains the text `ekafleet-`.
+///
+/// A sidecar runs as `ekafleet-<name>@<sidecar>.service` (in the service's
+/// slice) and attests as its service, `<name>`, never as anything else.
+/// Service names cannot contain '@', so no unit name of one service reads
+/// as another's. The first `ekafleet-*.service` segment decides: a malformed
+/// one attests as nothing rather than letting a deeper segment (a cgroup a
+/// workload made below its own) decide.
 fn attest_from_cgroup_content(content: &str) -> Option<String> {
     for line in content.lines() {
         // Cgroup v2: "0::/system.slice/ekafleet-myapp.service"
@@ -37,17 +44,29 @@ fn attest_from_cgroup_content(content: &str) -> Option<String> {
         // The path is the last ':'-separated field.
         let path = line.rsplit(':').next().unwrap_or(line);
         for segment in path.split('/') {
-            if let Some(name) = segment
+            if let Some(unit) = segment
                 .strip_prefix("ekafleet-")
                 .and_then(|s| s.strip_suffix(".service"))
-                && !name.is_empty()
+                && !unit.is_empty()
             {
-                return Some(name.to_string());
+                return service_of_unit(unit);
             }
         }
     }
 
     None
+}
+
+/// The service a unit name (between `ekafleet-` and `.service`) runs:
+/// the name itself, or for a sidecar `<service>@<sidecar>`, the service.
+fn service_of_unit(unit: &str) -> Option<String> {
+    match unit.split_once('@') {
+        None => Some(unit.to_string()),
+        Some((service, sidecar)) if !service.is_empty() && crate::config::is_dns_label(sidecar) => {
+            Some(service.to_string())
+        }
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +108,47 @@ mod tests {
         // impersonate a service.
         let content = "0::/system.slice/notekafleet-evil.service.d/foo";
         assert_eq!(attest_from_cgroup_content(content), None);
+    }
+
+    #[test]
+    fn sidecars_attest_as_their_service() {
+        let content = "0::/system.slice/system-ekafleet.slice/system-ekafleet-web.slice/ekafleet-web@log-shipper.service";
+        assert_eq!(attest_from_cgroup_content(content), Some("web".to_string()));
+        // The main unit in the same slice.
+        let content =
+            "0::/system.slice/system-ekafleet.slice/system-ekafleet-web.slice/ekafleet-web.service";
+        assert_eq!(attest_from_cgroup_content(content), Some("web".to_string()));
+        // Escaped slice names are not units.
+        let content = "0::/system.slice/system-ekafleet.slice/system-ekafleet-my\\x2dapi.slice/ekafleet-my-api@proxy.service";
+        assert_eq!(
+            attest_from_cgroup_content(content),
+            Some("my-api".to_string())
+        );
+    }
+
+    #[test]
+    fn malformed_sidecar_units_attest_as_nothing() {
+        for unit in [
+            "ekafleet-@proxy.service",
+            "ekafleet-web@.service",
+            "ekafleet-web@Proxy.service",
+            "ekafleet-web@a@b.service",
+            "ekafleet-web@x.y.service",
+        ] {
+            let content = format!("0::/system.slice/{unit}");
+            assert_eq!(attest_from_cgroup_content(&content), None, "{unit}");
+            // Not even with a well-formed unit below it.
+            let nested = format!("0::/system.slice/{unit}/ekafleet-db.service");
+            assert_eq!(attest_from_cgroup_content(&nested), None, "{unit}");
+        }
+    }
+
+    #[test]
+    fn a_cgroup_below_a_sidecar_keeps_its_service() {
+        // A workload that makes a cgroup named like another service's unit
+        // below its own still attests as its own service.
+        let content = "0::/system.slice/system-ekafleet.slice/system-ekafleet-web.slice/ekafleet-web@proxy.service/ekafleet-db.service";
+        assert_eq!(attest_from_cgroup_content(content), Some("web".to_string()));
     }
 
     #[tokio::test]

@@ -1257,7 +1257,7 @@ Summary of all features with implementation status and priority.
 | Memory request/limit | Implemented |
 | Disk scheduling | Implemented |
 | Memory oversubscription | Implemented (per-pool config) |
-| Extended resources (GPU) | Planned |
+| Extended resources (GPU) | Implemented (device instances per machine, exclusive per service) |
 
 ### Lifecycle
 

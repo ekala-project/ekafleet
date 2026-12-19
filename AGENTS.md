@@ -85,6 +85,7 @@ src/
 │   ├── state.rs         # FleetState: in-memory agent registry, heartbeats, mesh IPs, command relay
 │   ├── reconciler.rs    # Desired-vs-actual reconciliation, ServiceConfig→ServiceSpec, namespace topology
 │   ├── deployer.rs      # Rolling / canary / in-place first blue-green deployment orchestration
+│   ├── devices.rs       # Per-node device instance assignment (Raft-recorded, exclusive)
 │   ├── bluegreen.rs     # Blue-green cutovers: green on other nodes, health gate, traffic switch, warm blue
 │   ├── scheduler/       # Filter + score placement (constraints, affinity, spread, preemption)
 │   ├── scaling.rs       # Service + pool autoscaling logic
@@ -135,7 +136,7 @@ src/
 ├── agent/
 │   ├── mod.rs           # Agent main loop, gRPC client, bidirectional stream
 │   ├── handlers.rs      # Server message dispatch (DesiredState, Deploy, Secret, etc.)
-│   ├── supervisor.rs    # systemd unit management, cgroup enforcement, GC roots
+│   ├── supervisor.rs    # systemd units (+ sidecar units, service slices, device policy), cgroups, GC roots
 │   ├── health.rs        # Liveness/readiness/startup probes (HTTP, TCP, exec)
 │   ├── activation.rs    # NixOS system closure activation, generation pruning
 │   ├── types.rs         # Agent-side state types (LocalState, NodeIdentity)
@@ -284,7 +285,7 @@ tests/
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, sidecars-devices)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths

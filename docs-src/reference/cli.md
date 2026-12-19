@@ -198,7 +198,7 @@ To roll back a machine's operating system, use `ekafleet generation switch`.
 
 ### `ekafleet status`
 
-Fleet health overview. Displays all nodes with health status, pool membership, resources, node pool summaries, and all services with instance details.
+Fleet health overview. Displays all nodes with health status, pool membership, resources, node pool summaries, and all services with instance details, including the device instances each replica holds (`devices on gpu-1: gpu=/dev/nvidia1`).
 
 ```
 ekafleet status
@@ -222,7 +222,7 @@ ekafleet capacity
 
 ### `ekafleet services`
 
-Service placement listing. Shows every service instance with its state and health per node.
+Service placement listing. Shows every service instance with its state and health per node, and the device instances it holds (`devices: gpu=/dev/nvidia1`).
 
 ```
 ekafleet services
