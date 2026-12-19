@@ -624,18 +624,19 @@ let
   };
 
   periodic = strictSubmodule {
-    cron = mkOption { type = types.str; };
+    cron = mkOption {
+      type = types.str;
+      description = "Five-field cron expression (minute hour day-of-month month day-of-week).";
+    };
     timeZone = mkOption {
       type = types.str;
       default = "UTC";
+      description = "IANA time zone `cron` is evaluated in.";
     };
-    concurrencyPolicy = mkOption {
-      type = types.enum [
-        "allow"
-        "forbid"
-        "replace"
-      ];
-      default = "allow";
+    prohibitOverlap = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Skip a tick while a run of the job is still pending or running.";
     };
     successfulJobsHistoryLimit = mkOption {
       type = types.ints.unsigned;
@@ -767,6 +768,14 @@ let
     periodic = mkOption {
       type = types.nullOr periodic;
       default = null;
+    };
+    restartAttempts = mkOption {
+      type = types.ints.between 0 100;
+      default = 3;
+      description = ''
+        Batch and sysbatch only: how many times a failed run is restarted
+        before it is recorded as failed.
+      '';
     };
     serviceAffinity = mkOption {
       type = types.listOf serviceAffinity;

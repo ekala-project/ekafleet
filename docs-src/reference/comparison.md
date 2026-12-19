@@ -49,8 +49,8 @@ ekafleet is a single binary that consolidates capabilities from 10+ separate too
 | Run-on-all-nodes | **Yes** (system) | **Yes** (DaemonSet) | **Yes** (system) | |
 | Run-to-completion | **Yes** (batch) | **Yes** (Job) | **Yes** (batch) | |
 | System batch | **Yes** (sysbatch) | No | **Yes** (sysbatch) | Run once on every matching node |
-| Cron/periodic jobs | **Yes** | **Yes** (CronJob) | **Yes** (periodic) | Cron expression, concurrency policy (allow/forbid/replace) |
-| Parameterized/dispatch jobs | **Yes** | No | **Yes** | |
+| Cron/periodic jobs | **Yes** | **Yes** (CronJob) | **Yes** (periodic) | Five-field cron in an IANA time zone, evaluated on the leader; overlap prohibited by default |
+| Parameterized/dispatch jobs | **Yes** | No | **Yes** | Validated parameters as `DISPATCH_*` env vars, optional payload file, `job dispatch --follow` |
 
 ## Deployment Strategies
 

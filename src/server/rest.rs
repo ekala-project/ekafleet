@@ -244,6 +244,7 @@ pub async fn serve_http(
         .route("/metrics", get(metrics_handler))
         .route("/v1/status", get(rest_status))
         .route("/v1/services", get(rest_services))
+        .route("/v1/jobs", get(rest_jobs))
         .route("/v1/capacity", get(rest_capacity))
         .route("/v1/events", get(rest_events))
         .route("/v1/deployments", get(rest_deployments))
@@ -448,6 +449,42 @@ async fn rest_services(
                     "state": i.state,
                     "health": i.health,
                 })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    axum::Json(serde_json::json!(query.apply(data, MAX_PAGE)))
+}
+
+/// GET /v1/jobs — Job runs, newest first (filter with e.g.
+/// `?service=etl&state=failed`).
+async fn rest_jobs(
+    axum::extract::State(state): axum::extract::State<HttpApiState>,
+    query: ListQuery,
+) -> axum::Json<serde_json::Value> {
+    let runs = state.raft_state.job_runs().await;
+    let data: Vec<serde_json::Value> = super::jobs::list(&runs, "", None, usize::MAX)
+        .iter()
+        .map(|run| {
+            let run = super::jobs::to_proto(run);
+            serde_json::json!({
+                "id": run.id,
+                "service": run.service_name,
+                "namespace": run.namespace,
+                "trigger": run.trigger,
+                "dispatch_id": run.dispatch_id,
+                "dispatched_by": run.dispatched_by,
+                "tick": run.tick,
+                "node": run.node_id,
+                "state": run.state,
+                "created_at": run.created_at,
+                "started_at": run.started_at,
+                "finished_at": run.finished_at,
+                "exit_code": run.exit_code,
+                "attempts": run.attempts,
+                "message": run.message,
+                "revision": run.revision,
+                "version": run.version,
+                "params": run.params,
             })
         })
         .collect();

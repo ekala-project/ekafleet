@@ -2,6 +2,7 @@ pub mod activation;
 pub mod exec;
 pub mod health;
 pub mod images;
+pub mod jobs;
 pub mod logs;
 pub mod metrics;
 pub mod migrate;
@@ -498,9 +499,11 @@ impl Components {
                     _ = interval.tick() => {}
                 }
                 let state = status_state.read().await;
+                // Job runs report through `jobs::spawn_reporter`.
                 let service_list: Vec<(String, String)> = state
                     .desired_services
                     .iter()
+                    .filter(|(_, spec)| spec.job.is_none())
                     .map(|(name, spec)| (name.clone(), spec.store_path.clone()))
                     .collect();
                 drop(state);
@@ -596,6 +599,14 @@ impl Components {
             Arc::from(node_id.as_str()),
             config.data_dir.clone(),
             local_state.clone(),
+            tx.clone(),
+            shutdown.child_token(),
+        );
+
+        jobs::spawn_reporter(
+            Arc::from(node_id.as_str()),
+            local_state.clone(),
+            supervisor.clone(),
             tx.clone(),
             shutdown.child_token(),
         );

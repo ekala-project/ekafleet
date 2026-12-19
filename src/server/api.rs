@@ -577,6 +577,8 @@ impl FleetControl for FleetControlService {
         let issuer = self.cert_issuer.clone();
         let metrics = self.metrics.clone();
         let mesh = self.mesh.clone();
+        let raft = self.raft_state.clone();
+        let events = self.event_store.clone();
         tokio::spawn(async move {
             loop {
                 match inbound.message().await {
@@ -589,6 +591,7 @@ impl FleetControl for FleetControlService {
                             &metrics,
                             &mesh,
                             stream_cert.as_deref(),
+                            (&raft, &events),
                         )
                         .await;
                     }
@@ -722,11 +725,25 @@ impl FleetControl for FleetControlService {
             });
         }
 
+        let jobs = super::jobs::planned_runs(
+            &desired,
+            previous.as_ref(),
+            &self.raft_state.job_runs().await,
+        );
+        for (job, description) in &jobs {
+            operations.push(PlannedOperation {
+                operation_type: OperationType::Create as i32,
+                service_name: job.clone(),
+                target_node: "the nodes it is placed on when it runs".into(),
+                description: description.clone(),
+            });
+        }
+
         let mut warnings = admission.warnings;
         warnings.extend(super::secrets::missing_secret_warnings(&desired, &self.raft_state).await);
         Ok(Response::new(PlanResponse {
             operations,
-            has_changes: plan.has_changes,
+            has_changes: plan.has_changes || !jobs.is_empty(),
             warnings,
         }))
     }
@@ -1321,54 +1338,78 @@ impl FleetControl for FleetControlService {
         request: Request<crate::proto::DispatchRequest>,
     ) -> Result<Response<crate::proto::DispatchResponse>, Status> {
         require_permission(&request, Permission::Deploy)?;
-        self.require_service_access(&request, &request.get_ref().service_name)
-            .await?;
-        let req = request.into_inner();
-        tracing::info!(
-            service = %req.service_name,
-            params = ?req.params,
-            "Dispatch requested"
-        );
-
-        if req.service_name.is_empty() {
+        if request.get_ref().service_name.is_empty() {
             return Err(Status::invalid_argument("service_name is required"));
         }
-
-        // Verify the service is deployed (exists in Raft state)
-        if self
-            .raft_state
-            .get_deployment(&req.service_name)
-            .await
-            .is_none()
-        {
-            return Err(Status::not_found(format!(
-                "service '{}' is not deployed",
-                req.service_name
-            )));
-        }
-
-        let instance_id = format!("{}-{}", req.service_name, uuid::Uuid::new_v4());
-
-        // Build environment from dispatch parameters
-        let mut env: std::collections::HashMap<String, String> = req
+        self.require_service_access(&request, &request.get_ref().service_name)
+            .await?;
+        let actor = Self::actor(&request);
+        let service = request.get_ref().service_name.clone();
+        let mut keys: Vec<&str> = request
+            .get_ref()
             .params
-            .iter()
-            .map(|(k, v)| (format!("DISPATCH_{}", k.to_uppercase()), v.clone()))
+            .keys()
+            .map(String::as_str)
             .collect();
-        env.insert("DISPATCH_INSTANCE_ID".to_string(), instance_id.clone());
-        env.insert("DISPATCH_PARENT_JOB".to_string(), req.service_name.clone());
-
-        tracing::info!(
-            instance_id = %instance_id,
-            service = %req.service_name,
-            "Dispatch job created"
-        );
-
-        Ok(Response::new(crate::proto::DispatchResponse {
-            instance_id,
-            success: true,
-            message: String::new(),
-        }))
+        keys.sort_unstable();
+        // Parameter names only: values may be sensitive.
+        let detail = format!("params: {}", keys.join(","));
+        let req = request.get_ref().clone();
+        let result = super::jobs::dispatch(
+            &self.raft_state,
+            &self.state,
+            Some(&self.instance_tracker),
+            &self.event_store,
+            super::jobs::Dispatch {
+                service: req.service_name,
+                params: req.params.into_iter().collect(),
+                payload: req.payload,
+                by: actor,
+            },
+        )
+        .await;
+        match result {
+            Ok((instance_id, runs)) => {
+                self.audit(
+                    &request,
+                    super::audit::AuditAction::Dispatch,
+                    &service,
+                    &format!("{detail}; instance {instance_id}"),
+                    super::audit::AuditOutcome::Success,
+                )
+                .await;
+                tracing::info!(service = %service, instance_id = %instance_id, runs = runs.len(), "Job dispatched");
+                Ok(Response::new(crate::proto::DispatchResponse {
+                    instance_id,
+                    success: true,
+                    message: String::new(),
+                    runs: runs.iter().map(super::jobs::to_proto).collect(),
+                }))
+            }
+            Err(e) => {
+                self.audit(
+                    &request,
+                    super::audit::AuditAction::Dispatch,
+                    &service,
+                    &format!("{detail}; {e}"),
+                    super::audit::AuditOutcome::Failed,
+                )
+                .await;
+                use super::jobs::JobError;
+                Err(match e {
+                    JobError::NoConfig | JobError::UnknownService(_) => {
+                        Status::not_found(e.to_string())
+                    }
+                    JobError::NotParameterized(_) | JobError::InvalidDispatch(_) => {
+                        Status::invalid_argument(e.to_string())
+                    }
+                    JobError::Unplaceable(_) | JobError::TooManyActive(_) => {
+                        Status::resource_exhausted(e.to_string())
+                    }
+                    JobError::Config(_) | JobError::Raft(_) => Status::internal(e.to_string()),
+                })
+            }
+        }
     }
 
     async fn exec(&self, request: Request<ExecRequest>) -> Result<Response<ExecResponse>, Status> {
@@ -1614,6 +1655,7 @@ impl FleetControl for FleetControlService {
                 "secret_rotation" => Some(EventCategory::SecretRotation),
                 "attestation" => Some(EventCategory::Attestation),
                 "configuration" => Some(EventCategory::Configuration),
+                "job" => Some(EventCategory::Job),
                 _ => None,
             }
         };
@@ -2372,6 +2414,47 @@ impl FleetControl for FleetControlService {
         .await
         .map(Response::new)
     }
+
+    async fn list_job_runs(
+        &self,
+        request: Request<crate::proto::ListJobRunsRequest>,
+    ) -> Result<Response<crate::proto::ListJobRunsResponse>, Status> {
+        require_permission(&request, Permission::Read)?;
+        let scope = super::rbac::namespace_scope(&request).map(str::to_string);
+        let req = request.into_inner();
+        let limit = match req.limit {
+            0 => 100,
+            n => n as usize,
+        };
+        let runs = self.raft_state.job_runs().await;
+        let runs = super::jobs::list(&runs, &req.service_name, scope.as_deref(), limit);
+        Ok(Response::new(crate::proto::ListJobRunsResponse {
+            runs: runs.iter().map(super::jobs::to_proto).collect(),
+        }))
+    }
+
+    async fn get_job_runs(
+        &self,
+        request: Request<crate::proto::GetJobRunsRequest>,
+    ) -> Result<Response<crate::proto::ListJobRunsResponse>, Status> {
+        require_permission(&request, Permission::Read)?;
+        let scope = super::rbac::namespace_scope(&request).map(str::to_string);
+        let id = request.into_inner().id;
+        let runs: Vec<_> = super::jobs::find(&self.raft_state.job_runs().await, &id)
+            .into_iter()
+            .filter(|r| {
+                scope
+                    .as_deref()
+                    .is_none_or(|ns| super::rbac::effective_namespace(&r.namespace) == ns)
+            })
+            .collect();
+        if runs.is_empty() {
+            return Err(Status::not_found(format!("no job run or dispatch '{id}'")));
+        }
+        Ok(Response::new(crate::proto::ListJobRunsResponse {
+            runs: runs.iter().map(super::jobs::to_proto).collect(),
+        }))
+    }
 }
 
 impl FleetControlService {
@@ -2384,6 +2467,7 @@ impl FleetControlService {
             &self.metrics,
             &self.mesh,
             stream_cert,
+            (&self.raft_state, &self.event_store),
         )
         .await;
     }
@@ -2685,6 +2769,7 @@ pub async fn serve_grpc(
     let term_bundle = trust_bundle_pem.clone();
     let identity = tls.identity.clone();
     let stop_state = service.state.clone();
+    let term_tracker = service.instance_tracker.clone();
     let term_pipeline = service.apply_pipeline();
     let term_gcroots = service
         .binary_cache
@@ -2735,6 +2820,13 @@ pub async fn serve_grpc(
                 raft: raft_state.clone(),
                 state: state.clone(),
                 events: events.clone(),
+            }
+            .spawn(term.clone());
+            super::jobs::JobDriver {
+                raft: raft_state.clone(),
+                state: state.clone(),
+                events: events.clone(),
+                instance_tracker: Some(term_tracker.clone()),
             }
             .spawn(term.clone());
             super::dynamic::LeaseManager {

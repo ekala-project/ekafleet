@@ -273,6 +273,10 @@ pub async fn compute_plan(
         .collect();
     state.set_service_requests(service_requests).await;
 
+    // Batch and sysbatch jobs run as job runs (see `super::jobs`), placed
+    // as they start rather than kept running.
+    services.retain(|_, cfg| !cfg.scheduling.job_type.is_job());
+
     // Schedule services across all machines (static + cloud)
     let placement_plan = scheduler::schedule(
         &services,
@@ -351,7 +355,14 @@ pub async fn compute_plan(
 
     // Detect services that should be destroyed (in current but not desired)
     for svc in &current_services {
-        if !placements_by_service.contains_key(&svc.name) && !blue_green.contains_key(&svc.name) {
+        let job = desired
+            .services
+            .get(&svc.name)
+            .is_some_and(|cfg| cfg.scheduling.job_type.is_job());
+        if !placements_by_service.contains_key(&svc.name)
+            && !blue_green.contains_key(&svc.name)
+            && !job
+        {
             destroys.push(ServiceOp {
                 service_name: svc.name.clone(),
                 placements: vec![],
@@ -510,7 +521,10 @@ pub(super) fn health_checked(cfg: &config::ServiceConfig) -> bool {
 }
 
 /// Convert a fleet `ServiceConfig` to a proto `ServiceSpec` for sending to agents.
-fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::proto::ServiceSpec {
+pub(super) fn service_config_to_spec(
+    name: &str,
+    cfg: &config::ServiceConfig,
+) -> crate::proto::ServiceSpec {
     let first_port = probe_port(cfg);
     // Probes check the port that declares them: an HTTP GET of `path`, or a
     // TCP connect without one.
@@ -668,6 +682,7 @@ fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::pro
         },
         secrets: config::declared_secrets(cfg),
         container,
+        job: None, // set for job runs by `super::jobs`
     }
 }
 
@@ -685,7 +700,23 @@ fn service_config_to_spec(name: &str, cfg: &config::ServiceConfig) -> crate::pro
 /// A blue-green service between versions runs blue on blue's nodes and
 /// green where the plan placed it, each with its own version; `withheld`
 /// ones run blue only.
+///
+/// Every unfinished placed job run is listed on its node too (see
+/// [`super::jobs::desired_specs`]).
 async fn send_desired_state(
+    desired: &FleetConfig,
+    plan: &ReconcilePlan,
+    state: &FleetState,
+    raft_state: &FleetStateMachine,
+    keep_previous: &std::collections::HashSet<String>,
+    withheld: &std::collections::HashSet<String>,
+) -> Result<(), crate::raft::RaftError> {
+    let _turn = state.assignment_turn().await;
+    send_desired_state_locked(desired, plan, state, raft_state, keep_previous, withheld).await
+}
+
+/// [`send_desired_state`], holding the assignment turn.
+async fn send_desired_state_locked(
     desired: &FleetConfig,
     plan: &ReconcilePlan,
     state: &FleetState,
@@ -696,6 +727,8 @@ async fn send_desired_state(
     let mut nodes: std::collections::BTreeSet<String> =
         state.connected_nodes().await.into_iter().collect();
     nodes.extend(state.assigned_nodes().await);
+    let jobs = super::jobs::desired_specs(desired, &raft_state.job_runs().await);
+    nodes.extend(jobs.keys().cloned());
 
     // Node → (service name → spec). Keyed by name so a service that appears
     // in several ops (e.g. update + reschedule) is listed once per node.
@@ -792,12 +825,37 @@ async fn send_desired_state(
         };
         previous_system_paths.insert(node.clone(), previous.system_path.clone());
         for spec in previous.services {
-            if keep_previous.contains(&spec.name) {
+            // Job runs are listed as they are now, below.
+            if keep_previous.contains(&spec.name) && spec.job.is_none() {
                 per_node
                     .entry(node.clone())
                     .or_default()
                     .insert(spec.name.clone(), spec);
             }
+        }
+    }
+
+    for (node, specs) in jobs {
+        for mut spec in specs {
+            if !crate::agent::netns::is_default_namespace(&spec.namespace) {
+                let holder = namespace_ip_holder(&spec.name, &node);
+                match raft_state
+                    .ensure_namespace_ip(&spec.namespace, &holder)
+                    .await?
+                {
+                    Some(ip) => spec.namespace_ip = ip.to_string(),
+                    None => tracing::error!(
+                        service = %spec.name,
+                        namespace = %spec.namespace,
+                        node = %node,
+                        "Namespace address space exhausted; job run gets no namespace IP"
+                    ),
+                }
+            }
+            per_node
+                .entry(node.clone())
+                .or_default()
+                .insert(spec.name.clone(), spec);
         }
     }
 
@@ -954,6 +1012,48 @@ async fn send_desired_state(
 
     // DNS records follow from these assignments; see `super::dns`.
     Ok(())
+}
+
+/// Re-send every node its desired state with the job runs as they are now,
+/// keeping every other service exactly as last assigned.
+pub(super) async fn resend_with_jobs(
+    desired: &FleetConfig,
+    state: &FleetState,
+    raft_state: &FleetStateMachine,
+) -> Result<(), crate::raft::RaftError> {
+    // Held across reading the assignments and replacing them, so a
+    // concurrent reconcile's services are not lost.
+    let _turn = state.assignment_turn().await;
+    let mut keep = std::collections::HashSet::new();
+    for node in state.assigned_nodes().await {
+        if let Some(assigned) = state.assigned_desired_state(&node).await {
+            keep.extend(
+                assigned
+                    .services
+                    .into_iter()
+                    .filter(|s| s.job.is_none())
+                    .map(|s| s.name),
+            );
+        }
+    }
+    let plan = ReconcilePlan {
+        creates: Vec::new(),
+        updates: Vec::new(),
+        destroys: Vec::new(),
+        reschedules: Vec::new(),
+        has_changes: false,
+        policy_blocked: Vec::new(),
+        blue_green: Default::default(),
+    };
+    send_desired_state_locked(
+        desired,
+        &plan,
+        state,
+        raft_state,
+        &keep,
+        &Default::default(),
+    )
+    .await
 }
 
 /// How long the source keeps a service stopped and its export open.
@@ -1420,7 +1520,12 @@ async fn record_undeploys(
     raft_state: &FleetStateMachine,
 ) -> Result<(), crate::raft::RaftError> {
     for service_name in raft_state.all_deployments().await.into_keys() {
-        if !desired.services.contains_key(&service_name) {
+        // Jobs have runs, not deployments.
+        let deployed = desired
+            .services
+            .get(&service_name)
+            .is_some_and(|cfg| !cfg.scheduling.job_type.is_job());
+        if !deployed {
             raft_state
                 .apply_next(Command::Undeploy {
                     service_name: service_name.clone(),

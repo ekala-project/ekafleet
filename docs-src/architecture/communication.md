@@ -21,6 +21,7 @@ The primary communication channel is a bidirectional gRPC stream over TCP port 7
 | Message | Purpose |
 |---------|---------|
 | `AgentCommandResponse` | Response to any server-initiated command (exec, logs, inspect, etc.) with correlation ID |
+| `JobRunReport` | How a batch job run placed on the node is going: running, or finished with its exit status and attempts |
 
 ### Server → Agent Messages
 
@@ -72,6 +73,8 @@ service FleetControl {
   rpc Snapshot(SnapshotRequest) returns (SnapshotResponse);
   rpc Restore(RestoreRequest) returns (RestoreResponse);
   rpc Dispatch(DispatchRequest) returns (DispatchResponse);
+  rpc ListJobRuns(ListJobRunsRequest) returns (ListJobRunsResponse);
+  rpc GetJobRuns(GetJobRunsRequest) returns (ListJobRunsResponse);
 
   // Agent-relayed operations
   rpc Exec(ExecRequest) returns (ExecResponse);
@@ -167,6 +170,7 @@ Authenticated endpoints (require `Authorization: Bearer <token>` header):
 - `GET /v1/services` — Service listing
 - `GET /v1/capacity` — Cluster capacity summary
 - `GET /v1/events` — Event timeline with category/service/limit filters
+- `GET /v1/jobs` — Batch job runs (filter by any field, e.g. `?service=etl`)
 - `GET /v1/deployments` — Deployment history
 - `GET /v1/watch` — Server-Sent Events stream for real-time updates
 - `GET /v1/query` — PromQL-style metrics query

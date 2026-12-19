@@ -210,7 +210,7 @@ The highest-scoring candidate is selected; equal scores go to the machine whose 
 | `service` | Placed on best N machines (N = `replicas`). Long-running. |
 | `stateful` | Like service, with data-locality scoring (+200 bonus for previous node) and automatic volume migration on reschedule |
 | `system` | Runs on **every** machine matching constraints (ignores `replicas`) |
-| `batch` | Same as service but exits on completion |
+| `batch` | Placed like a service, once per run; runs to completion and then releases its resources |
 | `sysbatch` | Runs once on every matching machine, then completes |
 
 Services are scheduled in priority order (highest first), then by type: system, sysbatch, service, stateful, batch, then by name.
@@ -301,8 +301,13 @@ services.backup = {
     periodic = {
       cron = "0 3 * * *";        # daily at 3 AM
       timeZone = "UTC";
-      concurrencyPolicy = "forbid"; # allow | forbid | replace
+      prohibitOverlap = true;    # skip a tick while a run is unfinished (default)
     };
   };
 };
 ```
+
+The leader evaluates the schedule, and each tick's runs are placed by the
+scheduler around what already runs on each node, at most one run of a job per
+node. Ticks missed while no server leads are not caught up. See
+[Batch Jobs](deployments.md#batch-jobs).

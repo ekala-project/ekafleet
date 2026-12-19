@@ -196,6 +196,9 @@ pub(super) struct StateMachineInner {
     /// recorded, one more with each rotation.
     #[serde(default)]
     fleet_key_version: u64,
+    /// Runs of batch and sysbatch jobs (see [`super::jobs`]).
+    #[serde(default)]
+    jobs: super::jobs::JobRuns,
 }
 
 /// A transit encryption key: its namespace and every version, oldest
@@ -517,6 +520,31 @@ pub enum Command {
     },
     /// Drop join tokens and ACL tokens expired when proposed.
     ExpireTokens,
+    /// Record new job runs, pending, created when proposed.
+    JobRunsCreate {
+        runs: Vec<super::jobs::JobRun>,
+    },
+    /// Place unplaced pending job runs: (run id, node).
+    JobRunsPlace {
+        placements: Vec<(String, String)>,
+    },
+    /// A node's report on a job run placed on it.
+    JobRunReport {
+        update: super::jobs::JobRunUpdate,
+    },
+    /// End job runs that have not finished.
+    JobRunsEnd {
+        ids: Vec<String>,
+        state: super::jobs::JobRunState,
+        message: String,
+    },
+    /// Drop finished job runs, and the apply groups of jobs no longer
+    /// configured.
+    JobRunsForget {
+        ids: Vec<String>,
+        #[serde(default)]
+        services: Vec<String>,
+    },
 }
 
 /// The WireGuard mesh network, `10.100.0.0/16`.
@@ -1060,6 +1088,17 @@ impl FleetStateMachine {
                 state.join_tokens.retain(|_, t| t.expires_at > now);
                 state.acl_tokens.retain(|_, t| !t.expired_at(now));
             }
+            Command::JobRunsCreate { runs } => state.jobs.create(runs, now),
+            Command::JobRunsPlace { placements } => state.jobs.place(placements),
+            Command::JobRunReport { update } => {
+                state.jobs.report(update, now);
+            }
+            Command::JobRunsEnd {
+                ids,
+                state: end,
+                message,
+            } => state.jobs.end(&ids, end, &message, now),
+            Command::JobRunsForget { ids, services } => state.jobs.forget(&ids, &services),
             Command::RestoreState { data } => {
                 match serde_json::from_slice::<StateMachineInner>(&data) {
                     Ok(mut restored) => {
@@ -1128,6 +1167,39 @@ impl FleetStateMachine {
             .config_revisions
             .last()
             .map_or(0, |r| r.revision))
+    }
+
+    /// The job runs and current apply groups.
+    pub async fn job_runs(&self) -> super::jobs::JobRuns {
+        self.inner.read().await.jobs.clone()
+    }
+
+    /// One job run.
+    pub async fn job_run(&self, id: &str) -> Option<super::jobs::JobRun> {
+        self.inner.read().await.jobs.runs.get(id).cloned()
+    }
+
+    /// Apply a node's report on a job run; returns the run as it stands
+    /// after, if the report changed it.
+    pub async fn report_job_run(
+        &self,
+        update: super::jobs::JobRunUpdate,
+    ) -> Result<Option<super::jobs::JobRun>, RaftError> {
+        let id = update.id.clone();
+        let mut turn = self.turn().await;
+        let before = turn.read().await.jobs.runs.get(&id).cloned();
+        let Some(before) = before else {
+            return Ok(None);
+        };
+        // Only reports that change something are logged.
+        let mut probe = super::jobs::JobRuns::default();
+        probe.runs.insert(id.clone(), before.clone());
+        if !probe.report(update.clone(), unix_now()) {
+            return Ok(None);
+        }
+        turn.commit(Command::JobRunReport { update }).await?;
+        let after = turn.read().await.jobs.runs.get(&id).cloned();
+        Ok(after.filter(|after| *after != before))
     }
 
     /// The configuration the server currently reconciles toward.

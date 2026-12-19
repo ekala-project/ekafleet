@@ -272,18 +272,47 @@ ekafleet logs <SERVICE> [OPTIONS]
 | `--tail` | `100` | Number of lines to show |
 | `--node` | | Target a specific node |
 
-### `ekafleet dispatch`
+### `ekafleet job dispatch`
 
-Dispatch a parameterized batch job with arguments.
+Dispatch a parameterized batch or sysbatch job: one run for a batch job, one
+on every eligible node for a sysbatch job. Prints the dispatch id
+(`DISPATCH_INSTANCE_ID` in the run) and its runs.
 
 ```
-ekafleet dispatch <SERVICE> [PARAMS...] [OPTIONS]
+ekafleet job dispatch <JOB> [KEY=VALUE...] [OPTIONS]
 ```
 
-Parameters are passed as `KEY=VALUE` pairs and injected as `DISPATCH_<KEY>` environment variables.
+Parameters are `KEY=VALUE` pairs, checked against the job's `requiredParams`
+and `optionalParams` before anything is sent, and set as `DISPATCH_<KEY>`
+environment variables in the run (with `DISPATCH_INSTANCE_ID` and
+`DISPATCH_PARENT_JOB`). Needs `Deploy` in the job's namespace.
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--payload-file <PATH>` | | A file (at most 16 KiB) the run reads from `$DISPATCH_PAYLOAD` |
+| `--follow` | `false` | Wait until the runs finish; exit non-zero unless all succeeded |
+
+`ekafleet dispatch <JOB> [KEY=VALUE...]` is a shorthand for `job dispatch`
+without options. Global options such as `--server` go before the parameters.
+
+### `ekafleet job list`
+
+List batch job runs, newest first: id, job, trigger, node, state, attempts
+and exit status. `-o json` prints them as JSON.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--service <JOB>` | | Only runs of this job |
+| `--limit <N>` | `50` | The most runs to list |
+
+### `ekafleet job status <id>`
+
+Show one run, or every run of a dispatch, by id: state, node, attempts,
+exit status, timestamps and parameters.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--follow` | `false` | Wait until the runs finish; exit non-zero unless all succeeded |
 
 ### `ekafleet upgrade`
 
@@ -576,6 +605,7 @@ All endpoints are served on the HTTP listen address (default `0.0.0.0:7402`). Al
 | `GET /v1/services` | Service listing |
 | `GET /v1/capacity` | Resource utilization |
 | `GET /v1/events` | Fleet event timeline |
+| `GET /v1/jobs` | Batch job runs, newest first (dispatch payloads are never included) |
 | `GET /v1/deployments` | Deployment history |
 | `GET /v1/deployments/:service` | Per-service deployment history |
 | `GET /v1/cloud/instances` | Cloud-provisioned VM instances |

@@ -217,6 +217,7 @@ scheduling = {
   reschedule        = RescheduleConfig;
   migrate           = MigrateConfig;
   periodic          = PeriodicConfig;       # Batch/sysbatch only (optional)
+  restartAttempts   = 3;                    # Batch/sysbatch: restarts of a failed run, 0-100 (default: 3)
   disruptionBudget  = DisruptionBudget;     # Availability guarantee (optional)
   parameterized     = {                     # For batch/sysbatch jobs only (optional)
     requiredParams = [ "db" "table" ];
@@ -232,8 +233,17 @@ scheduling = {
 | `service` | Long-running, placed on best N machines |
 | `stateful` | Sticky placement, prefers previous machine |
 | `system` | Runs on every matching machine (ignores replicas) |
-| `batch` | Run-to-completion, exits when done |
-| `sysbatch` | Runs once on every matching machine, then completes |
+| `batch` | Run-to-completion: `replicas` runs once per version of its configuration |
+| `sysbatch` | Runs once on every matching machine (including machines added later), then completes |
+
+A batch or sysbatch job runs as a oneshot unit. A failed run is restarted up
+to `restartAttempts` times, then recorded as failed. Applying the same
+configuration (and closure) again does not run it again; changing either does.
+Finished runs are not unhealthy, are not rescheduled, and release their
+resources. A job with `periodic` runs on its schedule, and one with
+`parameterized` only when dispatched (`ekafleet job dispatch`); neither runs on
+apply. Jobs cannot have health probes or `canary`/`blue-green` updates. See
+[Deployments: Batch jobs](../operations/deployments.md#batch-jobs).
 
 ## Constraint
 
@@ -366,7 +376,9 @@ update = {
 
 ## RestartConfig
 
-Local restart policy before rescheduling to another machine.
+Local restart policy before rescheduling to another machine. Batch and
+sysbatch jobs do not use it: their runs are restarted `restartAttempts` times
+and never rescheduled.
 
 ```nix
 restart = {
@@ -412,13 +424,19 @@ Cron schedule for batch and sysbatch jobs.
 
 ```nix
 periodic = {
-  cron                       = "0 3 * * *";  # Cron expression (required)
-  timeZone                   = "UTC";         # IANA timezone (default: "UTC")
-  concurrencyPolicy          = "forbid";      # "allow", "forbid", "replace" (default: "allow")
-  successfulJobsHistoryLimit = 3;             # (default: 3)
-  failedJobsHistoryLimit     = 1;             # (default: 1)
+  cron                       = "0 3 * * *";  # Five-field cron expression (required)
+  timeZone                   = "UTC";         # IANA time zone (default: "UTC")
+  prohibitOverlap            = true;          # Skip a tick while a run is unfinished (default: true)
+  successfulJobsHistoryLimit = 3;             # Succeeded runs kept (default: 3)
+  failedJobsHistoryLimit     = 1;             # Failed runs kept (default: 1)
 };
 ```
+
+The Raft leader evaluates the schedule and starts new runs at each tick, placed
+by the scheduler. Ticks missed while no server leads (a failover) are not
+caught up. With `prohibitOverlap`, a tick is skipped, with a `job` event, while
+an earlier run of the job is pending or running. A periodic job cannot also be
+`parameterized`.
 
 ## DisruptionBudget
 

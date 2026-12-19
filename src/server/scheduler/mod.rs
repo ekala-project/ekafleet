@@ -193,6 +193,28 @@ pub fn schedule(
     node_pools: &HashMap<String, NodePoolConfig>,
     current_placements: &CurrentPlacements,
 ) -> PlacementPlan {
+    schedule_around(services, machines, node_pools, current_placements, &[])
+}
+
+/// What already runs on a machine and keeps running there: it takes its
+/// resources before anything is placed.
+#[derive(Debug, Clone)]
+pub struct FixedAllocation {
+    pub service_name: String,
+    pub machine_name: String,
+    pub requirements: ResourceRequirements,
+}
+
+/// [`schedule`] around `fixed` allocations. A batch or sysbatch job is
+/// never placed twice on one machine, counting its fixed allocations: a
+/// node runs one instance of a job at a time.
+pub fn schedule_around(
+    services: &HashMap<String, ServiceConfig>,
+    machines: &HashMap<String, MachineConfig>,
+    node_pools: &HashMap<String, NodePoolConfig>,
+    current_placements: &CurrentPlacements,
+    fixed: &[FixedAllocation],
+) -> PlacementPlan {
     let mut candidates: Vec<Candidate> = machines
         .iter()
         .map(|(name, config)| {
@@ -228,6 +250,14 @@ pub fn schedule(
     // equal scores always resolve the same way and instances don't move
     // around between reconciliations.
     candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    for allocation in fixed {
+        if let Some(c) = candidates
+            .iter_mut()
+            .find(|c| c.name == allocation.machine_name)
+        {
+            c.allocate(&allocation.requirements, &allocation.service_name);
+        }
+    }
 
     // Pre-compute pool algorithms for quick lookup
     let pool_algorithms: HashMap<String, &SchedulerAlgorithm> = node_pools
@@ -268,7 +298,7 @@ pub fn schedule(
     for (service_name, service_cfg) in service_list {
         let scheduling = &service_cfg.scheduling;
         let reqs = ResourceRequirements::for_service(service_cfg);
-        let exclusive = one_replica_per_node(service_cfg);
+        let exclusive = one_replica_per_node(service_cfg) || scheduling.job_type.is_job();
 
         // Expand pool preference into a synthetic affinity
         let mut affinities = scheduling.affinity.clone();
@@ -298,6 +328,7 @@ pub fn schedule(
                     .filter(|(_, c)| {
                         passes_required_spreads(c, &scheduling.spread, service_name, &candidates)
                     })
+                    .filter(|(_, c)| !c.assigned_services.iter().any(|s| s == service_name))
                     .filter(|(_, c)| c.has_resources_for(&reqs))
                     .map(|(i, _)| i)
                     .collect();

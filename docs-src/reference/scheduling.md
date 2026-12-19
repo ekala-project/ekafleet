@@ -130,11 +130,14 @@ All non-system types use the filter-score-select algorithm. `Stateful` adds a da
 - Configurable reschedule policy (see [Reschedule Policy](#reschedule-policy))
 - Restart policy for local restarts before rescheduling (see [Restart Policy](#restart-policy))
 
-**Batch type**: Differentiate from service:
-- Exit code 0 = success (allocation complete, do not restart)
-- Non-zero exit = failure, subject to restart/reschedule policy
-- Default reschedule: 1 attempt per 24h (vs unlimited for service)
-- Optional: fast placement path (evaluate fewer candidates for lower scheduling latency)
+**Batch type**: ✓ Implemented (`src/server/jobs.rs`):
+- Each execution is a job run recorded in Raft; a plain batch job runs once per
+  version of its configuration and closure
+- Exit code 0 = success: the run leaves the node's desired state and releases
+  its resources, and is never restarted or rescheduled
+- Non-zero exit = restarted locally up to `restartAttempts` times (default 3),
+  then recorded as failed; failed runs are not rescheduled
+- Not done: a fast placement path (runs use the normal filter-score-select)
 
 **Stateful type**: ~~Implement sticky placement~~ ✓ Implemented:
 - On reschedule, prefers the machine a service instance was previously placed on (+200 scoring bonus)
@@ -147,13 +150,16 @@ All non-system types use the filter-score-select algorithm. `Stateful` adds a da
 - If the new machine matches system job constraints and has capacity, place the system job on it
 - Currently, system jobs are only placed during `reconcile_once()` — this means new nodes don't get system jobs until the next reconciliation cycle
 
-**Sysbatch type** (new): System + batch hybrid:
+**Sysbatch type**: ✓ Implemented: System + batch hybrid:
 - Runs on every matching machine, but each instance exits on completion
 - Once completed on a machine, do not restart
-- Track per-machine completion state
+- Per-machine completion is tracked by the job's apply group in Raft; machines
+  that become eligible later get a run too
 - Useful for one-time fleet-wide operations (e.g., rotate credentials, run migration)
 
-**Periodic type** (new): Cron-scheduled batch jobs:
+**Periodic type**: ✓ Implemented with `prohibitOverlap` (default true) and
+strict five-field expressions (no `@daily` macros, no `concurrencyPolicy`); see
+[Periodic / Cron Jobs](#periodic--cron-jobs). The original design notes follow.
 - Add `PeriodicConfig` to `SchedulingConfig`:
   ```rust
   pub struct PeriodicConfig {
@@ -1051,47 +1057,25 @@ Update the `drain` CLI command:
 
 ### Current State
 
-Not implemented.
+Implemented. `PeriodicConfig` (`src/config/scheduling.rs`) takes `cron` (a
+strict five-field expression, parsed with `croner`), `timeZone` (IANA, default
+UTC, from the tz database bundled by `jiff`), `prohibitOverlap` (default true),
+`successfulJobsHistoryLimit` (3) and `failedJobsHistoryLimit` (1).
 
-### What to Build
+The Raft leader's job driver (`src/server/jobs.rs`) evaluates each schedule:
 
-See [Scheduler Types](#scheduler-types) for `PeriodicConfig` and `ConcurrencyPolicy`.
+1. Each tick creates new job runs, recorded in Raft and placed through the
+   normal filter-score-select around what already runs on each node.
+2. The first tick is the first one after the schedule is seen (a new leader,
+   or a changed schedule); ticks missed while no server leads are not caught
+   up.
+3. With `prohibitOverlap`, a tick is skipped (a `job.skipped` event) while an
+   earlier run is pending or running. Without it, a new run waits for a node
+   that is not already running the job.
+4. Finished runs beyond the history limits are dropped.
 
-Implementation requires:
-1. A new server-side loop (similar to `reconcile_loop`) that evaluates periodic schedules
-2. At each cron tick, create a "child" batch job instance with a unique name (e.g., `backup-20260707T030000`)
-3. The child job goes through normal scheduling (filter-score-select)
-4. Track child job history: `successfulJobsHistoryLimit` (default 3), `failedJobsHistoryLimit` (default 1) — borrowed from K8s CronJob
-5. Enforce `concurrencyPolicy` before spawning
-
-Add to config:
-```rust
-pub struct SchedulingConfig {
-    // ... existing fields ...
-    #[serde(default)]
-    pub periodic: Option<PeriodicConfig>,
-}
-
-pub struct PeriodicConfig {
-    pub cron: String,
-    #[serde(default = "default_timezone", rename = "timeZone")]
-    pub time_zone: String,
-    #[serde(default, rename = "concurrencyPolicy")]
-    pub concurrency_policy: ConcurrencyPolicy,
-    #[serde(default = "default_successful_history", rename = "successfulJobsHistoryLimit")]
-    pub successful_jobs_history_limit: u32,
-    #[serde(default = "default_failed_history", rename = "failedJobsHistoryLimit")]
-    pub failed_jobs_history_limit: u32,
-}
-
-pub enum ConcurrencyPolicy {
-    Allow,
-    Forbid,
-    Replace,
-}
-```
-
-Use the `cron` crate for parsing cron expressions. Support standard syntax plus `@daily`, `@hourly`, `@weekly`, `@monthly`, `@yearly` macros.
+Not done: `@daily`-style macros and a `Replace` policy that stops the running
+run.
 
 ---
 
@@ -1193,8 +1177,8 @@ Summary of all features with implementation status and priority.
 | System (all nodes) | `system` | DaemonSet | Implemented |
 | Stateful (sticky) | — | StatefulSet | Implemented (data-locality scoring + automatic volume migration) |
 | Sysbatch (system+batch) | `sysbatch` | — | Implemented |
-| Periodic / Cron | `periodic` | CronJob | Implemented (config type; server-side loop TBD) |
-| Parameterized / Dispatch | `parameterized` | — | Not planned |
+| Periodic / Cron | `periodic` | CronJob | Implemented (leader-evaluated, `prohibitOverlap`) |
+| Parameterized / Dispatch | `parameterized` | — | Implemented (`ekafleet job dispatch`) |
 
 ### Constraints
 

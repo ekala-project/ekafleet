@@ -581,6 +581,15 @@ pub async fn cmd_status(server: String, output: &OutputFormat) -> anyhow::Result
     let mut client = connect_server(&server).await?;
     let resp = client.status(StatusRequest {}).await?;
     let status = resp.into_inner();
+    let job_runs = client
+        .list_job_runs(ekafleet::proto::ListJobRunsRequest {
+            service_name: String::new(),
+            limit: 1000,
+        })
+        .await?
+        .into_inner()
+        .runs;
+    let jobs = job_summaries(&job_runs);
 
     if matches!(output, OutputFormat::Json) {
         let json = serde_json::json!({
@@ -596,6 +605,11 @@ pub async fn cmd_status(server: String, output: &OutputFormat) -> anyhow::Result
                 "name": s.name,
                 "healthy_count": s.healthy_count,
                 "instances": s.instances.len(),
+            })).collect::<Vec<_>>(),
+            "jobs": jobs.iter().map(|(job, latest, active)| serde_json::json!({
+                "name": job,
+                "active_runs": active,
+                "latest_run": job_run_json(latest),
             })).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&json)?);
@@ -649,6 +663,18 @@ pub async fn cmd_status(server: String, output: &OutputFormat) -> anyhow::Result
             svc.instances.len(),
             svc.instances.len()
         );
+    }
+    if !jobs.is_empty() {
+        println!();
+        println!("Jobs ({}):", jobs.len());
+        for (job, latest, active) in &jobs {
+            println!(
+                "  {job} — {active} unfinished — latest {} ({}, {})",
+                job_run_line(latest),
+                latest.trigger,
+                ago(latest.created_at)
+            );
+        }
     }
     Ok(())
 }
@@ -806,8 +832,17 @@ pub async fn cmd_services(server: String) -> anyhow::Result<()> {
     let mut client = connect_server(&server).await?;
     let resp = client.status(StatusRequest {}).await?;
     let status = resp.into_inner();
+    let job_runs = client
+        .list_job_runs(ekafleet::proto::ListJobRunsRequest {
+            service_name: String::new(),
+            limit: 1000,
+        })
+        .await?
+        .into_inner()
+        .runs;
+    let active: Vec<_> = job_runs.iter().filter(|r| !job_run_final(r)).collect();
 
-    if status.services.is_empty() {
+    if status.services.is_empty() && active.is_empty() {
         println!("No services deployed.");
     } else {
         for svc in &status.services {
@@ -821,6 +856,15 @@ pub async fn cmd_services(server: String) -> anyhow::Result<()> {
                     "  {} on {} — {:?} / {:?}",
                     inst.instance_id, inst.node_id, state, health
                 );
+            }
+        }
+        let mut jobs: Vec<&str> = active.iter().map(|r| r.service_name.as_str()).collect();
+        jobs.sort_unstable();
+        jobs.dedup();
+        for job in jobs {
+            println!("{job} (job):");
+            for run in active.iter().filter(|r| r.service_name == job) {
+                println!("  {}", job_run_line(run));
             }
         }
     }
@@ -1063,35 +1107,316 @@ pub async fn cmd_ssh(machine: String, server: String) -> anyhow::Result<()> {
     }
 }
 
-pub async fn cmd_dispatch(
+/// Parse `KEY=VALUE` dispatch parameters; a malformed or repeated one is
+/// an error rather than silently dropped.
+fn dispatch_params(params: &[String]) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    let mut map = std::collections::HashMap::new();
+    for param in params {
+        let Some((key, value)) = param.split_once('=') else {
+            anyhow::bail!("parameter '{param}' is not KEY=VALUE");
+        };
+        if key.is_empty() {
+            anyhow::bail!("parameter '{param}' has no name");
+        }
+        if map.insert(key.to_string(), value.to_string()).is_some() {
+            anyhow::bail!("parameter '{key}' is given twice");
+        }
+    }
+    Ok(map)
+}
+
+/// Dispatch a parameterized job; with `follow`, wait for its runs to
+/// finish and fail unless all succeeded.
+pub async fn cmd_job_dispatch(
     service: String,
     params: Vec<String>,
+    payload_file: Option<PathBuf>,
+    follow: bool,
     server: String,
+    output: &OutputFormat,
 ) -> anyhow::Result<()> {
+    let params = dispatch_params(&params)?;
+    let payload = match &payload_file {
+        Some(path) => std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?,
+        None => Vec::new(),
+    };
     let mut client = connect_server(&server).await?;
-
-    let param_map: std::collections::HashMap<String, String> = params
-        .iter()
-        .filter_map(|p| {
-            let (k, v) = p.split_once('=')?;
-            Some((k.to_string(), v.to_string()))
-        })
-        .collect();
-
-    let resp = client
+    let result = client
         .dispatch(ekafleet::proto::DispatchRequest {
             service_name: service.clone(),
-            params: param_map,
+            params,
+            payload,
         })
-        .await?;
-    let result = resp.into_inner();
-
-    if result.success {
-        println!("Dispatched {service} → instance {}", result.instance_id);
-    } else {
-        anyhow::bail!("Dispatch failed: {}", result.message);
+        .await
+        .map_err(|e| anyhow::anyhow!("dispatch failed: {}", e.message()))?
+        .into_inner();
+    if !result.success {
+        anyhow::bail!("dispatch failed: {}", result.message);
+    }
+    if follow {
+        if matches!(output, OutputFormat::Text) {
+            println!(
+                "Dispatched {service} as {} ({} run(s))",
+                result.instance_id,
+                result.runs.len()
+            );
+        }
+        return follow_job_runs(&mut client, &result.instance_id, result.runs, output).await;
+    }
+    match output {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "instance_id": result.instance_id,
+                "runs": result.runs.iter().map(job_run_json).collect::<Vec<_>>(),
+            }))?
+        ),
+        OutputFormat::Text => {
+            println!(
+                "Dispatched {service} as {} ({} run(s))",
+                result.instance_id,
+                result.runs.len()
+            );
+            for run in &result.runs {
+                println!("  {}", job_run_line(run));
+            }
+            println!(
+                "Follow it with `ekafleet job status {} --follow`",
+                result.instance_id
+            );
+        }
     }
     Ok(())
+}
+
+/// List job runs, newest first.
+pub async fn cmd_job_list(
+    service: Option<String>,
+    limit: u32,
+    server: String,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let runs = client
+        .list_job_runs(ekafleet::proto::ListJobRunsRequest {
+            service_name: service.unwrap_or_default(),
+            limit,
+        })
+        .await?
+        .into_inner()
+        .runs;
+    if matches!(output, OutputFormat::Json) {
+        let runs: Vec<_> = runs.iter().map(job_run_json).collect();
+        println!("{}", serde_json::to_string_pretty(&runs)?);
+        return Ok(());
+    }
+    if runs.is_empty() {
+        println!("No job runs.");
+        return Ok(());
+    }
+    println!(
+        "{:<16}  {:<20}  {:<9}  {:<10}  {:<16}  {:>8}  {:>4}  CREATED",
+        "RUN", "JOB", "TRIGGER", "STATE", "NODE", "ATTEMPTS", "EXIT"
+    );
+    for run in &runs {
+        println!(
+            "{:<16}  {:<20}  {:<9}  {:<10}  {:<16}  {:>8}  {:>4}  {}",
+            run.id,
+            run.service_name,
+            run.trigger,
+            run.state,
+            if run.node_id.is_empty() {
+                "-"
+            } else {
+                &run.node_id
+            },
+            run.attempts,
+            run.exit_code.map_or("-".to_string(), |c| c.to_string()),
+            ago(run.created_at),
+        );
+    }
+    Ok(())
+}
+
+/// Show a job run, or every run of a dispatch; with `follow`, wait until
+/// they finish and fail unless all succeeded.
+pub async fn cmd_job_status(
+    id: String,
+    follow: bool,
+    server: String,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
+    let mut client = connect_server(&server).await?;
+    let runs = client
+        .get_job_runs(ekafleet::proto::GetJobRunsRequest { id: id.clone() })
+        .await
+        .map_err(|e| anyhow::anyhow!("{}", e.message()))?
+        .into_inner()
+        .runs;
+    if follow {
+        return follow_job_runs(&mut client, &id, runs, output).await;
+    }
+    match output {
+        OutputFormat::Json => {
+            let runs: Vec<_> = runs.iter().map(job_run_json).collect();
+            println!("{}", serde_json::to_string_pretty(&runs)?);
+        }
+        OutputFormat::Text => {
+            for run in &runs {
+                print_job_run(run);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn job_run_final(run: &ekafleet::proto::JobRun) -> bool {
+    matches!(run.state.as_str(), "succeeded" | "failed" | "cancelled")
+}
+
+/// Poll the runs `id` names until all have finished, printing each change
+/// of state. Fails unless every run succeeded.
+async fn follow_job_runs(
+    client: &mut FleetClient,
+    id: &str,
+    mut runs: Vec<ekafleet::proto::JobRun>,
+    output: &OutputFormat,
+) -> anyhow::Result<()> {
+    let text = matches!(output, OutputFormat::Text);
+    let mut seen: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    loop {
+        for run in &runs {
+            let now = (run.state.clone(), run.node_id.clone());
+            if seen.get(&run.id) != Some(&now) {
+                if text {
+                    println!("  {}", job_run_line(run));
+                }
+                seen.insert(run.id.clone(), now);
+            }
+        }
+        if runs.iter().all(job_run_final) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        runs = client
+            .get_job_runs(ekafleet::proto::GetJobRunsRequest { id: id.to_string() })
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?
+            .into_inner()
+            .runs;
+    }
+    let failed = runs.iter().filter(|r| r.state != "succeeded").count();
+    match output {
+        OutputFormat::Json => {
+            let runs: Vec<_> = runs.iter().map(job_run_json).collect();
+            println!("{}", serde_json::to_string_pretty(&runs)?);
+        }
+        OutputFormat::Text => {
+            for run in &runs {
+                print_job_run(run);
+            }
+        }
+    }
+    if failed > 0 {
+        anyhow::bail!("{failed} of {} run(s) did not succeed", runs.len());
+    }
+    Ok(())
+}
+
+/// One line about a run: id, node and state.
+fn job_run_line(run: &ekafleet::proto::JobRun) -> String {
+    let node = if run.node_id.is_empty() {
+        "waiting for a node".to_string()
+    } else {
+        format!("on {}", run.node_id)
+    };
+    let mut line = format!("run {} {node}: {}", run.id, run.state);
+    if let Some(code) = run.exit_code {
+        line.push_str(&format!(" (exit status {code})"));
+    }
+    line
+}
+
+fn print_job_run(run: &ekafleet::proto::JobRun) {
+    println!("Run {} of {}", run.id, run.service_name);
+    let trigger = match run.trigger.as_str() {
+        "dispatch" => format!("dispatch {} by {}", run.dispatch_id, run.dispatched_by),
+        "periodic" => format!("periodic (tick {})", run.tick),
+        _ => format!("apply (revision {})", run.revision),
+    };
+    println!("  trigger:  {trigger}");
+    println!(
+        "  node:     {}",
+        if run.node_id.is_empty() {
+            "(waiting for a node)"
+        } else {
+            &run.node_id
+        }
+    );
+    println!("  state:    {}", run.state);
+    println!("  created:  {}", ago(run.created_at));
+    if run.started_at > 0 {
+        println!("  started:  {}", ago(run.started_at));
+    }
+    if run.finished_at > 0 {
+        println!("  finished: {}", ago(run.finished_at));
+    }
+    println!("  attempts: {}", run.attempts);
+    if let Some(code) = run.exit_code {
+        println!("  exit:     {code}");
+    }
+    if !run.params.is_empty() {
+        let mut params: Vec<_> = run.params.iter().collect();
+        params.sort();
+        for (key, value) in params {
+            println!("  param:    {key}={value}");
+        }
+    }
+    if !run.message.is_empty() {
+        println!("  message:  {}", run.message);
+    }
+}
+
+fn job_run_json(run: &ekafleet::proto::JobRun) -> serde_json::Value {
+    serde_json::json!({
+        "id": run.id,
+        "service": run.service_name,
+        "namespace": run.namespace,
+        "trigger": run.trigger,
+        "dispatch_id": run.dispatch_id,
+        "dispatched_by": run.dispatched_by,
+        "tick": run.tick,
+        "node": run.node_id,
+        "state": run.state,
+        "created_at": run.created_at,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "exit_code": run.exit_code,
+        "attempts": run.attempts,
+        "message": run.message,
+        "revision": run.revision,
+        "params": run.params,
+    })
+}
+
+/// The latest run of each job, with how many are unfinished.
+fn job_summaries(runs: &[ekafleet::proto::JobRun]) -> Vec<(&str, &ekafleet::proto::JobRun, usize)> {
+    let mut by_job: std::collections::BTreeMap<&str, (&ekafleet::proto::JobRun, usize)> =
+        std::collections::BTreeMap::new();
+    // Newest first: the first run seen of a job is its latest.
+    for run in runs {
+        let active = usize::from(!job_run_final(run));
+        by_job
+            .entry(run.service_name.as_str())
+            .and_modify(|(_, n)| *n += active)
+            .or_insert((run, active));
+    }
+    by_job
+        .into_iter()
+        .map(|(job, (latest, active))| (job, latest, active))
+        .collect()
 }
 
 pub fn cmd_completions(shell: clap_complete::Shell) {

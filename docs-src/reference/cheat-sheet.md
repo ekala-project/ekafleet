@@ -78,7 +78,12 @@ ekafleet deployment fail web                    # Fail deployment (trigger rollb
 ## Batch Jobs
 
 ```bash
-ekafleet dispatch etl db=prod table=users       # Run parameterized batch job
+ekafleet job dispatch etl db=prod table=users   # Run a parameterized batch job
+ekafleet job dispatch etl db=prod --follow      # ...and wait for its runs
+ekafleet job dispatch etl db=prod --payload-file in.json   # With $DISPATCH_PAYLOAD
+ekafleet dispatch etl db=prod table=users       # Shorthand for job dispatch
+ekafleet job list --service etl                 # Runs, newest first
+ekafleet job status <run-or-dispatch-id>        # One run, or a dispatch's runs
 ```
 
 ## NixOS Operations

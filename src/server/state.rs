@@ -56,6 +56,9 @@ pub struct FleetState {
     /// Fired when a node's assignment is (re)sent, so secrets for newly
     /// assigned services follow right away.
     assignments_changed: ReconcileTrigger,
+    /// Held while assignments are worked out from the previous ones (see
+    /// [`FleetState::assignment_turn`]).
+    assignment_turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct FleetStateInner {
@@ -144,7 +147,16 @@ impl FleetState {
             cache_public_key: Arc::default(),
             trust_domain: Arc::default(),
             assignments_changed: ReconcileTrigger::new(),
+            assignment_turn: Arc::default(),
         }
+    }
+
+    /// Exclusive access to the nodes' assignments. Whoever computes new
+    /// assignments from the previous ones (the reconciler, the job driver)
+    /// or amends one in place (a deploy) holds it, so neither undoes the
+    /// other's change.
+    pub async fn assignment_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.assignment_turn.clone().lock_owned().await
     }
 
     /// Wakes whoever distributes per-assignment data (static secrets) when
@@ -261,6 +273,7 @@ impl FleetState {
         cmd: crate::proto::DeployCommand,
     ) -> bool {
         {
+            let _turn = self.assignment_turn().await;
             let mut state = self.inner.write().await;
             if let Some(svc) = state
                 .assigned

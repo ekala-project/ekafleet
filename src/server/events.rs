@@ -51,6 +51,8 @@ pub enum EventCategory {
     SecretRotation,
     Attestation,
     Configuration,
+    /// Batch and sysbatch job runs.
+    Job,
 }
 
 impl EventCategory {
@@ -67,6 +69,7 @@ impl EventCategory {
             Self::SecretRotation => "secret.rotated",
             Self::Attestation => "node.attested",
             Self::Configuration => "config",
+            Self::Job => "job",
         }
     }
 }
