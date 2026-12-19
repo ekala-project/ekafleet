@@ -14,9 +14,11 @@ pub mod templates;
 
 pub mod bootstrap;
 pub mod closures;
+pub mod cloud_identity;
 mod handlers;
 mod helpers;
 mod latest;
+pub mod tpm;
 mod types;
 
 pub(crate) use helpers::now_epoch;
@@ -53,6 +55,11 @@ pub async fn run(config: AgentConfig) -> anyhow::Result<()> {
 const RECONNECT_BASE: Duration = Duration::from_secs(1);
 /// Upper bound on the reconnect delay.
 const RECONNECT_MAX: Duration = Duration::from_secs(60);
+/// Retries of a join the server deferred (a cloud instance whose identity
+/// the server is still recording), each waiting [`JOIN_RETRY_DELAY`]
+/// longer: about four minutes in all.
+const JOIN_RETRIES: u32 = 8;
+const JOIN_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// Run the agent until `stop` is cancelled. The node identity is
 /// established once; the control stream is re-established with jittered
@@ -102,15 +109,36 @@ pub async fn run_until(config: AgentConfig, stop: CancellationToken) -> anyhow::
         match (&config.join_token, &config.ca_cert_pem) {
             (Some(join_token), Some(ca_pem)) => {
                 let host_key = bootstrap::load_host_key(&config.host_key_file);
-                bootstrap::join_any(
-                    &servers,
-                    ca_pem,
-                    &node_id,
-                    join_token,
-                    host_key.as_ref(),
-                    &mut identity,
-                )
-                .await?;
+                let proofs = bootstrap::JoinProofs {
+                    host_key: host_key.as_ref(),
+                    tpm_tcti: config.tpm_tcti.as_deref(),
+                    cloud_metadata_url: config.cloud_metadata_url.as_deref(),
+                };
+                let mut attempt = 0;
+                loop {
+                    match bootstrap::join_any(
+                        &servers,
+                        ca_pem,
+                        &node_id,
+                        join_token,
+                        proofs,
+                        &mut identity,
+                    )
+                    .await
+                    {
+                        Ok(()) => break,
+                        Err(e) if attempt < JOIN_RETRIES && bootstrap::is_retryable(&e) => {
+                            attempt += 1;
+                            tracing::info!(
+                                attempt,
+                                error = format!("{e:#}"),
+                                "Join deferred by the server; retrying"
+                            );
+                            tokio::time::sleep(JOIN_RETRY_DELAY * attempt).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
             }
             (Some(_), None) => anyhow::bail!("--ca-cert is required to join the fleet"),
             (None, _) if config.token.is_some() => tracing::warn!(

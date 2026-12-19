@@ -154,6 +154,11 @@ pub struct MachineInstance {
     pub labels: HashMap<String, String>,
     pub pool: String,
     pub created_at: u64,
+    /// Who the instance is to its cloud, as its signed identity document
+    /// will say, when the provider reported it at creation. A join token
+    /// for the instance is bound to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<crate::attestation::cloud::CloudBinding>,
 }
 
 /// Lifecycle state of a cloud machine.
@@ -242,6 +247,7 @@ impl CloudProvider for WebhookCloudProvider {
             .to_string();
 
         Ok(MachineInstance {
+            identity: None,
             instance_id,
             provider: "webhook".to_string(),
             state: MachineState::Pending,

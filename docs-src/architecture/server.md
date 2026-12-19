@@ -86,9 +86,10 @@ For development and quick bootstrapping, `ekafleet server` (without `--ca-socket
 
 ## Node Attestation
 
-The server handles SPIFFE-style node attestation via the separate `FleetBootstrap.Attest` RPC, which sits outside the authentication interceptor because the join token is the credential:
+The server handles SPIFFE-style node attestation via the separate `FleetBootstrap` service (`Challenge`, then `Attest`), which sits outside the authentication interceptor because the join token is the credential:
 - **Join token**: created on the server by an admin (`ekafleet token create --type agent --node <name>`, `CreateJoinToken` RPC, `ManageTokens` permission). Tokens are bound to a node name, expire (default 1h, max 7d), are stored as SHA-256 hashes in `<data-dir>/join_tokens.json`, and are consumed on first use and cannot be replayed
 - The CSR is validated before the token is consumed, a name mismatch does not consume the token, a CA failure releases it, and failed attempts are rate-limited per source IP
+- **Bindings**: a token can also be bound to the node's `ssh-ed25519` host key, its TPM endorsement key, or a cloud instance (AWS, GCP, Azure). `Challenge` tells the agent what to prove and hands out this join's nonce, audience or TPM credential (sealed to the bound EK with `MakeCredential`); `Attest` checks every proof before the token is consumed. Challenges live two minutes in the leader's memory and are single-use. `--require-join-attestation` refuses unbound tokens. See [Node Attestation](../operations/spiffe.md#node-attestation)
 - The server issues a 24-hour node SVID (`spiffe://<domain>/agent/<name>`) and the agent connects via mTLS, renewing it over the control stream (`CertificateRequest` with `NODE_CERT`, accepted only on mTLS streams)
 - gRPC TLS requests but does not require client certificates: the CLI uses a bearer token; agents must present a node SVID outside `ekafleet dev`
 

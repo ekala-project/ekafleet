@@ -895,21 +895,43 @@ impl FleetControl for FleetControlService {
         require_fleet_permission(&request, Permission::ManageTokens)?;
         let req = request.get_ref();
         let ttl = (req.ttl_secs > 0).then(|| Duration::from_secs(req.ttl_secs));
-        let host_key = match req.host_key.trim() {
-            "" => None,
-            key => Some(
-                crate::attestation::host_key::HostPublicKey::parse(key)
-                    .map_err(|e| Status::invalid_argument(format!("host key: {e}")))?,
-            ),
+        let mut bindings = crate::attestation::join_token::Bindings::default();
+        if !req.host_key.trim().is_empty() {
+            let key = crate::attestation::host_key::HostPublicKey::parse(req.host_key.trim())
+                .map_err(|e| Status::invalid_argument(format!("host key: {e}")))?;
+            bindings.host_key = Some(key.to_openssh());
+        }
+        if !req.tpm_ek.trim().is_empty() {
+            bindings.tpm_ek = Some(req.tpm_ek.trim().to_string());
+        }
+        if let Some(cloud) = &req.cloud {
+            let provider = cloud
+                .provider
+                .parse()
+                .map_err(|e| Status::invalid_argument(format!("cloud binding: {e}")))?;
+            let field = |value: &str| (!value.trim().is_empty()).then(|| value.trim().to_string());
+            let binding = crate::attestation::cloud::CloudBinding {
+                provider,
+                instance_id: field(&cloud.instance_id),
+                account: field(&cloud.account),
+                region: field(&cloud.region),
+                zone: field(&cloud.zone),
+                launched_after: None,
+            };
+            binding
+                .validate(true)
+                .map_err(|e| Status::invalid_argument(format!("cloud binding: {e}")))?;
+            bindings.cloud = Some(binding);
+        }
+        let bound = match bindings.is_empty() {
+            true => String::new(),
+            false => format!(", bound to {}", bindings.describe()),
         };
         let (token, expires_at) = self
             .join_token_store
-            .create_bound(&req.node_name, ttl, host_key.as_ref())
+            .create_bound(&req.node_name, ttl, bindings)
             .await
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let bound = host_key
-            .map(|k| format!(", host key {}", k.fingerprint()))
-            .unwrap_or_default();
         self.audit(
             &request,
             super::audit::AuditAction::TokenCreate,
@@ -2524,6 +2546,8 @@ pub struct GrpcServerConfig {
     pub leader_tasks: Box<dyn Fn(tokio_util::sync::CancellationToken) + Send>,
     /// Watches the applied flake while this server leads.
     pub flake_watcher: super::flake_watch::FlakeWatcher,
+    /// Verifies the instance identity documents of cloud-bound joins.
+    pub cloud_verifier: Arc<crate::attestation::cloud::CloudVerifier>,
 }
 
 /// Start the gRPC server with TLS and RBAC-based authentication.
@@ -2556,6 +2580,7 @@ pub async fn serve_grpc(
         leadership,
         leader_tasks,
         flake_watcher,
+        cloud_verifier,
     } = config;
 
     tracing::info!(%addr, domain = %domain, "gRPC server listening (TLS + RBAC + SPIFFE)");
@@ -2805,6 +2830,7 @@ pub async fn serve_grpc(
         &domain,
         trust_bundle_pem,
         service.audit_log.clone(),
+        cloud_verifier,
     );
 
     let raft_service = super::raft_rpc::RaftService::new(service.raft_state.clone(), &domain)

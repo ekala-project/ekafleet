@@ -258,6 +258,53 @@ in
           `allow-import-from-derivation`).
         '';
       };
+
+      requireJoinAttestation = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Refuse join tokens bound to nothing. Every join must then prove
+          a host key (`token create --host-key`), a TPM endorsement key
+          (`--tpm-ek`) or a cloud instance identity (`--cloud`, set by
+          the autoscaler for the machines it creates); creating an
+          unbound join token fails. A refused join leaves the token
+          unused and is audited. The co-located agent's token is bound to
+          its host key, which is generated if the host has none. Give
+          every server of a cluster the same value.
+        '';
+      };
+
+      cloudIdentity = {
+        awsCertsFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            PEM certificates of the AWS regions whose RSA-2048 instance
+            identity documents are accepted, replacing the bundled ones
+            (for regions added after this release, or GovCloud and
+            China partitions).
+          '';
+        };
+
+        gcpJwksFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            JWKS of the keys GCP instance identity tokens are verified
+            with. By default Google's published keys are fetched (and
+            cached) from `https://www.googleapis.com/oauth2/v3/certs`.
+          '';
+        };
+
+        azureCaFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.path;
+          default = null;
+          description = ''
+            PEM roots and intermediates Azure attested data is verified
+            against, replacing the bundled Microsoft and DigiCert ones.
+          '';
+        };
+      };
     };
 
     agent = {
@@ -372,6 +419,18 @@ in
           activation. `null` disables age-based pruning. Combined with
           `keepGenerations`, a generation is removed only if it is outside
           both bounds.
+        '';
+      };
+
+      tpmTcti = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "device:/dev/tpmrm0";
+        description = ''
+          TCTI tpm2-tools reach the TPM with when this node joins with a
+          token bound to its endorsement key (`ekafleet token create
+          --tpm-ek`). `null` leaves the choice to the tools (the access
+          broker if running, else `/dev/tpmrm0`, else `/dev/tpm0`).
         '';
       };
 
@@ -491,6 +550,12 @@ in
           "key-bundle:${cfg.server.keyBundleFile}"
           "key-bundle-passphrase:${cfg.server.keyBundlePassphraseFile}"
         ];
+        # Trust roots for cloud instance identity, by credential name.
+        cloudIdentityFiles = lib.filterAttrs (_: file: file != null) {
+          aws-identity-certs = cfg.server.cloudIdentity.awsCertsFile;
+          gcp-identity-jwks = cfg.server.cloudIdentity.gcpJwksFile;
+          azure-identity-ca = cfg.server.cloudIdentity.azureCaFile;
+        };
         importKeys =
           scope: dir:
           "${cfg.server.package}/bin/ekafleet keys import --bundle %d/key-bundle --passphrase-file %d/key-bundle-passphrase --data-dir ${dir} --scope ${scope} --domain ${cfg.server.domain}";
@@ -634,6 +699,7 @@ in
               ++ lib.optional (
                 cfg.server.flakeWebhookSecretFile != null
               ) "flake-webhook-secret:${cfg.server.flakeWebhookSecretFile}"
+              ++ lib.mapAttrsToList (name: file: "${name}:${file}") cloudIdentityFiles
               ++ sealCredentials
               ++ keyBundleCredentials;
               ExecStartPre = lib.mkIf hasKeyBundle (importKeys "server" cfg.server.dataDir);
@@ -658,6 +724,18 @@ in
           }
           // lib.optionalAttrs (cfg.server.flakeWebhookSecretFile != null) {
             EKAFLEET_FLAKE_WEBHOOK_SECRET_FILE = "%d/flake-webhook-secret";
+          }
+          // lib.optionalAttrs cfg.server.requireJoinAttestation {
+            EKAFLEET_REQUIRE_JOIN_ATTESTATION = "true";
+          }
+          // lib.optionalAttrs (cloudIdentityFiles ? aws-identity-certs) {
+            EKAFLEET_AWS_IDENTITY_CERTS = "%d/aws-identity-certs";
+          }
+          // lib.optionalAttrs (cloudIdentityFiles ? gcp-identity-jwks) {
+            EKAFLEET_GCP_IDENTITY_JWKS = "%d/gcp-identity-jwks";
+          }
+          // lib.optionalAttrs (cloudIdentityFiles ? azure-identity-ca) {
+            EKAFLEET_AZURE_IDENTITY_CA = "%d/azure-identity-ca";
           }
           // lib.optionalAttrs (cfg.server.nixOptions != { }) {
             EKAFLEET_NIX_OPTIONS = lib.concatStringsSep ";" (
@@ -728,6 +806,8 @@ in
           # Network policy: nft, and nsenter to apply it in namespace networks.
           pkgs.nftables
           pkgs.util-linux
+          # Joins with a token bound to the TPM's endorsement key.
+          pkgs.tpm2-tools
         ];
 
         serviceConfig =
@@ -787,6 +867,9 @@ in
         }
         // lib.optionalAttrs (cfg.agent.keepGenerationsDays != null) {
           EKAFLEET_KEEP_GENERATIONS_DAYS = toString cfg.agent.keepGenerationsDays;
+        }
+        // lib.optionalAttrs (cfg.agent.tpmTcti != null) {
+          EKAFLEET_TPM_TCTI = cfg.agent.tpmTcti;
         };
       };
 
@@ -847,10 +930,19 @@ in
           EKAFLEET_CA_CERT=${cfg.agent.caCert}
           export EKAFLEET_TOKEN EKAFLEET_SERVER EKAFLEET_CA_CERT
           umask 077
+          host_key=${lib.escapeShellArg cfg.agent.hostKeyFile}
+          ${lib.optionalString cfg.server.requireJoinAttestation ''
+            # Joins must be attested: the token is bound to this host's
+            # key, so there must be one.
+            if [ ! -e "$host_key" ]; then
+              mkdir -p "$(dirname "$host_key")"
+              ${pkgs.openssh}/bin/ssh-keygen -q -t ed25519 -N "" -f "$host_key" </dev/null
+            fi
+          ''}
           # Bind the token to this host, when it has a host key.
           set --
-          if [ -r ${lib.escapeShellArg "${cfg.agent.hostKeyFile}.pub"} ]; then
-            set -- --host-key ${lib.escapeShellArg "${cfg.agent.hostKeyFile}.pub"}
+          if [ -r "$host_key.pub" ]; then
+            set -- --host-key "$host_key.pub"
           fi
           # The server may still be starting.
           for _ in $(seq 60); do
@@ -874,7 +966,11 @@ in
         };
 
         systemd.services.ekafleet-agent = {
-          after = [ "ekafleet-server.service" ];
+          # The token is bound to the host key sshd generates on first boot.
+          after = [
+            "ekafleet-server.service"
+          ]
+          ++ lib.optional config.services.openssh.enable "sshd-keygen.service";
           wants = [ "ekafleet-server.service" ];
           serviceConfig = {
             LoadCredential = [ "admin-token:${cfg.server.tokenFile}" ];

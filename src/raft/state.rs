@@ -58,6 +58,13 @@ pub struct JoinTokenRecord {
     /// The `ssh-ed25519` host key the node must sign with, if bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_key: Option<String>,
+    /// The pin (`sha256:<hex>` of the SPKI) of the TPM endorsement key
+    /// the node must prove possession of, if bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm_ek: Option<String>,
+    /// The cloud instance the node must prove it is, if bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<crate::attestation::cloud::CloudBinding>,
 }
 
 /// A flake the leader re-locks periodically, applying each new revision
@@ -517,6 +524,27 @@ pub enum Command {
     },
     /// Drop join tokens and ACL tokens expired when proposed.
     ExpireTokens,
+    /// A join token bound to a TPM endorsement key or a cloud instance,
+    /// created when proposed. A separate command so that a server too old
+    /// to know the bindings cannot record the token unbound.
+    JoinTokenPutBound {
+        hash: String,
+        node_name: String,
+        expires_at: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tpm_ek: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloud: Option<crate::attestation::cloud::CloudBinding>,
+    },
+    /// Record the instance a join token made for a cloud launch is for:
+    /// replaces a pending binding (no instance id yet) of the same
+    /// provider, on an unused token.
+    JoinTokenBindCloud {
+        hash: String,
+        binding: crate::attestation::cloud::CloudBinding,
+    },
 }
 
 /// The WireGuard mesh network, `10.100.0.0/16`.
@@ -1043,6 +1071,8 @@ impl FleetStateMachine {
                         expires_at,
                         consumed_at: None,
                         host_key,
+                        tpm_ek: None,
+                        cloud: None,
                     },
                 );
             }
@@ -1059,6 +1089,39 @@ impl FleetStateMachine {
             Command::ExpireTokens => {
                 state.join_tokens.retain(|_, t| t.expires_at > now);
                 state.acl_tokens.retain(|_, t| !t.expired_at(now));
+            }
+            Command::JoinTokenPutBound {
+                hash,
+                node_name,
+                expires_at,
+                host_key,
+                tpm_ek,
+                cloud,
+            } => {
+                state.join_tokens.insert(
+                    hash,
+                    JoinTokenRecord {
+                        node_name,
+                        created_at: now,
+                        expires_at,
+                        consumed_at: None,
+                        host_key,
+                        tpm_ek,
+                        cloud,
+                    },
+                );
+            }
+            Command::JoinTokenBindCloud { hash, binding } => {
+                if let Some(token) = state.join_tokens.get_mut(&hash)
+                    && token.consumed_at.is_none()
+                    && let Some(bound) = &mut token.cloud
+                    && bound.instance_id.is_none()
+                    && bound.provider == binding.provider
+                {
+                    let launched_after = bound.launched_after;
+                    *bound = binding;
+                    bound.launched_after = launched_after;
+                }
             }
             Command::RestoreState { data } => {
                 match serde_json::from_slice::<StateMachineInner>(&data) {

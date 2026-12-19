@@ -1,5 +1,12 @@
+pub mod cloud;
+pub mod cms;
+pub mod der;
 pub mod host_key;
+pub mod http;
 pub mod join_token;
+#[cfg(test)]
+pub(crate) mod testing;
+pub mod tpm;
 
 /// Result of a successful node attestation.
 pub struct AttestationResult {

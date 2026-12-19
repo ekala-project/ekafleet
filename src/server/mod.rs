@@ -98,6 +98,19 @@ pub struct ServerConfig {
     /// Shared secret GitHub and GitLab push webhooks prove themselves with
     /// to `POST /v1/flake-watch/check`; `None` accepts only bearer tokens.
     pub flake_webhook_secret_file: Option<PathBuf>,
+    /// What a node must prove to join.
+    pub join_attestation: JoinAttestationConfig,
+}
+
+/// What a node must prove, besides holding its join token, to join.
+#[derive(Debug, Clone, Default)]
+pub struct JoinAttestationConfig {
+    /// Refuse join tokens bound to nothing: every token must be bound to
+    /// a host key, a TPM or a cloud instance, and the node must prove it.
+    pub require: bool,
+    /// Trust roots for cloud instance identity documents (bundled
+    /// defaults where unset).
+    pub cloud_trust: crate::attestation::cloud::CloudTrustConfig,
 }
 
 /// The in-process agent of `ekafleet server --embedded-agent` and
@@ -454,8 +467,16 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         secrets::settle_fleet_key(&config.data_dir, fleet_key, staged_key, &raft_state).await?;
 
     let instance_tracker = cloud::instance_tracker::InstanceTracker::new(raft_state.clone());
-    let join_token_store =
-        JoinTokenStore::with_persistence(&config.data_dir).with_replication(raft_state.clone());
+    let join_token_store = JoinTokenStore::with_persistence(&config.data_dir)
+        .with_replication(raft_state.clone())
+        .with_required_attestation(config.join_attestation.require);
+    let cloud_verifier = std::sync::Arc::new(
+        crate::attestation::cloud::CloudVerifier::new(&config.join_attestation.cloud_trust)
+            .map_err(|e| anyhow::anyhow!("cloud identity trust roots: {e}"))?,
+    );
+    if config.join_attestation.require {
+        tracing::info!("Joins must be attested: unbound join tokens are refused");
+    }
     if let Err(e) = join_token_store.load().await {
         tracing::warn!(error = %e, "Failed to load persisted join tokens, starting fresh");
     }
@@ -506,6 +527,7 @@ pub async fn run(config: ServerConfig) -> anyhow::Result<()> {
         leadership: leadership.clone(),
         leader_tasks: Box::new(|_| {}),
         flake_watcher: flake_watcher.clone(),
+        cloud_verifier,
     };
 
     let grpc_shutdown = shutdown.clone();
@@ -695,6 +717,8 @@ async fn spawn_embedded_agent(
         ca_cert_pem: Some(ca_cert_pem),
         // Issued its SVID directly above; it never joins with a token.
         host_key_file: crate::attestation::host_key::DEFAULT_HOST_KEY.into(),
+        tpm_tcti: None,
+        cloud_metadata_url: None,
         mesh: agent.mesh,
         dns: agent.dns,
     };

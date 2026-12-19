@@ -66,6 +66,9 @@ time = "0.3"
 
 # Cryptography & TLS
 ring = "0.17"
+# RSA-OAEP and AES-CFB for TPM credentials, which ring lacks (already
+# linked for rustls).
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 rcgen = { version = "0.13", features = ["x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "logging", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }

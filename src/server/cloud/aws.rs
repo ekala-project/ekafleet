@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::attestation::cloud::CloudBinding;
 use crate::config::CloudProviderConfig;
 use crate::server::scaling::{CloudProvider, CreateMachineRequest, MachineInstance, MachineState};
 
@@ -23,6 +24,21 @@ impl AwsCloudProvider {
             .unwrap_or_default()
             .as_secs()
     }
+}
+
+/// The identity a new instance's identity document will carry, from the
+/// `run-instances` output: its id, the owning account and where it runs.
+fn identity(output: &serde_json::Value, region: &str) -> Option<CloudBinding> {
+    let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+    let instance = &output["Instances"][0];
+    Some(CloudBinding {
+        provider: crate::attestation::cloud::CloudProvider::Aws,
+        instance_id: Some(text(&instance["InstanceId"])?),
+        account: text(&output["OwnerId"]),
+        region: Some(region.to_string()).filter(|r| !r.is_empty()),
+        zone: text(&instance["Placement"]["AvailabilityZone"]),
+        launched_after: None,
+    })
 }
 
 impl CloudProvider for AwsCloudProvider {
@@ -133,6 +149,7 @@ impl CloudProvider for AwsCloudProvider {
             .to_string();
         let private_ip = instance["PrivateIpAddress"].as_str().map(|s| s.to_string());
         let public_ip = instance["PublicIpAddress"].as_str().map(|s| s.to_string());
+        let identity = identity(&json, &request.region);
 
         tracing::info!(
             instance_id = %instance_id,
@@ -141,6 +158,7 @@ impl CloudProvider for AwsCloudProvider {
         );
 
         Ok(MachineInstance {
+            identity,
             instance_id,
             provider: "aws".to_string(),
             state: MachineState::Pending,
@@ -245,6 +263,7 @@ impl CloudProvider for AwsCloudProvider {
         }
 
         Ok(Some(MachineInstance {
+            identity: None,
             instance_id: instance["InstanceId"].as_str().unwrap_or("").to_string(),
             provider: "aws".to_string(),
             state,
@@ -302,6 +321,7 @@ impl CloudProvider for AwsCloudProvider {
                         };
 
                         machines.push(MachineInstance {
+                            identity: None,
                             instance_id: instance["InstanceId"].as_str().unwrap_or("").to_string(),
                             provider: "aws".to_string(),
                             state,
@@ -319,5 +339,28 @@ impl CloudProvider for AwsCloudProvider {
         }
 
         Ok(machines)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_instances_output_names_the_identity() {
+        let output = serde_json::json!({
+            "OwnerId": "123456789012",
+            "Instances": [{
+                "InstanceId": "i-0abc",
+                "Placement": {"AvailabilityZone": "us-east-1b"}
+            }]
+        });
+        let bound = identity(&output, "us-east-1").unwrap();
+        assert_eq!(bound.instance_id.as_deref(), Some("i-0abc"));
+        assert_eq!(bound.account.as_deref(), Some("123456789012"));
+        assert_eq!(bound.region.as_deref(), Some("us-east-1"));
+        assert_eq!(bound.zone.as_deref(), Some("us-east-1b"));
+        assert!(bound.validate(true).is_ok());
+        assert!(identity(&serde_json::json!({"Instances": [{}]}), "us-east-1").is_none());
     }
 }

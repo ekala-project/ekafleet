@@ -8,6 +8,10 @@ package fleet;
 // token and a CSR for a node SVID; every later call uses mTLS.
 service FleetBootstrap {
   rpc Attest(NodeAttestationRequest) returns (NodeAttestationResult);
+  // What a join token must be attested with (host key, TPM, cloud
+  // instance), and this join's challenge for those proofs. Checks the
+  // token without consuming it.
+  rpc Challenge(JoinChallengeRequest) returns (JoinChallenge);
 }
 
 // Raft consensus between control-plane servers. Only callers presenting a
@@ -1004,6 +1008,42 @@ message NodeAttestationRequest {
   // (see src/attestation/host_key.rs). Required when the token is bound to
   // a host key; ignored otherwise.
   bytes host_key_signature = 5;
+  // From FleetBootstrap.Challenge; required for TPM- and cloud-bound
+  // tokens. A challenge is used once.
+  string challenge_id = 140;
+  // The secret the TPM recovered with ActivateCredential from the
+  // challenge's credential.
+  bytes tpm_secret = 141;
+  // "aws", "gcp" or "azure", and the identity document the cloud's
+  // metadata service signed for this instance: the AWS rsa2048 PKCS #7,
+  // the GCP identity token for the challenge's audience, or the Azure
+  // attested document for the challenge's nonce.
+  string cloud_provider = 142;
+  bytes cloud_document = 143;
+}
+
+message JoinChallengeRequest {
+  bytes join_token = 1;
+  string node_name = 2;
+  // For a TPM-bound token: the TPM2B_PUBLIC of the endorsement key and of
+  // an attestation key created under it (as tpm2_createek/tpm2_createak
+  // write them). The challenge then carries a credential for the AK that
+  // only that EK's TPM can activate.
+  bytes tpm_ek_public = 3;
+  bytes tpm_ak_public = 4;
+}
+
+message JoinChallenge {
+  string challenge_id = 1;
+  uint64 expires_at = 2;            // Unix seconds
+  bool host_key = 3;                // Sign with the host key
+  bool tpm = 4;                     // Activate a TPM credential
+  string cloud_provider = 5;        // Present this cloud's identity document
+  string cloud_audience = 6;        // GCP identity token audience
+  string cloud_nonce = 7;           // Azure attested data nonce
+  // MakeCredential output for tpm_ak_public, in the file format
+  // tpm2_activatecredential reads; set when the request sent EK and AK.
+  bytes tpm_credential = 8;
 }
 
 // Server-initiated challenge (e.g., TPM nonce) sent during attestation.
@@ -1034,6 +1074,21 @@ message CreateJoinTokenRequest {
   // Optional `ssh-ed25519 <base64>` host key: only a node signing with it
   // can use the token.
   string host_key = 3;
+  // Optional TPM endorsement key pin (`sha256:<hex>` of its DER
+  // SubjectPublicKeyInfo): only a node holding that TPM can use the token.
+  string tpm_ek = 140;
+  // Optional cloud instance: only that instance can use the token.
+  JoinTokenCloudBinding cloud = 141;
+}
+
+// The cloud instance a join token is bound to; set fields must match the
+// instance's signed identity document.
+message JoinTokenCloudBinding {
+  string provider = 1;              // aws, gcp or azure
+  string instance_id = 2;           // AWS instance id, GCP numeric id, Azure vmId
+  string account = 3;               // AWS account, GCP project id, Azure subscription
+  string region = 4;                // AWS, GCP
+  string zone = 5;                  // AWS availability zone, GCP zone
 }
 
 message CreateJoinTokenResponse {

@@ -218,21 +218,119 @@ local agent's token to the host key automatically.
 Check the key out of band, the same way you would before trusting an SSH host
 key. `ssh-keyscan` over an untrusted network proves nothing.
 
+### Binding a Token to a TPM
+
+On a machine with a TPM 2.0, bind the token to the TPM's endorsement key
+(EK). Only that TPM can then redeem it:
+
+```bash
+# On the node (or from a trusted inventory): the EK from the TCG default RSA template
+tpm2_createek -c ek.ctx -G rsa -u ek.pub
+# or as PEM: tpm2_createek -c ek.ctx -G rsa -u ek.pem -f pem
+
+ekafleet token create --type agent --node web-1 --tpm-ek ek.pub
+# also accepted: a PEM public key, the EK certificate (PEM or DER),
+# or the pin itself: --tpm-ek sha256:<64 hex digits>
+```
+
+The server stores the EK's pin (SHA-256 of its public key). When joining,
+the agent creates the EK and an attestation key (AK) under it with
+`tpm2-tools` and sends both public areas. The server checks the EK against
+the pin and seals a random secret to it for the AK's name (TPM2
+`MakeCredential`, done in Rust). The agent recovers the secret with
+`tpm2_activatecredential`, which the TPM performs only if it holds both
+keys. A different EK is refused before anything is sealed, and a wrong
+secret is refused; neither consumes the token.
+
+The agent runs the tools as subprocesses in a private temporary directory
+that is removed afterwards. Set the TCTI with `--tpm-tcti` (module option
+`tpmTcti`, e.g. `device:/dev/tpmrm0`); by default the tools pick the access
+broker or the kernel resource manager. The NixOS module puts `tpm2-tools`
+on the agent's path.
+
+The pin is the binding: the EK certificate chain to the TPM vendor is not
+verified. Take the EK (or its certificate) from the machine through a
+channel you trust, as for a host key.
+
+### Cloud Instance Identity
+
+A token can be bound to a cloud instance. The node then proves it is that
+instance with the identity document its cloud's metadata service signs:
+
+| Provider | Document | Replay defense |
+|----------|----------|----------------|
+| AWS | IMDSv2 `instance-identity/rsa2048`: PKCS #7, signed by the region's RSA-2048 key | Bound instance id, single-use token; actuator tokens also require a launch after the token was made |
+| GCP | Instance identity token (`format=full`): RS256 JWT signed by Google | Audience `https://<domain>/ekafleet/join/<challenge>`, issued within the last 10 minutes |
+| Azure | IMDS attested data: PKCS #7 signed by a `metadata.azure.com` certificate | The challenge's nonce, issued within the last 10 minutes |
+
+The server checks the signature against the provider's trust roots and the
+claims against the binding (instance id, and the account, region and zone
+when bound) before the token is spent. Instances the
+[actuator](cloud-providers.md#agent-bootstrap) creates get such tokens
+automatically. To bind one by hand:
+
+```bash
+ekafleet token create --type agent --node web-1 \
+  --cloud aws --cloud-instance i-0abc123 --cloud-account 123456789012 \
+  --cloud-region us-east-1 --cloud-zone us-east-1a
+# GCP: --cloud gcp --cloud-instance <numeric id> --cloud-account <project id> --cloud-zone us-central1-a
+# Azure: --cloud azure --cloud-instance <vmId> --cloud-account <subscription id>
+```
+
+The agent needs nothing more: the server's join challenge names the
+provider, and the agent fetches the document from the metadata service. GCP
+identity tokens need a service account on the VM (the default compute
+service account will do).
+
+Trust roots:
+
+- **AWS**: the RSA-2048 region certificates from AWS's documentation are
+  bundled. `--aws-identity-certs` (module option
+  `cloudIdentity.awsCertsFile`) replaces them, e.g. for regions added after
+  a release, GovCloud or China.
+- **GCP**: Google's keys are fetched from
+  `https://www.googleapis.com/oauth2/v3/certs` and cached for an hour.
+  `--gcp-identity-jwks` (`cloudIdentity.gcpJwksFile`) uses a fixed JWKS
+  instead.
+- **Azure**: the DigiCert and Microsoft roots and Azure's issuing CAs are
+  bundled; an issuing CA that is not bundled is fetched from the
+  certificate's AIA URL, only from Microsoft and DigiCert hosts, and must
+  still chain to a bundled root. `--azure-identity-ca`
+  (`cloudIdentity.azureCaFile`) replaces the bundle.
+
+### Requiring Attestation
+
+By default a join token may be bound to nothing. Start the server with
+`--require-join-attestation` (module option `requireJoinAttestation`) to
+require that every join proves a host key, TPM or cloud instance:
+
+- creating an unbound join token fails;
+- a token that is unbound (one created before the setting was turned on,
+  for example) is refused, left unused and audited;
+- a failed proof is refused the same way, as always.
+
+The co-located agent's token stays bound to the host key; with the setting
+on, the module generates the host key if the host has none. Give every
+server of a cluster the same setting.
+
 ### Attestation Flow
 
 ```text
-Admin:     ekafleet token create --type agent --node web-1  ->  prints "abc123..."
-Agent:     boots, calls FleetBootstrap.Attest (TLS, no client cert) with token + name + CSR
-Server:    validates the CSR, the name binding and (if bound) the host-key signature, consumes the token
+Admin:     ekafleet token create --type agent --node web-1 [--host-key | --tpm-ek | --cloud]
+Agent:     boots, calls FleetBootstrap.Challenge (TLS, no client cert) with token + name
+Server:    checks the token; answers with what it is bound to (host key, TPM, cloud provider)
+           plus a nonce and audience, or a TPM credential sealed to the bound EK
+Agent:     signs with its host key, activates the TPM credential, fetches its cloud identity document
+Agent:     calls FleetBootstrap.Attest with token + name + CSR + the proofs
+Server:    validates the CSR, the name binding and every bound proof, then consumes the token
 Server:    issues a 24h node SVID signed by fleet CA
 Agent:     receives node SVID, persists to disk
 Agent:     connects via mTLS using node SVID (no bearer token needed)
 ```
 
-### Future Attestation Methods
-
-- **TPM attestation**: Hardware-backed identity via TPM 2.0
-- **Cloud instance identity**: AWS/GCP/Azure signed instance documents for the VMs the actuator creates
+A challenge is valid for two minutes, can be used once, and belongs to one
+token and node name. Failed challenges and attestations count toward the
+per-source rate limit and are recorded in the audit log.
 
 ## mTLS Agent-Server Communication
 

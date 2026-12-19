@@ -59,6 +59,7 @@ validation checks.
 | OCI Signatures | `src/agent/oci/signature.rs` | Cosign/sigstore image signature verification |
 | TLS provider | `src/tls.rs` | X25519MLKEM768 preferred on every link; don't drop it or bypass the shared provider |
 | Token Generation | `src/commands.rs` | 256-bit random via `ring::rand::SystemRandom` |
+| Node attestation | `src/attestation/`, `src/server/bootstrap.rs` | A failed proof never consumes a join token or issues an SVID; challenges single-use; cloud trust roots and TPM EK pins |
 
 ## Architecture
 
@@ -108,7 +109,7 @@ src/
 │   ├── access_audit.rs  # Audits refused gRPC/HTTP requests (coalesced)
 │   ├── alerts.rs        # Alert rule evaluation + Alertmanager webhooks
 │   ├── autoscaler.rs    # Service autoscaling on cgroup usage + exported metrics
-│   ├── bootstrap.rs     # FleetBootstrap: join-token attestation → node SVID
+│   ├── bootstrap.rs     # FleetBootstrap: join challenge + attestation (host key, TPM, cloud) → node SVID
 │   ├── cache.rs         # ed25519-signed binary cache for service closures (CacheGet)
 │   ├── controller.rs    # Server-owned reconciliation of config revisions (leader)
 │   ├── apply.rs         # Apply pipeline: eval, validate, admit, pin images, build, record
@@ -139,7 +140,9 @@ src/
 │   ├── health.rs        # Liveness/readiness/startup probes (HTTP, TCP, exec)
 │   ├── activation.rs    # NixOS system closure activation, generation pruning
 │   ├── types.rs         # Agent-side state types (LocalState, NodeIdentity)
-│   ├── bootstrap.rs     # Exchanges a join token for a node SVID
+│   ├── bootstrap.rs     # Exchanges a join token for a node SVID (answers the join challenge)
+│   ├── tpm.rs           # tpm2-tools: EK/AK creation, credential activation
+│   ├── cloud_identity.rs # Fetches the signed instance identity document from IMDS
 │   ├── closures.rs      # Fetches service closures from the server's binary cache
 │   ├── images.rs        # Container images by pinned digest
 │   ├── metrics.rs       # Ships node + service metrics to the server
@@ -167,7 +170,14 @@ src/
 │       └── gc.rs        # Image garbage collection
 ├── attestation/
 │   ├── mod.rs           # Attestation framework
-│   └── join_token.rs    # One-time join token store (persisted)
+│   ├── join_token.rs    # One-time join tokens (replicated), bindings, required attestation
+│   ├── host_key.rs      # ssh-ed25519 host key signatures over the join
+│   ├── tpm.rs           # TPM2B_PUBLIC parsing, EK pins, MakeCredential
+│   ├── der.rs           # Minimal DER reader (certificates, keys)
+│   ├── cms.rs           # PKCS #7 SignedData verification
+│   ├── http.rs          # Bounded HTTP(S) fetches (shared TLS provider)
+│   ├── testing.rs       # Cloud document signers for tests
+│   └── cloud/           # Instance identity: aws.rs (PKCS #7), gcp.rs (JWT), azure.rs (attested data), roots/
 ├── ca/
 │   ├── mod.rs           # CA trait definitions (CaSigner)
 │   ├── root.rs          # Root CA with short-lived intermediate (90-day rotation)
@@ -284,7 +294,7 @@ tests/
 - NixOS VM tests: `nix/tests/` (module-basic, rest-api, cli-operations, server-agent,
   lifecycle, fleet-module, oci-container, oci-registry, colocated, deploy-closure, dns, mesh,
   metrics-alerts, secrets, volumes, fleet-operations, namespace-network, ha-cluster,
-  standalone-host)
+  standalone-host, tpm-attestation)
 - Helpers: `free_port()` (bind port 0), `start_server()` (spawn with tempdir + Role::Admin
   in interceptor for RBAC)
 - Always use `tempfile::tempdir()` for isolation — never write to fixed paths

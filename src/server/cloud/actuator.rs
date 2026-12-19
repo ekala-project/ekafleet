@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use crate::attestation::join_token::JoinTokenStore;
+use crate::attestation::cloud::CloudBinding;
+use crate::attestation::join_token::{Bindings, JoinTokenStore};
 use crate::config::{CloudProviderConfig, FleetConfig};
 use crate::server::events::{EventCategory, EventLevel, EventStore};
 use crate::server::scaling::{CreateMachineRequest, PoolScalingDecision, PoolScalingEngine};
@@ -413,10 +414,33 @@ impl ScalingActuator {
     ) -> Result<String, anyhow::Error> {
         // The server names the node up front and binds a one-time join
         // token to that name, so the token is useless for any other node.
+        // The token is also bound to the instance: pending until the cloud
+        // names it, then to its id, account and placement. The new node
+        // proves them with its cloud-signed identity document, so a token
+        // read from the user-data elsewhere is useless.
         let node_name = cloud_node_name(pool_name);
+        let launched_after = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let pending = CloudBinding {
+            provider: identity_provider(&cloud_config.provider),
+            instance_id: None,
+            account: None,
+            region: None,
+            zone: None,
+            launched_after: Some(launched_after),
+        };
         let (token, _expires_at) = self
             .join_tokens
-            .create(&node_name, None)
+            .create_bound(
+                &node_name,
+                None,
+                Bindings {
+                    cloud: Some(pending),
+                    ..Default::default()
+                },
+            )
             .await
             .map_err(|e| anyhow::anyhow!("join token for {node_name}: {e}"))?;
 
@@ -452,6 +476,34 @@ impl ScalingActuator {
         let instance = provider.create_machine(&request).await?;
         let instance_id = instance.instance_id.clone();
         let provider_name = instance.provider.clone();
+
+        // An instance that cannot be bound could never join: remove it.
+        let bound = match instance.identity.clone() {
+            Some(identity) => self
+                .join_tokens
+                .bind_cloud(&token, identity)
+                .await
+                .map_err(|e| e.to_string()),
+            None => Err("the cloud did not report the instance's identity".to_string()),
+        };
+        if let Err(e) = bound {
+            tracing::error!(
+                instance_id = %instance_id,
+                node = %node_name,
+                error = %e,
+                "Cannot bind the join token to the new instance; terminating it"
+            );
+            if let Err(destroy) = provider.destroy_machine(&instance_id).await {
+                tracing::error!(
+                    instance_id = %instance_id,
+                    error = %destroy,
+                    "Failed to terminate the unbindable instance"
+                );
+            }
+            return Err(anyhow::anyhow!(
+                "instance {instance_id} cannot be bound to its join token: {e}"
+            ));
+        }
 
         // Track the instance in Raft state
         self.tracker
@@ -526,6 +578,19 @@ fn cloud_node_name(pool_name: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
+/// The provider whose identity documents a pool's instances present.
+fn identity_provider(
+    provider: &crate::config::CloudProviderType,
+) -> crate::attestation::cloud::CloudProvider {
+    use crate::attestation::cloud::CloudProvider;
+    use crate::config::CloudProviderType;
+    match provider {
+        CloudProviderType::Aws => CloudProvider::Aws,
+        CloudProviderType::Gcp => CloudProvider::Gcp,
+        CloudProviderType::Azure => CloudProvider::Azure,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -538,6 +603,9 @@ mod tests {
     struct MockCloudProvider {
         creates: AtomicU32,
         destroys: AtomicU32,
+        /// Whether created machines report their cloud identity.
+        reports_identity: bool,
+        last_user_data: std::sync::Mutex<String>,
     }
 
     impl MockCloudProvider {
@@ -545,6 +613,8 @@ mod tests {
             Self {
                 creates: AtomicU32::new(0),
                 destroys: AtomicU32::new(0),
+                reports_identity: true,
+                last_user_data: Default::default(),
             }
         }
 
@@ -563,7 +633,17 @@ mod tests {
             request: &CreateMachineRequest,
         ) -> Result<MachineInstance, anyhow::Error> {
             let n = self.creates.fetch_add(1, Ordering::Relaxed);
+            *self.last_user_data.lock().unwrap() = request.user_data.clone();
+            let identity = self.reports_identity.then(|| CloudBinding {
+                provider: crate::attestation::cloud::CloudProvider::Aws,
+                instance_id: Some(format!("i-mock{n}")),
+                account: Some("123456789012".into()),
+                region: Some(request.region.clone()),
+                zone: None,
+                launched_after: None,
+            });
             Ok(MachineInstance {
+                identity,
                 instance_id: format!("mock-{n}"),
                 provider: "mock".to_string(),
                 state: MachineState::Running,
@@ -702,8 +782,53 @@ mod tests {
         assert!(instance_id.starts_with("mock-"));
 
         // Should be tracked, with a join token bound to its node name
+        // and the instance's identity.
         assert_eq!(tracker.active_count_for_pool("workers").await, 1);
         assert_eq!(join_tokens.count().await, 1);
+        let user_data = provider.last_user_data.lock().unwrap().clone();
+        let after = |marker: &str| {
+            let start = user_data.find(marker).unwrap() + marker.len();
+            user_data[start..]
+                .split(|c: char| c.is_whitespace() || c == '\'')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let token = after("printf '%s' '");
+        let node = after("--node-name ");
+        let view = join_tokens.inspect(&token, &node, None).await.unwrap();
+        let cloud = view.bindings.cloud.unwrap();
+        assert_eq!(cloud.instance_id.as_deref(), Some("i-mock0"));
+        assert_eq!(cloud.region.as_deref(), Some("us-east-1"));
+        assert!(cloud.launched_after.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_instance_without_an_identity_is_terminated() {
+        let raft = crate::raft::state::FleetStateMachine::new();
+        let tracker = InstanceTracker::new(raft);
+        let fleet_state = FleetState::new();
+        let fleet_config = test_fleet_config();
+        let actuator = ScalingActuator::new(
+            crate::server::scaling::PoolScalingEngine::new(fleet_state.clone()),
+            super::super::CloudProviderRegistry::from_raw(HashMap::new()),
+            tracker.clone(),
+            JoinTokenStore::new(),
+            fleet_state,
+            fleet_config.clone(),
+            "127.0.0.1:7400".into(),
+            "FAKE-CA-PEM".into(),
+        );
+        let cloud_config = fleet_config.node_pools["workers"].cloud.as_ref().unwrap();
+        let mut provider = MockCloudProvider::new();
+        provider.reports_identity = false;
+        let error = actuator
+            .create_instance("workers", cloud_config, &provider)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("identity"), "{error}");
+        assert_eq!(provider.destroy_count(), 1);
+        assert_eq!(tracker.active_count_for_pool("workers").await, 0);
     }
 
     #[test]

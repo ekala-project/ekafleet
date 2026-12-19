@@ -57,6 +57,7 @@ impl Server {
             node_eviction_timeout: ekafleet::server::DEFAULT_NODE_EVICTION_TIMEOUT,
             http_tls: ekafleet::server::http_tls::HttpTls::Svid,
             flake_webhook_secret_file: None,
+            join_attestation: Default::default(),
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -178,7 +179,7 @@ async fn join(server: &Server, node: &str, token: &str) -> anyhow::Result<()> {
         &server.ca_pem(),
         node,
         token,
-        None,
+        Default::default(),
         &mut identity,
     )
     .await
@@ -249,7 +250,7 @@ async fn servers_fail_over_with_replicated_state_and_shared_keys() {
     let join_token = |node: &str| CreateJoinTokenRequest {
         node_name: node.into(),
         ttl_secs: 0,
-        host_key: String::new(),
+        ..Default::default()
     };
     let used = admin
         .create_join_token(join_token("web-1"))
